@@ -515,14 +515,15 @@ async fn full_document_chunking_with_citations() {
 }
 
 #[tokio::test]
-async fn qa_without_hits_records_degraded_warnings() {
-    // R10.5: the qa warnings fire only when retrieval actually degrades
-    // (empty hits) — not on every call.
+async fn qa_without_hits_records_no_warnings() {
+    // R50.10: a question with no match is an ordinary answer (`mode: none`),
+    // not a degradation — nothing goes to the errors panel.
     let srv = TestServer::start().await;
     let qa = srv.post("/qa", &json!({"question": "zxqy wibble nonexistent term"})).await;
     assert_eq!(qa.status(), StatusCode::OK);
     let body: Value = qa.json().await.expect("qa");
     assert!(body["citations"].as_array().unwrap().is_empty(), "{body}");
+    assert_eq!(body["mode"], "none", "{body}");
     assert!(body["answer"].as_str().unwrap_or_default().contains("No relevant knowledge"), "{body}");
 
     let events: Value = srv
@@ -531,14 +532,7 @@ async fn qa_without_hits_records_degraded_warnings() {
         .json()
         .await
         .expect("events");
-    let messages: Vec<&str> = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["message"].as_str())
-        .collect();
-    assert!(messages.iter().any(|m| m.contains("retrieval degraded")), "{messages:?}");
-    assert!(messages.iter().any(|m| m.contains("answer generation")), "{messages:?}");
+    assert!(events.as_array().unwrap().is_empty(), "{events}");
 }
 
 #[tokio::test]
