@@ -889,11 +889,12 @@ fn gate_answer_hits(conn: &Connection, hits: &[retrieval::Hit]) -> (Vec<retrieva
     for h in hits {
         // R35.4: the per-document override gates like a `sensitive` label
         // (chunks resolve via their item); `cloud_gate_reason` reads the
-        // effective value. A hit whose source row is gone counts as Sensitive.
-        let label = match h.source_id {
-            None => "internal".to_string(),
-            Some(id) => labels.get(&id).cloned().unwrap_or_else(|| "sensitive".to_string()),
-        };
+        // effective value. A hit with no source, or whose source row is gone,
+        // counts as Sensitive (R48.11: unreadable gate input fails closed).
+        let label = h
+            .source_id
+            .and_then(|id| labels.get(&id).cloned())
+            .unwrap_or_else(|| "sensitive".to_string());
         match crate::common::cloud_gate_reason(&label, marked.contains(&h.chunk_id)) {
             Some(reason) => blocked.push(reason),
             None => allowed.push(h.clone()),
@@ -1651,6 +1652,17 @@ mod tests {
         let sen: i64 = conn.query_row("SELECT id FROM sources WHERE name='secret'", [], |r| r.get(0)).unwrap();
         let (allowed, blocked) = gate_answer_hits(&conn, &[mk_hit(ord), mk_hit(sen)]);
         assert_eq!(allowed.len(), 1);
+        assert_eq!(blocked, vec!["sensitive".to_string()]);
+    }
+
+    #[test]
+    fn gate_answer_hits_holds_back_source_less_hits() {
+        // R48.11: a hit with no source can't be label-checked, so it is
+        // withheld like a Sensitive one rather than passed as "internal".
+        let (_dir, conn, _settings) = seed_gate_db();
+        let hit = crate::retrieval::Hit { source_id: None, ..mk_hit(0) };
+        let (allowed, blocked) = gate_answer_hits(&conn, &[hit]);
+        assert!(allowed.is_empty(), "source-less hit must not pass as internal");
         assert_eq!(blocked, vec!["sensitive".to_string()]);
     }
 
