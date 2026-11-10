@@ -72,6 +72,15 @@ Same options as Personal:
   non-loopback bind: Team refuses to boot
   on `0.0.0.0` without it, because Host/Origin checks authenticate nothing
   against non-browser clients.
+- `ANCHOR_CORS_ORIGINS` is read once at startup; restart after changing it.
+- Failed logins are rate-limited per client address **and** email: 5 failures
+  in a minute lock that email from that address for a minute (429), and 50
+  failures from one address across any emails lock the address. A teammate on
+  another address is never locked out by someone else's guesses. The address
+  is the TCP peer; behind a reverse proxy set `ANCHOR_TRUSTED_PROXY=1` so the
+  first `X-Forwarded-For` (or `X-Real-IP`) hop counts instead — only when the
+  proxy overwrites those headers, since clients can send them too.
+- Requests without a valid token get 401 with a JSON `{"detail": …}` body.
 
 ## Operations
 

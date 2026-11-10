@@ -1,13 +1,12 @@
 //! Auth B40 — PBKDF2 + HS256 JWT, single-user local vs hosted.
-//! Mirrors `backend/app/auth.py:1` + `backend/app/routers/auth.py:1`.
 //! ANCHOR_AUTH_SECRET empty → auth disabled (local). Otherwise signup/login/me.
 
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
-    response::Response,
-    Json,
+    response::{IntoResponse, Response},
+    Extension, Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
@@ -15,85 +14,150 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::health::AppState;
 
 const ITER: u32 = 200_000;
 
-// R10.8: brute-force protection — per-key (email/IP) counter, 5 fails → 60s lockout
-use std::collections::HashMap;
-use std::sync::{OnceLock, Mutex};
-use std::time::{Duration, Instant};
+// --- Brute-force limiter (R10.8, R43.21, R50.4) ---
+//
+// Two counters per failed attempt: one per (client, email) — 5 fails in a
+// minute lock that pair for a minute — and one per client across every
+// email — 50 fails lock the client. The client is the socket peer IP (or
+// the first X-Forwarded-For / X-Real-IP hop behind `ANCHOR_TRUSTED_PROXY=1`).
+// So a stranger can't lock a known user out from another address, one
+// user's typos never lock another, and a spray of random emails from one
+// address stops at the client cap. The map holds at most `MAX_TRACKED`
+// keys: when full it drops stale entries, then the oldest unlocked one.
 
-static AUTH_ATTEMPTS: OnceLock<Mutex<HashMap<String, (u32, Instant, Option<Instant>)>>> = OnceLock::new();
-fn attempts_map() -> &'static Mutex<HashMap<String, (u32, Instant, Option<Instant>)>> {
-    AUTH_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 const MAX_AUTH_FAILS: u32 = 5;
+const MAX_CLIENT_FAILS: u32 = 50;
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_TRACKED: usize = 4096;
 
-fn auth_rate_limited(key: &str) -> bool {
-    let mut map = attempts_map().lock().unwrap();
-    // R11.5: prune expired entries (window+lockout) to bound map
-    let now = Instant::now();
-    if let Some((_, last, lock)) = map.get(key).cloned() {
-        if let Some(until) = lock {
-            if now < until {
-                return true;
-            }
-            // lockout expired — check if window also expired, then prune
-            if now.duration_since(last) > AUTH_WINDOW + AUTH_LOCKOUT {
-                map.remove(key);
-                return false;
-            }
-            // lockout expired but still within window — not limited, but keep count
-            return false;
-        } else if now.duration_since(last) > AUTH_WINDOW {
-            map.remove(key);
-            return false;
+#[derive(Clone, Copy)]
+struct Attempts {
+    fails: u32,
+    last: Instant,
+    locked_until: Option<Instant>,
+}
+
+impl Attempts {
+    fn fresh(now: Instant) -> Self {
+        Self { fails: 0, last: now, locked_until: None }
+    }
+    fn locked(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|until| now < until)
+    }
+    /// Neither locked nor inside the counting window — safe to forget.
+    fn stale(&self, now: Instant) -> bool {
+        !self.locked(now) && now.duration_since(self.last) > AUTH_WINDOW
+    }
+}
+
+struct Limiter {
+    map: HashMap<String, Attempts>,
+    cap: usize,
+}
+
+fn client_key(client: &str) -> String {
+    format!("c|{client}")
+}
+
+fn pair_key(client: &str, email: &str) -> String {
+    format!("p|{client}|{}", email.trim().to_lowercase())
+}
+
+impl Limiter {
+    fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), cap }
+    }
+
+    fn key_locked(&mut self, key: &str, now: Instant) -> bool {
+        let Some(a) = self.map.get(key).copied() else { return false };
+        if a.stale(now) {
+            self.map.remove(key);
+        }
+        a.locked(now)
+    }
+
+    fn limited(&mut self, client: &str, email: &str, now: Instant) -> bool {
+        self.key_locked(&client_key(client), now) || self.key_locked(&pair_key(client, email), now)
+    }
+
+    fn fail(&mut self, client: &str, email: &str, now: Instant) {
+        self.bump(client_key(client), MAX_CLIENT_FAILS, now);
+        self.bump(pair_key(client, email), MAX_AUTH_FAILS, now);
+    }
+
+    /// A good password clears that pair only; the client's spray counter stays.
+    fn success(&mut self, client: &str, email: &str) {
+        self.map.remove(&pair_key(client, email));
+    }
+
+    fn bump(&mut self, key: String, limit: u32, now: Instant) {
+        if !self.map.contains_key(&key) {
+            self.make_room(now);
+        }
+        let entry = self.map.entry(key).or_insert_with(|| Attempts::fresh(now));
+        if entry.stale(now) {
+            *entry = Attempts::fresh(now);
+        }
+        entry.fails += 1;
+        entry.last = now;
+        if entry.fails >= limit {
+            entry.locked_until = Some(now + AUTH_LOCKOUT);
         }
     }
-    false
-}
-fn auth_record_failure(key: &str) {
-    let mut map = attempts_map().lock().unwrap();
-    let now = Instant::now();
-    // prune if expired before insert
-    if let Some((_, last, lock)) = map.get(key).cloned() {
-        let expired = if let Some(until) = lock {
-            now >= until && now.duration_since(last) > AUTH_WINDOW + AUTH_LOCKOUT
-        } else {
-            now.duration_since(last) > AUTH_WINDOW
-        };
-        if expired {
-            map.remove(key);
+
+    /// Global bound: drop stale keys, then (still full) the oldest unlocked
+    /// one — locked keys go last so a spray can't flush a live lockout.
+    fn make_room(&mut self, now: Instant) {
+        if self.map.len() < self.cap {
+            return;
+        }
+        self.map.retain(|_, a| !a.stale(now));
+        if self.map.len() < self.cap {
+            return;
+        }
+        let victim = self.map.iter().min_by_key(|(_, a)| (a.locked(now), a.last)).map(|(k, _)| k.clone());
+        if let Some(k) = victim {
+            self.map.remove(&k);
         }
     }
-    let entry = map.entry(key.to_string()).or_insert((0, now, None));
-    if now.duration_since(entry.1) > AUTH_WINDOW {
-        entry.0 = 0;
-        entry.2 = None;
-    }
-    entry.0 += 1;
-    entry.1 = now;
-    if entry.0 >= MAX_AUTH_FAILS {
-        entry.2 = Some(now + AUTH_LOCKOUT);
-    }
 }
-fn auth_record_success(key: &str) {
-    let mut map = attempts_map().lock().unwrap();
-    map.remove(key);
+
+static LIMITER: OnceLock<Mutex<Limiter>> = OnceLock::new();
+
+fn limiter() -> MutexGuard<'static, Limiter> {
+    LIMITER
+        .get_or_init(|| Mutex::new(Limiter::new(MAX_TRACKED)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
-fn auth_client_key(email: &str, headers: &HeaderMap) -> String {
-    // R11.5: ignore client-supplied XFF/X-Real-IP by default (spoofable via `curl -H "X-Forwarded-For: ..."`).
-    // Only trust proxy headers when explicitly opted in via ANCHOR_TRUSTED_PROXY=1 (hosted behind real proxy).
+
+/// R11.5: client-supplied XFF/X-Real-IP are spoofable, so they count only
+/// behind `ANCHOR_TRUSTED_PROXY=1`; otherwise the socket peer IP.
+fn client_id(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     if std::env::var("ANCHOR_TRUSTED_PROXY").as_deref() == Ok("1") {
-        if let Some(ip) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok())) {
-            return format!("{}:{}", email.to_lowercase(), ip.split(',').next().unwrap_or(ip).trim());
+        let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(ip) = hdr("x-forwarded-for").or_else(|| hdr("x-real-ip")) {
+            let first = ip.split(',').next().unwrap_or(ip).trim();
+            if !first.is_empty() {
+                return first.to_string();
+            }
         }
     }
-    email.to_lowercase()
+    peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+}
+
+fn too_many() -> (StatusCode, Json<Value>) {
+    (StatusCode::TOO_MANY_REQUESTS, Json(json!({"detail": "Too many attempts, try again shortly"})))
 }
 
 pub fn auth_enabled() -> bool {
@@ -126,7 +190,7 @@ fn valid_email(s: &str) -> Option<String> {
     Some(v)
 }
 
-// --- PBKDF2 ---
+// --- PBKDF2 (CPU-bound: callers run these inside `spawn_blocking`) ---
 pub fn hash_password(password: &str) -> String {
     let mut salt_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt_bytes);
@@ -181,15 +245,7 @@ pub fn decode_token(token: &str) -> Result<serde_json::Value, String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(auth_secret().as_bytes()).map_err(|e| e.to_string())?;
     mac.update(signing_input.as_bytes());
     let expected = b64url_encode(&mac.finalize().into_bytes());
-    // constant-time
-    if expected.len() != s.len() {
-        return Err("bad signature".to_string());
-    }
-    let mut diff = 0u8;
-    for (a, b) in expected.bytes().zip(s.bytes()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    if !crate::common::ct_eq(&expected, s) {
         return Err("bad signature".to_string());
     }
     let payload_bytes = b64url_decode(p).ok_or("bad payload")?;
@@ -229,50 +285,82 @@ fn is_public_path(path: &str, method: &axum::http::Method) -> bool {
     false
 }
 
-pub async fn require_auth_middleware(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    if !auth_enabled() {
-        return Ok(next.run(request).await);
+/// The signed-in account, set on the request by the auth middleware.
+#[derive(Clone, Debug)]
+pub struct AuthUser {
+    pub id: i64,
+    pub email: String,
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get("authorization").and_then(|v| v.to_str().ok())?;
+    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// R50.4: 401s carry `{"detail"}` like every other error.
+fn unauthorized(detail: &str) -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({"detail": detail}))).into_response()
+}
+
+/// Accounts are never deleted, so a confirmed id is remembered for a minute
+/// instead of opening the database on every request (R50.4).
+const USER_CACHE_TTL: Duration = Duration::from_secs(60);
+const USER_CACHE_CAP: usize = 1024;
+static KNOWN_USERS: OnceLock<Mutex<HashMap<(String, i64), Instant>>> = OnceLock::new();
+
+fn known_users() -> MutexGuard<'static, HashMap<(String, i64), Instant>> {
+    KNOWN_USERS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Fails closed: a database that can't be read means "no such user".
+async fn user_exists(data_dir: &str, uid: i64) -> bool {
+    let key = (data_dir.to_string(), uid);
+    if known_users().get(&key).is_some_and(|seen| seen.elapsed() < USER_CACHE_TTL) {
+        return true;
     }
-    let path = request.uri().path().to_string();
-    let method = request.method().clone();
-    if is_public_path(&path, &method) {
-        return Ok(next.run(request).await);
-    }
-    let auth_header = request.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let token = if let Some(t) = auth_header.strip_prefix("Bearer ") {
-        t.trim()
-    } else if let Some(t) = auth_header.strip_prefix("bearer ") {
-        t.trim()
-    } else {
-        ""
-    };
-    if token.is_empty() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let data = decode_token(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let uid = data.get("sub").and_then(|v| v.as_i64()).unwrap_or(0);
-    if uid == 0 {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let data_dir = state.data_dir.clone();
-    let exists: bool = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        if let Ok(conn) = crate::db::init_db(&db_path) {
-            conn.query_row("SELECT 1 FROM users WHERE id=?1", [uid], |_| Ok(())).is_ok()
-        } else {
-            false
-        }
+    let dir = data_dir.to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&dir).ok()?;
+        conn.query_row("SELECT 1 FROM users WHERE id=?1", [uid], |_| Ok(())).ok()
     })
     .await
-    .unwrap_or(false);
-    if !exists {
-        return Err(StatusCode::UNAUTHORIZED);
+    .ok()
+    .flatten()
+    .is_some();
+    if found {
+        let mut cache = known_users();
+        if cache.len() >= USER_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Instant::now());
     }
-    Ok(next.run(request).await)
+    found
+}
+
+/// One token check for the middleware and `/auth/me`.
+async fn authenticate(data_dir: &str, headers: &HeaderMap) -> Result<AuthUser, &'static str> {
+    let token = bearer_token(headers).ok_or("Not authenticated")?;
+    let data = decode_token(token).map_err(|_| "Invalid or expired token")?;
+    let id = data.get("sub").and_then(|v| v.as_i64()).filter(|id| *id > 0).ok_or("Invalid or expired token")?;
+    let email = data.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !user_exists(data_dir, id).await {
+        return Err("User not found");
+    }
+    Ok(AuthUser { id, email })
+}
+
+pub async fn require_auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    if !auth_enabled() || is_public_path(request.uri().path(), request.method()) {
+        return next.run(request).await;
+    }
+    match authenticate(&state.data_dir, request.headers()).await {
+        Ok(user) => {
+            request.extensions_mut().insert(user);
+            next.run(request).await
+        }
+        Err(detail) => unauthorized(detail),
+    }
 }
 
 // --- Handlers ---
@@ -286,11 +374,17 @@ pub struct AuthIn {
     pub password: String,
 }
 
+type AuthErr = (StatusCode, Json<Value>);
+
+fn join_err(e: tokio::task::JoinError) -> AuthErr {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()})))
+}
+
 /// R50.2: signup creates the first account only. Once `users` has a row,
 /// every later signup is 403 (login is unchanged). The check and the insert
 /// share one `BEGIN IMMEDIATE` write transaction, so two racing first
 /// signups can't both win; any early return rolls back on drop.
-fn insert_first_user(conn: &mut rusqlite::Connection, email: &str, hash: &str) -> Result<i64, (StatusCode, Json<Value>)> {
+fn insert_first_user(conn: &mut rusqlite::Connection, email: &str, hash: &str) -> Result<i64, AuthErr> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(crate::common::db_err)?;
@@ -308,120 +402,96 @@ fn insert_first_user(conn: &mut rusqlite::Connection, email: &str, hash: &str) -
     Ok(id)
 }
 
-pub async fn signup_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<AuthIn>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+/// Shared front half of signup/login: auth on, client not locked out, email valid.
+fn admit(peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap, email_raw: &str) -> Result<(String, String), AuthErr> {
     if !auth_enabled() {
         return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Auth disabled (set ANCHOR_AUTH_SECRET)"}))));
     }
-    let email_raw = payload.email.clone();
-    let rate_key = auth_client_key(&email_raw, &headers);
-    if auth_rate_limited(&rate_key) {
-        return Err((StatusCode::TOO_MANY_REQUESTS, Json(json!({"detail": "Too many attempts, try again shortly"}))));
+    let client = client_id(peer.map(|c| c.0), headers);
+    if limiter().limited(&client, email_raw, Instant::now()) {
+        return Err(too_many());
     }
-    let email = match valid_email(&payload.email) {
-        Some(e) => e,
-        None => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "invalid email"})))),
-    };
+    let email = valid_email(email_raw)
+        .ok_or_else(|| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "invalid email"}))))?;
+    Ok((client, email))
+}
+
+fn token_response(user_id: i64, email: &str) -> Result<Value, AuthErr> {
+    let token = create_token(user_id, email).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))))?;
+    Ok(json!({"access_token": token, "token_type": "bearer", "user": {"id": user_id, "email": email}}))
+}
+
+pub async fn signup_handler(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthIn>,
+) -> Result<(StatusCode, Json<Value>), AuthErr> {
+    let (client, email) = admit(peer, &headers, &payload.email)?;
     if payload.password.len() < 8 {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "Password must be >=8 chars"}))));
     }
     let data_dir = state.data_dir.clone();
     let email_clone = email.clone();
-    let hash = hash_password(&payload.password);
-    let res = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        let mut conn = crate::common::open_db_path(&db_path);
+    let password = payload.password;
+    let user_id = tokio::task::spawn_blocking(move || {
+        let hash = hash_password(&password);
+        let mut conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
         insert_first_user(&mut conn, &email_clone, &hash)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))?;
-    let user_id = res?;
-    auth_record_success(&rate_key);
-    let token = create_token(user_id, &email).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))))?;
-    Ok((StatusCode::CREATED, Json(json!({"access_token": token, "token_type": "bearer", "user": {"id": user_id, "email": email}}))))
+    .map_err(join_err)??;
+    limiter().success(&client, &email);
+    Ok((StatusCode::CREATED, Json(token_response(user_id, &email)?)))
+}
+
+/// The account id when `email` + `password` match; PBKDF2 runs here, off the runtime.
+fn check_credentials(data_dir: &str, email: &str, password: &str) -> Result<Option<i64>, AuthErr> {
+    let conn = crate::common::try_open_data_db(data_dir).map_err(crate::common::db_err)?;
+    let row = conn.query_row("SELECT id, password_hash FROM users WHERE email=?1", [email], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    });
+    match row {
+        Ok((uid, hash)) => Ok(verify_password(password, &hash).then_some(uid)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(crate::common::db_err(e)),
+    }
 }
 
 pub async fn login_handler(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(payload): Json<AuthIn>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth_enabled() {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Auth disabled"}))));
-    }
-    let email_raw = payload.email.clone();
-    let rate_key = auth_client_key(&email_raw, &headers);
-    if auth_rate_limited(&rate_key) {
-        return Err((StatusCode::TOO_MANY_REQUESTS, Json(json!({"detail": "Too many attempts, try again shortly"}))));
-    }
-    let email = match valid_email(&payload.email) {
-        Some(e) => e,
-        None => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "invalid email"})))),
-    };
+) -> Result<Json<Value>, AuthErr> {
+    let (client, email) = admit(peer, &headers, &payload.email)?;
     let data_dir = state.data_dir.clone();
     let email_clone = email.clone();
-    let pw = payload.password.clone();
-    let row: Option<(i64, String)> = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        let conn = crate::common::open_db_path(&db_path);
-        let res: Result<(i64, String), _> = conn.query_row("SELECT id, password_hash FROM users WHERE email=?1", [&email_clone], |r| Ok((r.get(0)?, r.get(1)?)));
-        res.ok()
-    })
-    .await
-    .unwrap();
-    let (uid, ph) = match row {
-        Some(v) => v,
-        None => {
-            auth_record_failure(&rate_key);
-            return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "Invalid credentials"}))));
-        },
-    };
-    if !verify_password(&pw, &ph) {
-        auth_record_failure(&rate_key);
+    let password = payload.password;
+    let matched = tokio::task::spawn_blocking(move || check_credentials(&data_dir, &email_clone, &password))
+        .await
+        .map_err(join_err)??;
+    let Some(uid) = matched else {
+        limiter().fail(&client, &email, Instant::now());
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "Invalid credentials"}))));
-    }
-    auth_record_success(&rate_key);
-    let token = create_token(uid, &email).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))))?;
-    Ok(Json(json!({"access_token": token, "token_type": "bearer", "user": {"id": uid, "email": email}})))
+    };
+    limiter().success(&client, &email);
+    Ok(Json(token_response(uid, &email)?))
 }
 
 pub async fn me_handler(
     State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, Response> {
     if !auth_enabled() {
-        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Auth disabled"}))));
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Auth disabled"}))).into_response());
     }
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let token = if let Some(stripped) = auth.strip_prefix("Bearer ") {
-        stripped.trim()
-    } else if let Some(stripped) = auth.strip_prefix("bearer ") {
-        stripped.trim()
-    } else {
-        ""
+    let user = match user {
+        Some(Extension(u)) => u,
+        None => authenticate(&state.data_dir, &headers).await.map_err(unauthorized)?,
     };
-    if token.is_empty() {
-        return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "Not authenticated"}))));
-    }
-    let data = decode_token(token).map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({"detail": e}))))?;
-    let uid = data.get("sub").and_then(|v| v.as_i64()).unwrap_or(0);
-    let email = data.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    // verify user exists
-    let data_dir = state.data_dir.clone();
-    let exists: bool = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        let conn = crate::common::open_db_path(&db_path);
-        conn.query_row("SELECT 1 FROM users WHERE id=?1", [uid], |_| Ok(())).is_ok()
-    })
-    .await
-    .unwrap();
-    if !exists {
-        return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "User not found"}))));
-    }
-    Ok(Json(json!({"id": uid, "email": email})))
+    Ok(Json(json!({"id": user.id, "email": user.email})))
 }
 
 #[cfg(test)]
@@ -438,6 +508,92 @@ mod tests {
         let h = hash_password("correct horse battery staple");
         assert!(verify_password("correct horse battery staple", &h));
         assert!(!verify_password("wrong", &h));
+    }
+
+    /// R43.21/R50.4: a lockout is scoped to (client, email) — user A's
+    /// failures lock neither user B nor user A from another address.
+    #[test]
+    fn lockout_is_scoped_to_client_and_email() {
+        let mut lim = Limiter::new(MAX_TRACKED);
+        let now = Instant::now();
+        for _ in 0..MAX_AUTH_FAILS {
+            assert!(!lim.limited("10.0.0.1", "a@example.com", now));
+            lim.fail("10.0.0.1", "a@example.com", now);
+        }
+        assert!(lim.limited("10.0.0.1", "a@example.com", now));
+        assert!(lim.limited("10.0.0.1", " A@Example.com ", now), "email is normalised");
+        assert!(!lim.limited("10.0.0.1", "b@example.com", now), "user B on the same address");
+        assert!(!lim.limited("10.0.0.2", "a@example.com", now), "user A from another address");
+        // The lockout ends, and the counter starts over.
+        let later = now + AUTH_LOCKOUT + AUTH_WINDOW + Duration::from_secs(1);
+        assert!(!lim.limited("10.0.0.1", "a@example.com", later));
+        lim.fail("10.0.0.1", "a@example.com", later);
+        assert!(!lim.limited("10.0.0.1", "a@example.com", later));
+    }
+
+    /// A good password clears the pair, not the client's spray counter.
+    #[test]
+    fn success_clears_pair_only() {
+        let mut lim = Limiter::new(MAX_TRACKED);
+        let now = Instant::now();
+        for _ in 0..MAX_AUTH_FAILS - 1 {
+            lim.fail("10.0.0.1", "a@example.com", now);
+        }
+        lim.success("10.0.0.1", "a@example.com");
+        lim.fail("10.0.0.1", "a@example.com", now);
+        assert!(!lim.limited("10.0.0.1", "a@example.com", now));
+        assert_eq!(lim.map[&client_key("10.0.0.1")].fails, MAX_AUTH_FAILS);
+    }
+
+    /// A spray of random emails from one address stops at the client cap.
+    #[test]
+    fn spray_from_one_client_is_capped() {
+        let mut lim = Limiter::new(MAX_TRACKED);
+        let now = Instant::now();
+        let mut tried = 0;
+        for i in 0..10_000 {
+            let email = format!("u{i}@example.com");
+            if lim.limited("10.0.0.9", &email, now) {
+                break;
+            }
+            lim.fail("10.0.0.9", &email, now);
+            tried += 1;
+        }
+        assert_eq!(tried, MAX_CLIENT_FAILS);
+        assert!(lim.map.len() <= MAX_CLIENT_FAILS as usize + 1);
+        assert!(!lim.limited("10.0.0.10", "u0@example.com", now), "other clients unaffected");
+    }
+
+    /// Many clients x many emails never grow the map past its cap, and a
+    /// live lockout survives the churn.
+    #[test]
+    fn map_is_globally_bounded() {
+        let cap = 64;
+        let mut lim = Limiter::new(cap);
+        let now = Instant::now();
+        for _ in 0..MAX_AUTH_FAILS {
+            lim.fail("10.0.0.1", "victim@example.com", now);
+        }
+        for i in 0..5_000u32 {
+            let client = format!("172.16.{}.{}", i / 256, i % 256);
+            lim.fail(&client, &format!("x{i}@example.com"), now + Duration::from_millis(u64::from(i)));
+            assert!(lim.map.len() <= cap, "map grew to {}", lim.map.len());
+        }
+        assert!(lim.limited("10.0.0.1", "victim@example.com", now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn client_id_ignores_proxy_headers_unless_trusted() {
+        let _g = env_lock();
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
+        let peer: SocketAddr = "192.0.2.5:4242".parse().unwrap();
+        std::env::remove_var("ANCHOR_TRUSTED_PROXY");
+        assert_eq!(client_id(Some(peer), &h), "192.0.2.5");
+        assert_eq!(client_id(None, &h), "unknown");
+        std::env::set_var("ANCHOR_TRUSTED_PROXY", "1");
+        assert_eq!(client_id(Some(peer), &h), "203.0.113.7");
+        std::env::remove_var("ANCHOR_TRUSTED_PROXY");
     }
 
     #[test]
@@ -490,6 +646,31 @@ mod tests {
         let req = Request::builder()
             .uri("/sources")
             .method("POST")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        // R50.4: the 401 carries `{"detail"}` like every other error.
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).expect("401 body is JSON");
+        assert_eq!(v["detail"], "Not authenticated");
+        let bad = Request::builder()
+            .uri("/sources")
+            .method("POST")
+            .header("authorization", "Bearer not.a.token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(bad).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).expect("401 body is JSON");
+        assert_eq!(v["detail"], "Invalid or expired token");
+        // A valid token for an account that doesn't exist is refused too.
+        let ghost = create_token(999, "ghost@example.com").unwrap();
+        let req = Request::builder()
+            .uri("/sources")
+            .method("GET")
+            .header("authorization", format!("Bearer {ghost}"))
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();

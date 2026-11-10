@@ -48,7 +48,7 @@ command or action and wait.
    as `***set***` on read, and are never logged. To change one, send the new
    value; to keep one, send `***set***` or omit the field; an explicit `""`
    clears it. Never echo secrets into chat, logs, or shell history.
-6. **Never:** edit the SQLite file, set `ANCHOR_CSRF_DISABLE=1`, delete the data
+6. **Never:** edit the SQLite file, bypass the CSRF token, delete the data
    dir to "fix" things, or send `sensitive` content to an untrusted cloud
    provider — the app gates that for a reason.
 
