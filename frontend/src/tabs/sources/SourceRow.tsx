@@ -8,6 +8,7 @@ import type { Job, Source } from "../../types";
 import { JobStopButton, StopNoteLine } from "../../JobStopButton";
 import { useJobStop } from "../../useJobStop";
 import { SourceEditForm } from "./SourceForm";
+import { docCountLabel, sourceHealth, type HealthTone } from "./sourceHealth";
 
 function jobLabel(job: Job): string {
   if (job.status === "pending") return `Queued ${job.kind} #${job.id}`;
@@ -21,6 +22,14 @@ function jobLabel(job: Job): string {
   }
   return `${verb} #${job.id}…`;
 }
+
+const TONE_STYLE: Record<HealthTone, React.CSSProperties> = {
+  ok: { background: theme.greenBg, color: theme.greenText },
+  busy: { background: theme.blueBg, color: theme.text },
+  warn: { background: theme.amberBg, color: theme.amber },
+  bad: { background: theme.redBg, color: theme.redText },
+  idle: { background: theme.mutedBg, color: theme.textMuted },
+};
 
 const LABEL_ALLOWS: Record<string, string> = {
   public: "answerable in shared/public scope",
@@ -61,6 +70,16 @@ export function SourceRow({
   const stopper = useJobStop(onChanged);
   // R30.1: sync + reclassify share one slot per source; embed jobs don't block them.
   const syncJob = jobs.find((j) => j.kind === "sync" || j.kind === "reclassify");
+  // R50.39: document count per row — the `GET /items` total for this source
+  // (one row fetched); re-read when a sync lands.
+  const docs = useQuery({
+    queryKey: ["source-doc-count", source.id, source.last_synced_at],
+    queryFn: () => api.listItems({ source_id: source.id, limit: 1 }).then((r) => r.total),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const health = sourceHealth(source, jobs);
+  const docLabel = docCountLabel(docs.data);
 
   function configSummary(): string {
     if (source.connector === "folder") return config.path ? config.path : "folder source";
@@ -126,23 +145,12 @@ export function SourceRow({
             ) : (
               source.name
             )}
-            {source.error_count > 0 && (
-              <span
-                style={{
-                  marginLeft: 8,
-                  fontSize: 11,
-                  background: theme.redBg,
-                  color: theme.redText,
-                  padding: "0.1rem 0.5rem",
-                  borderRadius: radius,
-                  fontWeight: 700,
-                }}
-              >
-                sync failing ×{source.error_count}
-              </span>
-            )}
+            <span title={health.detail} style={{ ...styles.health, ...TONE_STYLE[health.tone] }}>
+              {health.label}
+            </span>
           </div>
         <div style={{ fontSize: 12, color: theme.textMuted }}>
+          {docLabel && <>{docLabel} · </>}
           {source.connector} · last sync: {source.last_synced_at ? new Date(source.last_synced_at).toLocaleString() : "never"}
         </div>
         <div style={{ fontSize: 12, fontFamily: theme.mono, color: theme.textMuted, marginTop: 2, overflowWrap: "anywhere" }} title={configSummary()}>
@@ -197,15 +205,19 @@ export function SourceRow({
           <button onClick={() => startJob(source.id, "reclassify")} disabled={!!syncJob || busy} style={commonStyles.button}>
             {syncJob?.kind === "reclassify" ? "Reclassifying…" : "Reclassify"}
           </button>
-          <button
-            onClick={() => deleteSource(source.id, source.name)}
-            disabled={jobs.length > 0}
-            title={jobs.length > 0 ? "Stop the active jobs first" : "Delete this source and its synced data"}
-            style={{ ...commonStyles.button, background: theme.redBg }}
-          >
-            Delete
-          </button>
         </div>
+      </div>
+      {/* R50.39: Delete is not a peer of Sync/Edit — a quiet destructive link
+          on its own line, away from the everyday cluster. */}
+      <div style={styles.deleteRow}>
+        <button
+          onClick={() => deleteSource(source.id, source.name)}
+          disabled={jobs.length > 0}
+          title={jobs.length > 0 ? "Stop the active jobs first" : "Delete this source and its synced data"}
+          style={{ ...styles.deleteLink, opacity: jobs.length > 0 ? 0.5 : 1, cursor: jobs.length > 0 ? "not-allowed" : "pointer" }}
+        >
+          Delete source…
+        </button>
       </div>
       {editing && (
         <SourceEditForm
@@ -221,3 +233,9 @@ export function SourceRow({
     </li>
   );
 }
+
+const styles: Record<string, React.CSSProperties> = {
+  health: { marginLeft: 8, fontSize: 11, padding: "0.1rem 0.5rem", borderRadius: radius, fontWeight: 600, whiteSpace: "nowrap" },
+  deleteRow: { display: "flex", justifyContent: "flex-end", marginTop: 4 },
+  deleteLink: { background: "none", border: "none", padding: 0, color: theme.red, textDecoration: "underline", fontSize: 12 },
+};
