@@ -191,9 +191,23 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:8000/health
+      - name: Boots with ANCHOR_AUTH_SECRET — signup, Bearer route 200, no token 401 (R50.3)
+        # A real Team boot needs ANCHOR_AUTH_SECRET (0.0.0.0 is refused without it).
+        # The secret is a throwaway per run; the edition override stands in for the license.
+        run: |
+          docker rm -f ac-smoke
+          docker run -d --name ac-auth -e ANCHOR_EDITION=personal \
+            -e ANCHOR_AUTH_SECRET="$(openssl rand -hex 32)" -p 8000:8000 anchorcore:team
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then break; fi
+            sleep 1
+          done
+          bash scripts/ci_team_auth_smoke.sh http://127.0.0.1:8000
       - name: Container logs on failure
         if: failure()
-        run: docker logs ac-smoke || true
+        run: |
+          docker logs ac-smoke || true
+          docker logs ac-auth || true
       - name: Cleanup
         if: always()
-        run: docker rm -f ac-smoke || true
+        run: docker rm -f ac-smoke ac-auth || true

@@ -66,23 +66,101 @@ async function isCsrfRefusal(res: Response): Promise<boolean> {
   return res.status === 403 && (await res.clone().text()).includes("CSRF");
 }
 
+// R50.3 (Team): with `ANCHOR_AUTH_SECRET` set, every API route but /health,
+// /csrf and /auth/{status,login,signup} needs `Authorization: Bearer`. The
+// token lives in localStorage (best effort: a blocked store means signing in
+// again per page load); a 401 drops it and tells the AuthGate to show sign-in.
+const AUTH_TOKEN_KEY = "anchor-auth-token";
+let authToken: string | null | undefined;
+
+export function getAuthToken(): string | null {
+  if (authToken === undefined) {
+    try {
+      authToken = localStorage.getItem(AUTH_TOKEN_KEY);
+    } catch {
+      authToken = null;
+    }
+  }
+  return authToken;
+}
+
+export function setAuthToken(token: string | null): void {
+  authToken = token;
+  try {
+    if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+    else localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    // storage blocked: the token lives for this page only
+  }
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+/** Called on every 401 from the app (never for a wrong password at sign-in). */
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+/** The sign-in form's own calls: a 401 there is a wrong password, shown in the form. */
+const AUTH_FORM_PATHS = new Set(["/auth/login", "/auth/signup"]);
+
+function handleUnauthorized(path: string, res: Response): void {
+  if (res.status !== 401 || AUTH_FORM_PATHS.has(path)) return;
+  setAuthToken(null);
+  unauthorizedListeners.forEach((listener) => listener());
+}
+
+export type AuthUser = { id: number; email: string };
+type AuthSession = { access_token: string; token_type: string; user: AuthUser };
+
+/** `{enabled}`: open without a token, so it decides whether to show sign-in. */
+export const authStatus = () => request<{ enabled: boolean }>("/auth/status");
+
+/** The signed-in account; a 401 here means the stored token is gone or expired. */
+export const authMe = () => request<AuthUser>("/auth/me");
+
+async function authForm(path: "/auth/login" | "/auth/signup", email: string, password: string): Promise<AuthUser> {
+  const session = await request<AuthSession>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  setAuthToken(session.access_token);
+  return session.user;
+}
+
+export const signIn = (email: string, password: string) => authForm("/auth/login", email, password);
+/** Works only while the instance has no account (R50.2); after that a 403 says why. */
+export const createFirstAccount = (email: string, password: string) => authForm("/auth/signup", email, password);
+/** Tokens are stateless on the server: signing out forgets this browser's copy. */
+export const signOut = () => setAuthToken(null);
+
 /** Every call to the app goes through here: the UI client header (R35.5),
- *  the CSRF token on mutations (R7.1, refreshed once when stale) and the timeout. */
+ *  the Bearer token when signed in (R50.3), the CSRF token on mutations
+ *  (R7.1, refreshed once when stale) and the timeout. A 401 drops the token. */
 async function send(path: string, init: RequestInit = {}, timeoutMs: number | null = REQUEST_TIMEOUT_MS): Promise<Response> {
   const mutating = MUTATING.has((init.method ?? "GET").toUpperCase()) && path !== "/csrf";
   const attempt = async () => {
     const token = mutating ? await getCsrfToken() : null;
+    const bearer = getAuthToken();
     const headers: Record<string, string> = {
       "X-Anchor-Client": "ui",
       ...(init.headers as Record<string, string> | undefined),
       ...(token ? { "X-CSRF-Token": token } : {}),
+      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
     };
     return fetchWithTimeout(path, { ...init, headers }, timeoutMs);
   };
-  const res = await attempt();
-  if (!mutating || !(await isCsrfRefusal(res))) return res;
-  csrfToken = null;
-  return attempt();
+  let res = await attempt();
+  if (mutating && (await isCsrfRefusal(res))) {
+    csrfToken = null;
+    res = await attempt();
+  }
+  handleUnauthorized(path, res);
+  return res;
 }
 
 async function request<T>(path: string, init?: RequestInit, timeoutMs: number | null = REQUEST_TIMEOUT_MS): Promise<T> {

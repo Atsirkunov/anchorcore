@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { settingsSection, useRoute, type Tab } from "./useRoute";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
+import { useAuth } from "./authState";
 import { followSystem, readMode } from "./themeMode";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { askNotice, modelIssues } from "./modelHealth";
@@ -47,6 +48,8 @@ export default function App() {
   const [focusJobs, setFocusJobs] = useState(0);
   // B37: projects come from the shared context (no duplicate fetch here)
   const { projects } = useProjects();
+  // R50.3: null in personal mode (no auth), so the header is unchanged there.
+  const auth = useAuth();
 
   // B37: health + running-jobs polling via TanStack Query (replaces setInterval)
   const { data: health, isError: healthError } = useQuery({
@@ -168,6 +171,11 @@ export default function App() {
         >
           Settings
         </button>
+        {auth && (
+          <button onClick={auth.signOut} title={`Signed in as ${auth.email}`} style={styles.signOut}>
+            Sign out
+          </button>
+        )}
       </header>
       <UpdateBanner onOpen={() => navigate("settings", "updates")} />
       {bannerVisible && (
@@ -332,6 +340,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 14,
   },
   tabActive: { color: theme.text, borderBottom: `2px solid ${theme.text}`, fontWeight: 600 },
+  signOut: { background: "none", border: "none", padding: 0, color: theme.textMuted, cursor: "pointer", fontSize: 13 },
   banner: {
     display: "flex",
     alignItems: "flex-start",

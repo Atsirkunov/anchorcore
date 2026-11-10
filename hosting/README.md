@@ -11,10 +11,15 @@
 
 ```bash
 # from the repo root
-cp hosting/.env.example hosting/.env     # edit: license + models + access URL
+cp hosting/.env.example hosting/.env     # edit: license + ANCHOR_AUTH_SECRET + models + access URL
 docker compose -f hosting/docker-compose.yml up --build
-# app at http://localhost:8000
+# app at http://localhost:8000 — first visit: "Create the first account"
 ```
+
+`ANCHOR_AUTH_SECRET` is required: Compose stops with
+`set ANCHOR_AUTH_SECRET in hosting/.env` until it holds a value
+(`openssl rand -hex 32`), because the Team binary refuses to bind `0.0.0.0`
+without it.
 
 Build without Compose:
 
@@ -24,6 +29,7 @@ docker run -d --name anchorcore -p 8000:8000 \
   -v anchorcore-data:/data \
   -v "$PWD/license.json:/data/license.json:ro" \
   -e ANCHOR_LICENSE_FILE=/data/license.json \
+  -e ANCHOR_AUTH_SECRET="$(openssl rand -hex 32)" \
   -e ANCHOR_OLLAMA_BASE_URL=http://host.docker.internal:11434 \
   anchorcore:team
 ```
@@ -72,6 +78,11 @@ Same options as Personal:
   non-loopback bind: Team refuses to boot
   on `0.0.0.0` without it, because Host/Origin checks authenticate nothing
   against non-browser clients.
+- With the secret set, the app opens on a sign-in screen ("First time here?
+  Create the first account" on a fresh instance). The browser keeps the
+  token in local storage until **Sign out** (header) or until it expires
+  (`ANCHOR_AUTH_TOKEN_HOURS`, default 168), then asks again. Keep the secret
+  stable: changing it signs everyone out.
 
 ## Operations
 
