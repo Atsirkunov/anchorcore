@@ -592,6 +592,44 @@ async fn onboarding_state_delta_on_fresh_server() {
     assert_eq!(after["needs_wizard"], false, "{after}");
 }
 
+/// R50.21: the wizard's "Try the sample corpus" works from a release-build
+/// layout — the binary alone in a folder, no `sample/` beside it or in the
+/// working directory. The corpus is embedded, written under the data dir on
+/// request, never overwrites a person's edit, and syncs as a folder source.
+#[tokio::test]
+async fn sample_corpus_materializes_from_a_relocated_binary() {
+    let srv = TestServer::start_relocated().await;
+    let want = srv.dir.path().join("sample");
+    let ob = srv.get_json("/system/onboarding").await;
+    assert_eq!(ob["sample"]["available"], true, "{ob}");
+    assert_eq!(ob["sample"]["path"], json!(want.to_string_lossy()), "{ob}");
+    assert!(!want.exists(), "onboarding must not write the sample");
+
+    let resp = srv.post_empty("/system/sample").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: Value = resp.json().await.expect("sample json");
+    assert_eq!(first["path"], ob["sample"]["path"], "{first}");
+    let total = first["written"].as_u64().expect("written");
+    assert!(total >= 10, "{first}");
+    assert_eq!(first["kept"], 0, "{first}");
+
+    // Idempotent; a person's edit in their copy survives.
+    std::fs::write(want.join("people.md"), "# People\n\nedited locally\n").expect("edit");
+    let again: Value = srv.post_empty("/system/sample").await.json().await.expect("sample json");
+    assert_eq!((again["written"].as_u64(), again["kept"].as_u64()), (Some(0), Some(total)), "{again}");
+    assert_eq!(std::fs::read_to_string(want.join("people.md")).expect("read"), "# People\n\nedited locally\n");
+
+    // The wizard's next step: a folder source over the returned path.
+    let resp = srv
+        .post("/sources", &json!({"connector": "folder", "name": "Sample company memory", "config": {"path": first["path"]}}))
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let source: Value = resp.json().await.expect("source json");
+    let job = srv.sync_and_wait(source["id"].as_i64().expect("id"), "sync").await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["result"]["items"].as_u64(), Some(total), "{job}");
+}
+
 /// R45.6: the wizard's local-model picker reads RAM + a sized catalog from
 /// onboarding; exactly one model is recommended and it names the field.
 #[tokio::test]

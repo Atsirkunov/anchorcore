@@ -134,7 +134,7 @@ export type OnboardingState = {
   machine?: OnboardingMachine; // R45.6 (absent on older backends)
   sample: {
     available: boolean;
-    path: string | null;
+    path: string | null; // R50.21: where POST /system/sample writes the embedded corpus
   };
 };
 

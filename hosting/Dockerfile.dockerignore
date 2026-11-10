@@ -1,5 +1,5 @@
 # Build context filter for hosting/Dockerfile (BuildKit: <Dockerfile>.dockerignore).
-# Keeps the context small — only frontend/ + rust/ + the served skills are copied in.
+# Keeps the context small — only frontend/ + rust/ + the served skills + sample/ are copied in.
 .git
 .github
 .agents
@@ -18,7 +18,7 @@
 agent
 docs
 website
-sample
+# sample/ stays IN the context: the binary embeds it via include_dir! (R50.21).
 scripts
 build
 dist

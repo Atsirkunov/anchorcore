@@ -31,9 +31,9 @@ Verify a download against `SHA256SUMS` on the release page.
 ## 60-second start
 
 1. Download and run the app (above).
-2. Sources → Local folder → point at the `sample/` demo corpus (download
-   [sample.zip](https://anchorcore.dev/sample.zip) and unzip it, or use the folder
-   in this repo; release zips ship the app only — or use your own files) → Sync.
+2. The first-launch wizard offers **Try the sample corpus** — the `sample/` demo
+   corpus is built into the app and written to your data folder on request — or
+   connect your own folder (Sources → Local folder) → Sync.
 3. Ask: "What was decided about instant payments, and why?" → cited answer.
 4. Optional: **System tab → MCP** connects Claude Code, Codex, opencode, Cursor or
    Claude Desktop to the same index — the app writes the client config for you, so

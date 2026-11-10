@@ -17,11 +17,12 @@ export function SourceStep({ state, onSynced }: { state: OnboardingState | null;
   const [progress, setProgress] = useState<{ total: number; processed: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function runSync(path: string, name: string) {
+  async function runSync(path: string | (() => Promise<string>), name: string) {
     setBusy(true);
     setError(null);
     setProgress(null);
     try {
+      if (typeof path !== "string") path = await path();
       const source = await api.createSource({ connector: "folder", name, config: { path } });
       const job = await api.syncSource(source.id);
       for (;;) {
@@ -50,7 +51,7 @@ export function SourceStep({ state, onSynced }: { state: OnboardingState | null;
       </div>
       {state && state.sources_count > 0 && <div style={styles.hint}>You already have {state.sources_count} source(s). Continue, or add another.</div>}
       {state?.sample.available && state.sample.path && (
-        <button style={{ ...styles.button, background: theme.bgHover, color: theme.text }} disabled={busy} onClick={() => runSync(state.sample.path!, "Sample company memory")}>
+        <button style={{ ...styles.button, background: theme.bgHover, color: theme.text }} disabled={busy} onClick={() => runSync(async () => (await api.prepareSample()).path, "Sample company memory")}>
           {busy ? "Syncing…" : "Try the sample corpus"}
         </button>
       )}
