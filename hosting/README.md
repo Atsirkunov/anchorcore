@@ -66,7 +66,10 @@ Same options as Personal:
 - `http://localhost:8000` works out of the box. For LAN/VPC IPs or a domain,
   add each access URL to `ANCHOR_CORS_ORIGINS` (Host/Origin allowlist).
 - Team logins: `ANCHOR_AUTH_SECRET` enables `/auth` (signup/login, HS256
-  JWT) — and is **required** on any non-loopback bind: Team refuses to boot
+  JWT). Signup creates the **first account only** — once one exists,
+  `POST /auth/signup` is 403 and that account signs in with login (more
+  accounts and roles are not built yet). The secret is **required** on any
+  non-loopback bind: Team refuses to boot
   on `0.0.0.0` without it, because Host/Origin checks authenticate nothing
   against non-browser clients.
 
