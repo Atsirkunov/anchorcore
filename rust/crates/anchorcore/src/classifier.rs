@@ -16,13 +16,6 @@ use std::sync::{Arc, OnceLock};
 
 use crate::settings::SettingsService;
 
-/// Entity kinds new extraction may emit. `document` is retired (R33.6):
-/// status updates and descriptions are notes. Legacy `document`-kind rows
-/// pass through read-only — nothing re-normalizes stored rows.
-pub const KINDS: &[&str] = &["decision", "action", "note"];
-/// Prose buckets. `code` is not a bucket — it skips extraction (R33.2).
-pub const BUCKETS: &[&str] = &["record", "reference"];
-
 /// R33.6 record markers (owner Q1(a) broadened set): the old detect_rules
 /// markers plus agreed/decided/approved, `**Status:**` verdict lines,
 /// `# Decision` titles, and revisit triggers — all word-boundaried, run
@@ -173,7 +166,6 @@ mod tests {
         // R33.2: code is code — no entity extraction from source files, not
         // even from the rules fallback. `code` stays a stored doc_type
         // (chunking signal + badge) but is not a bucket and yields nothing.
-        assert!(!BUCKETS.contains(&"code"));
         let items = classify_rules_typed("We decided to use sqlite-vec for vectors.", "main.rs", "code");
         assert!(items.is_empty());
     }

@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports, unused_variables)]
 //! AnchorCore MCP mode — stdio transport, 6 read-only tools.
 //! R20.8: this is a mode of the single `anchorcore` binary, not a separate
 //! sidecar: `anchorcore mcp` (or a copy named `anchorcore-mcp`).
@@ -655,6 +654,7 @@ fn all_tool_defs() -> Value {
 
 #[derive(Deserialize)]
 struct Request {
+    #[allow(dead_code)] // required on input (a request without it fails to parse), never read
     jsonrpc: String,
     id: Option<Value>,
     method: String,

@@ -391,6 +391,7 @@ fn base_conds(public_only: bool) -> Vec<String> {
     if public_only { vec![PUBLIC_ONLY_COND.to_string()] } else { Vec::new() }
 }
 
+#[cfg(test)]
 fn list_items(conn: &rusqlite::Connection, path_prefix: Option<&str>, source_id: Option<i64>, limit: i64, offset: i64) -> (Vec<Value>, i64) {
     list_items_filtered(conn, &ListFilter { path_prefix, source_id, public_only: false }, limit, offset)
 }

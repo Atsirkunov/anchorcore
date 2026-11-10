@@ -1,4 +1,4 @@
-import type { AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TestConnectionResult, UpdateStatus } from "./types";
+import type { AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
 import type { SkillInstallResult } from "./skillHandle";
 
 export class RequestAbortedError extends Error {
@@ -97,9 +97,6 @@ async function errorMessage(res: Response): Promise<string> {
   try {
     const parsed = JSON.parse(text);
     if (typeof parsed.detail === "string") return parsed.detail;
-    if (Array.isArray(parsed.detail)) {
-      return parsed.detail.map((d: { msg?: string }) => d.msg ?? JSON.stringify(d)).join("; ");
-    }
   } catch {
     // not JSON — fall through
   }
@@ -129,10 +126,10 @@ export const api = {
   health: () => request<Health>("/health"),
 
   // R45.9: decision log + action tracker (same contract as the MCP tools).
-  listDecisions: (f: import("./types").DecisionFilters = {}) =>
-    request<import("./types").RecordListing<"decisions", import("./types").DecisionRecord>>(`/decisions${recordQuery(f)}`),
-  listActions: (f: import("./types").ActionFilters = {}) =>
-    request<import("./types").RecordListing<"actions", import("./types").ActionRecord>>(`/actions${recordQuery(f)}`),
+  listDecisions: (f: DecisionFilters = {}) =>
+    request<RecordListing<"decisions", DecisionRecord>>(`/decisions${recordQuery(f)}`),
+  listActions: (f: ActionFilters = {}) =>
+    request<RecordListing<"actions", ActionRecord>>(`/actions${recordQuery(f)}`),
 
   listSources: () => request<Source[]>("/sources"),
   createSource: (payload: { connector: string; name: string; config: Record<string, string>; label?: string }) =>
@@ -191,7 +188,6 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteProject: (id: number) => request<{ deleted: boolean }>(`/projects/${id}`, { method: "DELETE" }),
-  defaultProject: () => request<Project | null>("/projects/default"),
 
   updateEntity: (id: number, payload: Partial<Pick<Entity, "kind" | "status" | "owner">>) =>
     request<Entity>(`/entities/${id}`, {
@@ -207,9 +203,9 @@ export const api = {
     }),
 
   // R45.13: people-owned glossary (replaces the "Words to confirm" queue).
-  glossary: () => request<import("./types").GlossaryEntry[]>("/glossary"),
+  glossary: () => request<GlossaryEntry[]>("/glossary"),
   addGlossaryEntry: (term: string, expansion: string) =>
-    request<import("./types").GlossaryEntry>("/glossary", {
+    request<GlossaryEntry>("/glossary", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ term, expansion }),
@@ -238,7 +234,7 @@ export const api = {
   systemStatus: () => request<SystemStatus>("/system/status"),
   /** R47.0: redacted bundle for the last query ("it's wrong" flow). */
   getReport: (index = 0) =>
-    request<import("./types").ReportBundle>(`/system/report${index > 0 ? `?index=${index}` : ""}`),
+    request<ReportBundle>(`/system/report${index > 0 ? `?index=${index}` : ""}`),
   /** R29.1: `refresh` performs the GitHub request; without it this only reads the cache. */
   updateStatus: (refresh = false) => request<UpdateStatus>(`/system/update${refresh ? "?refresh=1" : ""}`),
   onboarding: () => request<OnboardingState>("/system/onboarding"),
@@ -352,7 +348,7 @@ export const api = {
       body: JSON.stringify({ models }),
     }),
   ollamaPulls: () => request<{ pulls: PullProgress[] }>("/system/ollama/pulls"),
-  embedModel: () => request<import("./types").EmbedModelStatus>("/system/embed-model"),
+  embedModel: () => request<EmbedModelStatus>("/system/embed-model"),
   downloadEmbedModel: () =>
     request<{ started: boolean; ready: boolean }>("/system/embed-model/download", { method: "POST" }),
 
@@ -361,11 +357,9 @@ export const api = {
     if (params?.item_id) q.set("item_id", String(params.item_id));
     if (params?.source_id) q.set("source_id", String(params.source_id));
     const qs = q.toString();
-    return request<import("./types").Section[]>(`/sections${qs ? `?${qs}` : ""}`);
+    return request<Section[]>(`/sections${qs ? `?${qs}` : ""}`);
   },
-  sectionChunks: (id: number) => request<import("./types").ChunkInfo[]>(`/sections/${id}/chunks`),
-  tags: () => request<import("./types").Tag[]>("/tags"),
-  tagChunks: (id: number) => request<import("./types").ChunkInfo[]>(`/tags/${id}/chunks`),
+  tags: () => request<Tag[]>("/tags"),
   /** R46.12: images by attribution (`none` = unplaced; `total` is the badge). */
   media: (params?: { attribution?: string; source_id?: number; limit?: number; offset?: number }) => {
     const q = new URLSearchParams();
@@ -374,11 +368,11 @@ export const api = {
     if (params?.limit) q.set("limit", String(params.limit));
     if (params?.offset) q.set("offset", String(params.offset));
     const qs = q.toString();
-    return request<import("./types").MediaList>(`/media${qs ? `?${qs}` : ""}`);
+    return request<MediaList>(`/media${qs ? `?${qs}` : ""}`);
   },
   /** R46.12: a person's caption / target / ignore for one image. */
-  patchMedia: (assetId: string, patch: import("./types").MediaPatch) =>
-    request<import("./types").MediaRow>(`/media/${encodeURIComponent(assetId)}`, {
+  patchMedia: (assetId: string, patch: MediaPatch) =>
+    request<MediaRow>(`/media/${encodeURIComponent(assetId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -388,7 +382,7 @@ export const api = {
   assetBlob: async (assetId: string): Promise<Blob> => requestBlob(`/media/${encodeURIComponent(assetId)}`),
 
   /** R46.11: one item with its `assets` (image refs; bytes via /media). */
-  item: (itemId: number) => request<import("./types").ItemDetail>(`/items/${itemId}`),
+  item: (itemId: number) => request<ItemDetail>(`/items/${itemId}`),
   listItems: (params?: { path_prefix?: string; source_id?: number; limit?: number; offset?: number }) => {
     const q = new URLSearchParams();
     if (params?.path_prefix) q.set("path_prefix", params.path_prefix);
@@ -396,6 +390,6 @@ export const api = {
     if (params?.limit) q.set("limit", String(params.limit));
     if (params?.offset) q.set("offset", String(params.offset));
     const qs = q.toString();
-    return request<import("./types").ItemList>(`/items${qs ? `?${qs}` : ""}`);
+    return request<ItemList>(`/items${qs ? `?${qs}` : ""}`);
   },
 };

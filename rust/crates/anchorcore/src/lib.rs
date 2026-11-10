@@ -3,7 +3,6 @@
 //! instead of `#[path]`-compiling sources a second time (which ran 100 unit
 //! tests twice). `main.rs` keeps only boot: CLI, logging, state, serve.
 
-#![allow(dead_code)]
 #![allow(clippy::unwrap_used)]
 
 pub mod answer;

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 #![allow(clippy::unwrap_used)]
 // Windows release builds are windowed (no console popup on double-click).
 // Debug builds keep the console. The MCP sidecar intentionally stays console

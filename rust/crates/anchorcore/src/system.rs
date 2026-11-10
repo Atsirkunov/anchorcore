@@ -11,10 +11,6 @@ use std::path::PathBuf;
 
 use crate::health::AppState;
 
-fn provider_is_local(base: &str) -> bool {
-    crate::common::provider_is_local(base)
-}
-
 pub fn ollama_probe_disabled(base: &str) -> bool {
     base == "http://localhost:1" || base == "http://127.0.0.1:1" || base == "http://localhost:1/" || base == "http://127.0.0.1:1/"
 }
@@ -34,7 +30,6 @@ struct StatusSnapshot {
     embed_base: String,
     answer_model: String,
     answer_base: String,
-    answer_api_key: String,
     answer_provider: String,
 }
 
@@ -48,7 +43,7 @@ fn status_snapshot(settings: &crate::settings::SettingsService) -> StatusSnapsho
     let answer_model = settings.get("answer_model", None).unwrap_or_else(|| "gpt-4o-mini".to_string());
     let answer_base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let answer_api_key = settings.get("answer_api_key", None).unwrap_or_default();
-    let answer_provider = if provider_is_local(&answer_base) {
+    let answer_provider = if crate::common::provider_is_local(&answer_base) {
         "ollama".to_string()
     } else if !answer_api_key.trim().is_empty() {
         "configured".to_string()
@@ -61,7 +56,6 @@ fn status_snapshot(settings: &crate::settings::SettingsService) -> StatusSnapsho
         embed_base,
         answer_model,
         answer_base,
-        answer_api_key,
         answer_provider,
     }
 }
@@ -81,7 +75,7 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let readiness = crate::ollama::model_readiness(&state.settings).await;
     let llm_mode = crate::settings::llm_mode(&state.settings);
     let answer_ready = crate::answer::answer_ready(&state.settings, readiness.answer_ready);
-    let embed_is_local = provider_is_local(&snap.embed_base);
+    let embed_is_local = crate::common::provider_is_local(&snap.embed_base);
     let extraction = extraction_mode(&state.settings);
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
@@ -227,14 +221,6 @@ pub async fn onboarding_handler(State(state): State<AppState>) -> Json<Value> {
     .await
     .unwrap();
     Json(result)
-}
-
-#[allow(dead_code)]
-#[derive(Serialize)]
-struct LogFileOut {
-    name: String,
-    size: u64,
-    modified: String,
 }
 
 pub async fn logs_handler(State(state): State<AppState>) -> Json<Value> {

@@ -70,7 +70,6 @@ struct UpgradePlan {
     to: usize,
     backup: bool,
     step: u32,
-    of: u32,
     backup_file: Option<PathBuf>,
 }
 
@@ -85,7 +84,7 @@ impl UpgradePlan {
         // backup (if any) + one step per pending migration + finishing up
         let of = u32::from(backup) + to.saturating_sub(from) as u32 + 1;
         crate::startup::plan(of, from > 0 && to > from);
-        Ok(Self { from, to, backup, step: 0, of, backup_file: None })
+        Ok(Self { from, to, backup, step: 0, backup_file: None })
     }
 
     fn has_upgrade_work(&self) -> bool {

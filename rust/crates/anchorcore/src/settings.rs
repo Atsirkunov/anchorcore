@@ -1,7 +1,7 @@
 use crate::secrets::SecretStore;
 use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 pub const SETTING_KEYS: &[&str] = &[
@@ -110,9 +110,6 @@ fn guard_test_ollama_url(value: Option<String>) -> Option<String> {
         other => other,
     }
 }
-
-#[allow(dead_code)]
-static ENV_CACHE: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 fn env_value(key: &str) -> Option<String> {
     // R35.6: a Sensitive-sharing switch is the person's consent — never an

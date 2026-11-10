@@ -22,9 +22,7 @@ pub fn global() -> Option<Arc<Scheduler>> {
 pub struct SourceSchedule {
     pub source_id: i64,
     pub connector: String,
-    pub enabled: bool,
     pub poll_minutes: i64,
-    pub last_synced_at: Option<String>,
 }
 
 /// R28.2: embedding backfill — port of Python `scheduler.py:_backfill_loop`
@@ -97,9 +95,7 @@ impl Scheduler {
             let schedule = SourceSchedule {
                 source_id: id,
                 connector,
-                enabled: true,
                 poll_minutes: minutes,
-                last_synced_at: None,
             };
             self.spawn_for_source(schedule);
         }
@@ -113,7 +109,7 @@ impl Scheduler {
 
     /// Spawn a periodic job creator for one source (used by reload). R11.1: actually creates sync jobs AND runs Pipeline (was stranded running).
     pub fn spawn_for_source(&self, source: SourceSchedule) {
-        if !source.enabled || source.poll_minutes <= 0 {
+        if source.poll_minutes <= 0 {
             return;
         }
         let jobs = self.jobs.clone();

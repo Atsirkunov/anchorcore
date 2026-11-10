@@ -428,7 +428,7 @@ fn disconnect_codex() -> Result<Value, String> {
     Ok(json!({"method": "file", "removed": remove_codex_section(&path)?, "config_path": path.to_string_lossy()}))
 }
 
-fn disconnect_client(id: &str, _exe: &str) -> Result<Value, String> {
+fn disconnect_client(id: &str) -> Result<Value, String> {
     match id {
         "claude-code" => disconnect_claude_code(),
         "claude-desktop" => disconnect_mcp_servers_json(claude_desktop_path()),
@@ -495,8 +495,7 @@ pub async fn connect_handler(State(state): State<AppState>, Json(req): Json<Clie
 pub async fn disconnect_handler(Json(req): Json<ClientRequest>) -> Json<Value> {
     let client = req.client;
     let result = tokio::task::spawn_blocking(move || {
-        let exe = current_exe_str()?;
-        disconnect_client(&client, &exe)
+        disconnect_client(&client)
     })
     .await
     .unwrap();
@@ -648,7 +647,7 @@ mod tests {
         assert!(client_spec("vscode").is_none());
         assert!(client_spec("").is_none());
         assert!(connect_client("vscode", "/exe", &mcp()).is_err());
-        assert!(disconnect_client("vscode", "/exe").is_err());
+        assert!(disconnect_client("vscode").is_err());
     }
 
     #[test]

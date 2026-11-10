@@ -71,17 +71,6 @@ fn degraded(msg: String) -> String {
     msg
 }
 
-/// Pack f32 vectors as little-endian bytes — mirrors `backend/app/embedder.py:15` `pack_f32`.
-pub fn pack_f32(vectors: &[Vec<f32>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vectors.len() * vectors.first().map(|v| v.len()).unwrap_or(0) * 4);
-    for vec in vectors {
-        for v in vec {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    out
-}
-
 pub fn pack_single(vector: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vector.len() * 4);
     for v in vector {
@@ -306,10 +295,6 @@ impl Embedder {
 
     fn base_url(&self) -> String {
         crate::sharing::embed_base_url(&self.settings)
-    }
-
-    fn provider_is_local(&self) -> bool {
-        crate::common::provider_is_local(&self.base_url())
     }
 
     /// Whether Sensitive content may reach this embedder (B39/B30, R35.6):
@@ -555,8 +540,7 @@ mod tests {
     use super::*;
     #[test]
     fn pack_roundtrip() {
-        let v = vec![vec![1.0, 2.0, 3.0]];
-        let packed = pack_f32(&v);
+        let packed = pack_single(&[1.0, 2.0, 3.0]);
         assert_eq!(packed.len(), 12);
         let unpacked = unpack_f32(&packed, 3).unwrap();
         assert_eq!(unpacked, vec![1.0, 2.0, 3.0]);
@@ -572,7 +556,7 @@ mod tests {
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
         let e = Embedder::new(svc);
-        assert!(e.provider_is_local());
+        assert!(crate::common::provider_is_local(&e.base_url()));
     }
 
     #[test]

@@ -7,14 +7,12 @@ use axum::{
     Json,
 };
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use serde::Deserialize;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use crate::health::AppState;
 
@@ -189,69 +187,13 @@ fn in_immediate_tx<T, E: From<rusqlite::Error>>(conn: &Connection, f: impl FnOnc
     out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum JobStatus {
-    Pending,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-impl JobStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            JobStatus::Pending => "pending",
-            JobStatus::Running => "running",
-            JobStatus::Done => "done",
-            JobStatus::Failed => "failed",
-            JobStatus::Cancelled => "cancelled",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Job {
-    pub id: i64,
-    pub source_id: i64,
-    pub kind: String,
-    pub status: JobStatus,
-    pub created_at: String,
-    pub error: Option<String>,
-}
-
-impl Job {
-    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Job {
-            id: row.get(0)?,
-            source_id: row.get(1)?,
-            kind: row.get(2)?,
-            status: match row.get::<_, String>(3)?.as_str() {
-                "running" => JobStatus::Running,
-                "done" => JobStatus::Done,
-                "failed" => JobStatus::Failed,
-                "cancelled" => JobStatus::Cancelled,
-                _ => JobStatus::Pending,
-            },
-            created_at: row.get(4)?,
-            error: row.get(5)?,
-        })
-    }
-}
-
-pub struct JobManager {
-    // in-memory queue complements DB persistence (mirrors Python MAX_CONCURRENT window)
-    pending: Mutex<VecDeque<i64>>,
-    running: Mutex<HashMap<i64, Instant>>,
-}
+/// Job queue over the `jobs` table — all state lives in the DB (the
+/// promotion window is `MAX_CONCURRENT`, serialized by `PROMOTE_LOCK`).
+pub struct JobManager;
 
 impl JobManager {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            pending: Mutex::new(VecDeque::new()),
-            running: Mutex::new(HashMap::new()),
-        })
+        Arc::new(Self)
     }
 
     /// Create a job row and enqueue. Returns job id. Mirrors `backend/app/routers/sources.py: POST /sync`.
@@ -261,7 +203,7 @@ impl JobManager {
     /// through. A duplicate fails with `Conflict(active_id)`, no new row.
     pub fn create_job(&self, conn: &Connection, source_id: i64, kind: &str) -> Result<i64, CreateJobError> {
         let _guard = promote_lock();
-        let (id, promoted) = in_immediate_tx(conn, || {
+        let id = in_immediate_tx(conn, || {
             if is_sync_family(kind) {
                 if let Some(active) = active_sync_job(conn, source_id) {
                     return Err(CreateJobError::Conflict(active));
@@ -272,12 +214,10 @@ impl JobManager {
                 rusqlite::params![source_id, kind],
             )?;
             // enforce MAX_CONCURRENT immediately, in the same transaction
-            Ok((conn.last_insert_rowid(), promote_pending_inner(conn)))
+            let id = conn.last_insert_rowid();
+            promote_pending_inner(conn);
+            Ok(id)
         })?;
-        let mut running = lock_recover(&self.running);
-        for pid in promoted {
-            running.insert(pid, Instant::now());
-        }
         Ok(id)
     }
 
@@ -285,16 +225,8 @@ impl JobManager {
     /// Uses `BEGIN IMMEDIATE` + global `PROMOTE_LOCK` so concurrent `create_job` cannot double-promote same pending.
     pub fn maybe_promote(&self, conn: &Connection) {
         let _guard = promote_lock();
-        let promoted = match in_immediate_tx(conn, || Ok::<_, rusqlite::Error>(promote_pending_inner(conn))) {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::warn!(target: "anchorcore::jobs", "promotion skipped, retried on the next finish/poll: {e}");
-                return;
-            }
-        };
-        let mut running = lock_recover(&self.running);
-        for id in promoted {
-            running.insert(id, Instant::now());
+        if let Err(e) = in_immediate_tx(conn, || Ok::<_, rusqlite::Error>(promote_pending_inner(conn))) {
+            tracing::warn!(target: "anchorcore::jobs", "promotion skipped, retried on the next finish/poll: {e}");
         }
     }
 
@@ -313,7 +245,6 @@ impl JobManager {
         if n == 0 {
             return false;
         }
-        lock_recover(&self.running).remove(&job_id);
         self.maybe_promote(conn);
         true
     }
@@ -332,33 +263,7 @@ impl JobManager {
         if let Err(e) = finish().or_else(|_| finish()) {
             tracing::error!(target: "anchorcore::jobs", "job {job_id} could not be marked {status}; its slot stays taken until restart: {e}");
         }
-        lock_recover(&self.running).remove(&job_id);
         self.maybe_promote(conn);
-    }
-
-    pub fn list(&self, conn: &Connection, limit: usize) -> Vec<Job> {
-        let mut stmt = match conn.prepare("SELECT id, source_id, kind, status, created_at, error FROM jobs ORDER BY created_at DESC LIMIT ?1") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        stmt.query_map([limit as i64], |r| Job::from_row(r))
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect()
-    }
-
-    pub fn running(&self, conn: &Connection) -> Vec<Job> {
-        let mut stmt = match conn.prepare("SELECT id, source_id, kind, status, created_at, error FROM jobs WHERE status = 'running' ORDER BY created_at") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        stmt.query_map([], |r| Job::from_row(r)).unwrap().filter_map(|r| r.ok()).collect()
-    }
-}
-
-impl Default for JobManager {
-    fn default() -> Self {
-        Self { pending: Mutex::new(VecDeque::new()), running: Mutex::new(HashMap::new()) }
     }
 }
 
@@ -669,21 +574,18 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// R43.11: a panic while holding `PROMOTE_LOCK` (and the in-memory
-    /// running map) must not wedge later create/finish/promote calls.
+    /// R43.11: a panic while holding `PROMOTE_LOCK` must not wedge later
+    /// create/finish/promote calls.
     #[test]
     fn poisoned_promote_lock_still_allows_create_and_finish() {
         let dir = tempdir().unwrap();
         let conn = crate::db::init_db(&dir.path().join("poison.db")).unwrap();
         let mgr = JobManager::new();
-        let mgr2 = mgr.clone();
         let poisoner = std::thread::spawn(move || {
             let _promote = promote_lock();
-            let _running = lock_recover(&mgr2.running);
             panic!("injected panic while holding PROMOTE_LOCK");
         });
         assert!(poisoner.join().is_err());
-        assert!(mgr.running.is_poisoned(), "the running map really was poisoned");
         let (s1, s2, s3) = (mk_source(&conn, "a"), mk_source(&conn, "b"), mk_source(&conn, "c"));
         let a = mgr.create_job(&conn, s1, "sync").unwrap();
         let _b = mgr.create_job(&conn, s2, "sync").unwrap();
