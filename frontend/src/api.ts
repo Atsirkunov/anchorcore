@@ -253,7 +253,9 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  listJiraProjects: (payload: { base_url: string; email: string; token: string }) =>
+  /** Form credentials, or `source_id` (R50.12) so the server fills a saved
+   *  source's token itself — sent only toward that source's stored URL. */
+  listJiraProjects: (payload: { base_url: string; email: string; token?: string; source_id?: number }) =>
     request<{ key: string; name: string }[]>("/sources/jira/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
