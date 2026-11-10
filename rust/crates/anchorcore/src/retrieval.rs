@@ -376,12 +376,20 @@ pub fn status_ok(status: Option<&str>, qa_exclude_disputed: bool) -> bool {
 }
 
 /// R43.1: final scope assert for `orchestrate_fusion` — a hit survives only
-/// when its source is in scope. Mirrors `make_hit`'s leniency (a hit with
-/// no `source_id` passes; every loader sets it).
+/// when its source is in scope. R50.11: same rule as `make_hit` — under any
+/// scope a source-less hit (NULL `source_id`) is out of scope.
 fn scope_hit_ok(h: &Hit, scope: Option<&HashSet<i64>>) -> bool {
-    match (scope, h.source_id) {
+    source_in_scope(h.source_id, scope)
+}
+
+/// R50.11: the one scope rule for every leg. `None` = everything (source-less
+/// hits included); any scope admits only hits whose source it lists — a hit
+/// with no source can't be shown to be in scope, so it fails closed.
+fn source_in_scope(sid: Option<i64>, scope: Option<&HashSet<i64>>) -> bool {
+    match (scope, sid) {
+        (None, _) => true,
         (Some(s), Some(sid)) => s.contains(&sid),
-        _ => true,
+        (Some(_), None) => false,
     }
 }
 
@@ -447,12 +455,16 @@ fn append_source_filter(
     params: &mut Vec<rusqlite::types::Value>,
     source_ids: Option<&HashSet<i64>>,
 ) {
+    // R50.11: an empty scope admits nothing (never "no filter"); `IN (…)`
+    // already drops source-less rows (NULL never matches).
     if let Some(ids) = source_ids {
-        if !ids.is_empty() {
-            sql.push_str(&format!(" AND i.source_id IN ({})", placeholders(ids.len())));
-            for id in ids {
-                params.push(rusqlite::types::Value::Integer(*id));
-            }
+        if ids.is_empty() {
+            sql.push_str(" AND 0");
+            return;
+        }
+        sql.push_str(&format!(" AND i.source_id IN ({})", placeholders(ids.len())));
+        for id in ids {
+            params.push(rusqlite::types::Value::Integer(*id));
         }
     }
 }
@@ -488,7 +500,7 @@ pub(crate) fn sort_hits(hits: &mut [Hit]) {
 const CANDIDATE_MULT: usize = 10;
 
 /// Single Hit constructor + filter. All loaders go through here:
-/// `status_ok` gate, source scoping, section scoping (uniform since R33.3 —
+/// `status_ok` gate, source scoping (`source_in_scope`, R50.11), section scoping (uniform since R33.3 —
 /// the R14.6 entity pass-through left with the entity leaf pool).
 #[allow(clippy::too_many_arguments)]
 fn make_hit(
@@ -508,12 +520,8 @@ fn make_hit(
     if !status_ok(status.as_deref(), qa_exclude_disputed) {
         return None;
     }
-    if let Some(filter) = source_ids {
-        if let Some(s) = sid {
-            if !filter.contains(&s) {
-                return None;
-            }
-        }
+    if !source_in_scope(sid, source_ids) {
+        return None;
     }
     if let Some(filter) = section_ids {
         match sec {
@@ -4926,7 +4934,7 @@ status: None, content_truncated: false,
         let scope_int: HashSet<i64> = [int_sid].into_iter().collect();
         let out = orchestrate_fusion(&conn, "what is in internal-launch-plan.md", None, Some(&scope_pub), 5, 1.0, 365.0, 3, true);
         assert!(
-            out.iter().all(|h| h.source_id.map_or(true, |sid| scope_pub.contains(&sid))),
+            out.iter().all(|h| h.source_id.is_some_and(|sid| scope_pub.contains(&sid))),
             "public-only scope must yield zero out-of-scope hits"
         );
         assert!(out.is_empty(), "nothing in scope matches, so the answer is empty — not a leak");
@@ -4935,9 +4943,35 @@ status: None, content_truncated: false,
         assert_eq!(proj[0].item_id, Some(int_iid));
         assert!(proj[0].boosted, "the surfaced hit arrives via the filename boost");
         assert!(
-            proj.iter().all(|h| h.source_id.map_or(true, |sid| scope_int.contains(&sid))),
+            proj.iter().all(|h| h.source_id.is_some_and(|sid| scope_int.contains(&sid))),
             "project scope must yield zero out-of-scope hits"
         );
+    }
+
+    #[test]
+    fn source_less_hits_are_out_of_any_scope() {
+        // R50.11: a chunk with no item (NULL `source_id`) can't be shown to
+        // be in scope — every scope (project, public, empty) drops it, on
+        // the fused and the exact leg; unscoped still sees it.
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "s_scoped", "public");
+        let iid = insert_item(&conn, sid, "notes");
+        let scoped = insert_chunk(&conn, Some(iid), None, "zephyrine rollout notes for the team");
+        let orphan = insert_chunk(&conn, None, None, "zephyrine orphan chunk with no source");
+        let scope: HashSet<i64> = [sid].into_iter().collect();
+        let empty: HashSet<i64> = HashSet::new();
+        let ids = |hits: &[Hit]| hits.iter().map(|h| h.chunk_id).collect::<HashSet<i64>>();
+        let unscoped = orchestrate_fusion(&conn, "zephyrine", None, None, 5, 1.0, 365.0, 3, true);
+        assert!(ids(&unscoped).contains(&orphan), "unscoped keeps today's behaviour: {:?}", ids(&unscoped));
+        let fused = orchestrate_fusion(&conn, "zephyrine", None, Some(&scope), 5, 1.0, 365.0, 3, true);
+        assert_eq!(ids(&fused), [scoped].into_iter().collect(), "scoped fusion drops the source-less hit");
+        assert!(orchestrate_fusion(&conn, "zephyrine", None, Some(&empty), 5, 1.0, 365.0, 3, true).is_empty(), "an empty scope admits nothing");
+        assert!(ids(&exact_search(&conn, "zephyrine", None, 10, true)).contains(&orphan));
+        assert_eq!(ids(&exact_search(&conn, "zephyrine", Some(&scope), 10, true)), [scoped].into_iter().collect());
+        assert!(exact_search(&conn, "zephyrine", Some(&empty), 10, true).is_empty());
+        let orphan_hit = Hit { source_id: None, ..blank_hit(orphan) };
+        assert!(scope_hit_ok(&orphan_hit, None));
+        assert!(!scope_hit_ok(&orphan_hit, Some(&scope)));
     }
 
     #[test]
