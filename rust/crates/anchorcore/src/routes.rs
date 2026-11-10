@@ -12,17 +12,16 @@ use tower_http::catch_panic::CatchPanicLayer;
 use crate::{
     answer, assets_api, auth, backup, entities, frontend, fsbrowse, glossary, health, items, jobs,
     mcp_setup, ollama, projects, records_api, report, sections, security, settings,
-    skills_setup, sources, stubs, system, tags,
+    skills_setup, sources, system, tags,
 };
 
 pub fn build_router(state: health::AppState) -> Router {
-    // R1.3: stub all routers with 501, keep /health real (already done in R1.2)
     // Note: axum 0.7 uses `/:id` style; keep literal routes before param routes
     Router::new()
         .route("/health", get(health::health))
         // sources (R4.5 + pipeline sync)
         .route("/sources", get(sources::list_handler).post(sources::create_handler))
-        .route("/sources/jira/projects", post(stubs::not_implemented))
+        .route("/sources/jira/projects", post(sources::jira_projects_handler))
         .route("/sources/rest/preview", post(sources::rest_preview_handler))
         .route("/sources/jobs", get(jobs::list_handler))
         .route("/sources/jobs/running", get(jobs::running_handler))

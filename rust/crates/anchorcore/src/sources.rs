@@ -374,6 +374,74 @@ pub async fn rest_preview_handler(Json(payload): Json<Value>) -> Result<Json<Val
     Ok(Json(json!({"count": docs.len(), "truncated": docs.len() > previews.len(), "docs": previews})))
 }
 
+type ApiErr = (StatusCode, Json<Value>);
+
+fn unprocessable(detail: &str) -> ApiErr {
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": detail})))
+}
+
+fn str_field(cfg: &Value, key: &str) -> String {
+    cfg.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+/// POST /sources/jira/projects — the projects candidate Jira credentials can
+/// see (the source form's picker), as `[{key, name}]`. Body: `base_url`,
+/// `email`, `token`. With `source_id`, empty fields come from that source:
+/// URL and email from its stored config, an absent or `***set***` token from
+/// the SecretStore (the fill sync's `resolve_config` does). Nothing is stored,
+/// logged or echoed back.
+pub async fn jira_projects_handler(State(state): State<AppState>, Json(payload): Json<Value>) -> Result<Json<Value>, ApiErr> {
+    let cfg = match payload.get("source_id").and_then(Value::as_i64) {
+        Some(source_id) => {
+            let data_dir = state.data_dir.clone();
+            tokio::task::spawn_blocking(move || stored_jira_credentials(&data_dir, source_id, payload))
+                .await
+                .map_err(crate::common::db_err)??
+        }
+        None => payload,
+    };
+    let (base_url, email, token) = (str_field(&cfg, "base_url"), str_field(&cfg, "email"), str_field(&cfg, "token"));
+    if base_url.is_empty() || email.is_empty() || token.is_empty() || token == "***set***" {
+        return Err(unprocessable("Jira URL, email and API token are required"));
+    }
+    let projects = crate::connectors::jira::JiraConnector::list_projects(&base_url, &email, &token)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"detail": e.to_string()}))))?;
+    Ok(Json(Value::Array(projects.into_iter().map(|(key, name)| json!({"key": key, "name": name})).collect())))
+}
+
+/// Fill the empty credential fields of `body` from Jira source `source_id`.
+/// A stored token is only ever sent to the stored URL: a body naming another
+/// URL must carry its own token.
+fn stored_jira_credentials(data_dir: &str, source_id: i64, mut body: Value) -> Result<Value, ApiErr> {
+    let conn = crate::common::try_open_data_db(data_dir).map_err(crate::common::db_err)?;
+    let (connector, config): (String, String) = conn
+        .query_row("SELECT connector, config FROM sources WHERE id=?1", [source_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|_| (StatusCode::NOT_FOUND, Json(json!({"detail": "Source not found"}))))?;
+    if connector != "jira" {
+        return Err(unprocessable("Source is not a Jira source"));
+    }
+    let stored: Value = serde_json::from_str(&config).unwrap_or(json!({}));
+    let given_token = str_field(&body, "token");
+    let Some(obj) = body.as_object_mut() else { return Err(unprocessable("Body must be a JSON object")) };
+    for key in ["base_url", "email"] {
+        if obj.get(key).and_then(Value::as_str).map_or(true, |v| v.trim().is_empty()) {
+            obj.insert(key.to_string(), Value::String(str_field(&stored, key)));
+        }
+    }
+    if !given_token.is_empty() && given_token != "***set***" {
+        return Ok(body);
+    }
+    let url = |cfg: &Value| str_field(cfg, "base_url").trim_end_matches('/').to_string();
+    if url(&body) != url(&stored) {
+        return Err(unprocessable("Re-enter the API token to use a different Jira URL"));
+    }
+    if let Some(token) = secret_store(data_dir).get(&crate::secrets::source_secret_key(source_id, "token")) {
+        body["token"] = Value::String(token);
+    }
+    Ok(body)
+}
+
 pub async fn sync_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     sync_inner(state, source_id, false).await
 }
@@ -662,6 +730,73 @@ mod tests {
         let mut legacy = serde_json::json!({"folder_id": "fld123", "access_token": "plain"});
         mask_secrets(&data_dir, 4, &mut legacy);
         assert_eq!(legacy.get("access_token").and_then(|v| v.as_str()), Some("***set***"));
+
+        match prev {
+            Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
+            None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
+    }
+
+    /// R50.12: the project picker calls the real connector — with form
+    /// credentials, or with a saved source's stored token (only toward its
+    /// stored URL) — and never echoes a secret.
+    #[tokio::test]
+    async fn jira_projects_lists_with_form_or_stored_credentials() {
+        let _lock = crate::secrets::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ANCHOR_SECRETS_NO_KEYRING").ok();
+        std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", "1");
+
+        let mock = crate::connectors::jira::tests::spawn_mock(true).await;
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let conn = crate::common::try_open_data_db(&data_dir).unwrap();
+        let cfg = json!({"base_url": mock.base, "email": "a@b.c", "project": "PROJ"}).to_string();
+        conn.execute("INSERT INTO sources (name, connector, config) VALUES ('jira','jira',?1)", [&cfg]).unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config) VALUES ('docs','folder','{}')", []).unwrap();
+        let sid: i64 = conn.query_row("SELECT id FROM sources WHERE name='jira'", [], |r| r.get(0)).unwrap();
+        let folder: i64 = conn.query_row("SELECT id FROM sources WHERE name='docs'", [], |r| r.get(0)).unwrap();
+        secret_store(&data_dir).set(&crate::secrets::source_secret_key(sid, "token"), "tok");
+        drop(conn);
+
+        let settings = Arc::new(crate::settings::SettingsService::new(secret_store(&data_dir)));
+        settings.set_data_dir(dir.path());
+        let state = crate::health::AppState {
+            data_dir: data_dir.clone(),
+            settings: settings.clone(),
+            jobs: crate::jobs::JobManager::new(),
+            csrf_token: "test".to_string(),
+            embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+        };
+        let call = |body: Value| jira_projects_handler(State(state.clone()), Json(body));
+        let keys = |v: &Value| v.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // Form credentials (the create form).
+        let ok = call(json!({"base_url": mock.base, "email": "a@b.c", "token": "tok"})).await.unwrap().0;
+        assert_eq!(keys(&ok), ["PROJ", "OPS"]);
+        assert_eq!(ok[0]["name"], "Project");
+
+        // Saved source: masked token + empty fields fill from the source.
+        let ok = call(json!({"source_id": sid, "base_url": "", "email": "", "token": "***set***"})).await.unwrap().0;
+        assert_eq!(keys(&ok), ["PROJ", "OPS"]);
+        assert!(!ok.to_string().contains("tok\""), "no secret in the response: {ok}");
+
+        // A stored token never travels to another URL.
+        let hits = mock.hits.lock().unwrap().len();
+        let (st, body) = call(json!({"source_id": sid, "base_url": "http://127.0.0.1:9"})).await.unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{}", body.0);
+        assert_eq!(mock.hits.lock().unwrap().len(), hits, "nothing sent");
+
+        // Validation and upstream errors are {"detail"} without the token.
+        let (st, _) = call(json!({"base_url": mock.base, "email": "a@b.c"})).await.unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let (st, _) = call(json!({"source_id": folder})).await.unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let (st, _) = call(json!({"source_id": 9999})).await.unwrap_err();
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, body) = call(json!({"base_url": mock.base, "email": "a@b.c", "token": "s3cr3t-wrong"})).await.unwrap_err();
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        let detail = body.0["detail"].as_str().unwrap().to_string();
+        assert!(detail.contains("401") && !detail.contains("s3cr3t"), "{detail}");
 
         match prev {
             Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),

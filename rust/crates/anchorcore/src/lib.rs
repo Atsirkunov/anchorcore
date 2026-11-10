@@ -65,7 +65,6 @@ pub mod sharing;
 pub mod skills_setup;
 pub mod startup;
 pub mod sources;
-pub mod stubs;
 pub mod system;
 pub mod tags;
 pub mod tray;
