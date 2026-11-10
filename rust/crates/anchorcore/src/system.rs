@@ -232,9 +232,7 @@ pub async fn logs_handler(State(state): State<AppState>) -> Json<Value> {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                // regex ^anchorcore\.log(\.\d+)?$
-                let is_log = name == "anchorcore.log" || (name.starts_with("anchorcore.log.") && name["anchorcore.log.".len()..].chars().all(|c| c.is_ascii_digit()));
-                if !is_log {
+                if !is_log_name(&name) {
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
@@ -255,29 +253,58 @@ pub async fn logs_handler(State(state): State<AppState>) -> Json<Value> {
     Json(result)
 }
 
+/// `^anchorcore\.log(\.\d+)?$` — the current log or a rotated copy. The one name check for the
+/// listing and the download.
+fn is_log_name(name: &str) -> bool {
+    match name.strip_prefix("anchorcore.log") {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('.').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// R10.8 bound on a log download.
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+/// The newest `cap` bytes of a log, starting at a line boundary (R50.20). A file within the cap is
+/// served whole; otherwise reading starts one byte before the cut so a cut that lands exactly on a
+/// line start keeps that line, and everything up to the first line break is dropped. A tail with no
+/// line break is served as it is. Returns the bytes and whether the file was cut.
+fn read_log_tail(path: &std::path::Path, cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= cap {
+        let mut data = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut data)?;
+        return Ok((data, false));
+    }
+    file.seek(SeekFrom::Start(len - cap - 1))?;
+    let mut data = Vec::with_capacity(cap as usize + 1);
+    file.take(cap + 1).read_to_end(&mut data)?;
+    match data.iter().position(|&b| b == b'\n') {
+        Some(nl) => data.drain(..=nl),
+        None => data.drain(..1),
+    };
+    Ok((data, true))
+}
+
 pub async fn log_download_handler(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    // Validate regex ^anchorcore\.log(\.\d+)?$
-    let is_valid = filename == "anchorcore.log"
-        || (filename.starts_with("anchorcore.log.") && filename["anchorcore.log.".len()..].chars().all(|c| c.is_ascii_digit()));
-    if !is_valid || filename.contains('/') || filename.contains('\\') || filename.contains("..") {
-        return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": "Log file not found"}))));
+    let not_found = || (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": "Log file not found"})));
+    if !is_log_name(&filename) {
+        return Err(not_found());
     }
-    let data_dir = state.data_dir.clone();
-    let path = PathBuf::from(&data_dir).join(&filename);
+    let path = PathBuf::from(&state.data_dir).join(&filename);
     if !path.is_file() {
-        return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": "Log file not found"}))));
+        return Err(not_found());
     }
-    let data = tokio::fs::read(&path).await.map_err(|_| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": "Log file not found"}))))?;
-    // R10.8: bound log download — cap at 512KB to avoid serving huge files
-    const MAX_LOG_BYTES: usize = 512 * 1024;
-    let (data, truncated) = if data.len() > MAX_LOG_BYTES {
-        (data[..MAX_LOG_BYTES].to_vec(), true)
-    } else {
-        (data, false)
-    };
+    let (data, truncated) = tokio::task::spawn_blocking(move || read_log_tail(&path, MAX_LOG_BYTES))
+        .await
+        .map_err(|_| not_found())?
+        .map_err(|_| not_found())?;
     let mut resp = axum::response::Response::new(axum::body::Body::from(data));
     resp.headers_mut().insert("content-type", "text/plain".parse().unwrap());
     resp.headers_mut().insert("content-disposition", format!("attachment; filename=\"{}\"", filename).parse().unwrap());
@@ -594,6 +621,53 @@ mod tests {
     use crate::secrets::SecretStore;
     use crate::settings::SettingsService;
     use std::sync::Arc;
+
+    /// R50.20: a 1 MB log downloads its newest 512 KB from a line boundary; a small one whole.
+    #[test]
+    fn log_download_serves_the_tail_from_a_line_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchorcore.log");
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() < 1024 * 1024 {
+            text.push_str(&format!("line {n:06} {}\n", "x".repeat(40)));
+            n += 1;
+        }
+        std::fs::write(&path, &text).unwrap();
+        let (data, truncated) = read_log_tail(&path, MAX_LOG_BYTES).unwrap();
+        let tail = String::from_utf8(data).unwrap();
+        assert!(truncated);
+        assert!(tail.len() as u64 <= MAX_LOG_BYTES);
+        assert!(tail.starts_with("line "), "starts mid-line: {:?}", &tail[..20]);
+        assert!(text.ends_with(&tail));
+        assert!(tail.ends_with(&format!("line {:06} {}\n", n - 1, "x".repeat(40))));
+        assert!(!tail.contains("line 000000 "));
+
+        let small = dir.path().join("anchorcore.log.1");
+        std::fs::write(&small, "first\nlast\n").unwrap();
+        assert_eq!(read_log_tail(&small, MAX_LOG_BYTES).unwrap(), (b"first\nlast\n".to_vec(), false));
+    }
+
+    #[test]
+    fn log_tail_keeps_a_line_that_starts_exactly_at_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchorcore.log");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").unwrap();
+        assert_eq!(read_log_tail(&path, 10).unwrap(), (b"bbbb\ncccc\n".to_vec(), true));
+        assert_eq!(read_log_tail(&path, 9).unwrap(), (b"cccc\n".to_vec(), true));
+        std::fs::write(&path, "abcdefgh").unwrap();
+        assert_eq!(read_log_tail(&path, 3).unwrap(), (b"fgh".to_vec(), true));
+    }
+
+    #[test]
+    fn log_names_match_current_and_rotated_only() {
+        for ok in ["anchorcore.log", "anchorcore.log.1", "anchorcore.log.12"] {
+            assert!(is_log_name(ok), "{ok}");
+        }
+        for bad in ["anchorcore.log.", "anchorcore.logx", "anchorcore.log.1a", "../anchorcore.log", "anchorcore.log.1/x", "evil.txt"] {
+            assert!(!is_log_name(bad), "{bad}");
+        }
+    }
 
     fn sorted_keys(v: &Value) -> Vec<String> {
         let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
