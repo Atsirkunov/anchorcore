@@ -46,7 +46,7 @@ Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro
 - RRF only: `score = Σ weight/(60+rank)`. Never fuse raw scores; demote/reorder after fusion. Hits carry leg provenance and RRF-range scores — never raw BM25 next to RRF.
 - Locked-out floor hits are fixed by slot reservation, never by re-tuning weights (TOC@1.0 vs floors@0.5 is structural). ask, search and the eval share `orchestrate_fusion`.
 - `status_ok` (`retrieval.rs`) is the single stale/disputed filter for every path, including `/decisions` and `/actions`. New status exclusions go there only. `ANCHOR_QA_EXCLUDE_DISPUTED` toggles disputed.
-- Every retrieval fn takes `source_ids` (`None` = everything).
+- Every retrieval fn takes `source_ids` (`None` = everything). Scopes fail closed (R50.11): `answer::project_scope` returns `Result` and callers propagate (5xx), an empty scope admits nothing, and under any scope a hit with no `source_id` is out (`retrieval::source_in_scope`).
 - Final hits are leaf chunks with match-centred previews; summary chunks are TOC internals and never surface. Sibling expansion never repeats bytes.
 - Test environments: live-first ordering (`prefer_live_envs` stable-partitions before every cut). Env comes from path markers and fixture-grade file-head vocabulary only. Queries naming test files are exempt; explicit filenames beat env.
 - Golden eval: `cargo test -p anchorcore --test retrieval_eval` — fused recall stays 1.00 on every pair (`tests/eval_data/README.md`). It tests leg plumbing with hash embeddings, not model quality.

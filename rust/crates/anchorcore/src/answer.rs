@@ -807,18 +807,12 @@ impl RetrievalConfig {
     }
 }
 
-pub(crate) fn project_scope(conn: &Connection, project_id: Option<i64>, public_only: bool) -> Option<HashSet<i64>> {
-    // R50.10: callers without an error path fail closed (empty scope).
-    try_project_scope(conn, project_id, public_only).unwrap_or_else(|e| {
-        tracing::warn!(target: "anchorcore::qa", "scope lookup failed, nothing in scope: {e}");
-        Some(HashSet::new())
-    })
-}
-
-/// Project ∩ public scope (`None` = everything). R50.10: an unreadable
-/// public-source list is an error, not a panic.
-fn try_project_scope(conn: &Connection, project_id: Option<i64>, public_only: bool) -> rusqlite::Result<Option<HashSet<i64>>> {
-    let scope = project_source_ids(conn, project_id);
+/// Project ∩ public scope (`None` = everything). R50.11: the one scope
+/// lookup for ask, search and the records lists — a failed project or
+/// public-source query is an error the caller propagates (5xx), never an
+/// unfiltered (`None`) or silently empty scope.
+pub(crate) fn project_scope(conn: &Connection, project_id: Option<i64>, public_only: bool) -> rusqlite::Result<Option<HashSet<i64>>> {
+    let scope = project_source_ids(conn, project_id)?;
     if !public_only {
         return Ok(scope);
     }
@@ -861,17 +855,17 @@ fn retrieve_sync(
     public_only: bool,
     query_embedding: Option<Vec<f32>>,
 ) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
-    let scope = try_project_scope(conn, project_id, public_only)?;
+    let scope = project_scope(conn, project_id, public_only)?;
     let cfg = RetrievalConfig::from_env();
     // B30 gate moved to ask() for recording + trusted-source hack (R6.4)
     Ok(orchestrate(conn, question, query_embedding, scope, &cfg))
 }
 
-fn project_source_ids(conn: &Connection, project_id: Option<i64>) -> Option<HashSet<i64>> {
-    let pid = project_id?;
-    let mut stmt = conn.prepare("SELECT source_id FROM project_sources WHERE project_id = ?1").ok()?;
-    let rows: Vec<i64> = stmt.query_map([pid], |r| r.get(0)).ok()?.filter_map(|r| r.ok()).collect();
-    if rows.is_empty() { Some(HashSet::new()) } else { Some(rows.into_iter().collect()) }
+fn project_source_ids(conn: &Connection, project_id: Option<i64>) -> rusqlite::Result<Option<HashSet<i64>>> {
+    let Some(pid) = project_id else { return Ok(None) };
+    let mut stmt = conn.prepare("SELECT source_id FROM project_sources WHERE project_id = ?1")?;
+    let ids = stmt.query_map([pid], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<HashSet<i64>>>()?;
+    Ok(Some(ids))
 }
 
 fn public_source_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
@@ -1290,7 +1284,7 @@ fn search_sync_inner(
     query_embedding: Option<Vec<f32>>,
     filters: &SearchFilters,
 ) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
-    let scope = try_project_scope(conn, project_id, public_only)?;
+    let scope = project_scope(conn, project_id, public_only)?;
     // Widen the pool when filtering: cuts run after ranking, so the fetch
     // must survive them (live-first ranking keeps fixtures in play).
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
@@ -1336,7 +1330,7 @@ fn exact_search_sync_inner(
     public_only: bool,
     filters: &SearchFilters,
 ) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
-    let scope = try_project_scope(conn, project_id, public_only)?;
+    let scope = project_scope(conn, project_id, public_only)?;
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
     let cfg = RetrievalConfig::from_env_with_top_k(fetch_k);
     let hits = crate::retrieval::exact_search(conn, needle, scope.as_ref(), fetch_k, cfg.qa_exclude_disputed);
@@ -1853,6 +1847,67 @@ mod tests {
         let sreq = SearchRequest { query: "sunshine".to_string(), k: Some(8), project_id: None, public_only: Some(true), fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
         let Err((status, _)) = search(&settings, &embedder, sreq, &data_dir, true).await else { panic!("search must fail") };
         assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// R50.11: a failed project-scope query fails ask and search (500
+    /// `{"detail"}`) — never an unfiltered search over every source.
+    #[tokio::test]
+    async fn failed_project_scope_is_an_error() {
+        let (dir, conn, settings) = seed_gate_db();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        conn.execute("INSERT INTO projects (name) VALUES ('p1')", []).unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE project_sources RENAME TO project_sources_moved;").unwrap();
+        let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: Some(pid), public_only: None, include_content: None };
+        let Err((status, body)) = ask(&settings, &embedder, req, &data_dir, true).await else { panic!("ask must fail") };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["detail"].as_str().unwrap_or("").starts_with("retrieval failed"), "{}", body.0);
+        let mut sreq = exact_req("sunshine");
+        sreq.mode = None;
+        sreq.project_id = Some(pid);
+        let Err((status, body)) = search(&settings, &embedder, sreq, &data_dir, true).await else { panic!("search must fail") };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["detail"].is_string(), "{}", body.0);
+        let mut exact = exact_req("sunshine");
+        exact.project_id = Some(pid);
+        assert!(search(&settings, &embedder, exact, &data_dir, true).await.is_err(), "the exact leg fails closed too");
+    }
+
+    /// R50.11: a hit with no source (NULL `source_id`) is out of scope under
+    /// a project and under `public_only`, on ranked and exact search;
+    /// unscoped search still returns it (today's behaviour).
+    #[tokio::test]
+    async fn source_less_hit_is_out_of_scope() {
+        let (dir, conn, settings) = seed_gate_db();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        let ord: i64 = conn.query_row("SELECT id FROM sources WHERE name='ordinary'", [], |r| r.get(0)).unwrap();
+        conn.execute("UPDATE sources SET label='public' WHERE id=?1", [ord]).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('p1')", []).unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO project_sources (project_id, source_id) VALUES (?1,?2)", rusqlite::params![pid, ord]).unwrap();
+        conn.execute("INSERT INTO chunks (item_id, source_ref, content) VALUES (NULL,'orphan','quarterly sunshine orphan report numbers')", []).unwrap();
+        let has_orphan = |hits: &[SearchHit]| hits.iter().any(|h| h.content.contains("orphan"));
+        for mode in [None, Some("exact".to_string())] {
+            let mk = |project_id: Option<i64>, public_only: Option<bool>| {
+                let mut r = exact_req("sunshine");
+                r.mode = mode.clone();
+                r.fields = Some("all".to_string());
+                r.project_id = project_id;
+                r.public_only = public_only;
+                r
+            };
+            let all = search(&settings, &embedder, mk(None, None), &data_dir, true).await.unwrap();
+            assert!(has_orphan(&all.hits), "unscoped keeps the source-less hit ({mode:?})");
+            let proj = search(&settings, &embedder, mk(Some(pid), None), &data_dir, true).await.unwrap();
+            assert!(!proj.hits.is_empty() && !has_orphan(&proj.hits), "project scope drops it ({mode:?})");
+            let public = search(&settings, &embedder, mk(None, Some(true)), &data_dir, true).await.unwrap();
+            assert!(!public.hits.is_empty() && !has_orphan(&public.hits), "public_only drops it ({mode:?})");
+        }
+        let req = AskRequest { question: "sunshine orphan".to_string(), history: None, project_id: Some(pid), public_only: None, include_content: None };
+        let res = ask(&settings, &embedder, req, &data_dir, true).await.unwrap();
+        assert!(!res.citations.is_empty() && res.citations.iter().all(|c| c.item_id.is_some() && !c.content.contains("orphan")), "ask under a project cites no source-less chunk");
     }
 
     /// R50.10: a panicking retrieval task maps to a 500 too.

@@ -12,13 +12,14 @@
 //! caller or provider (R35.5) (`blocked`, `refusal: "gated_provider"`).
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+use crate::common::ApiError;
 use crate::health::AppState;
 
 const DEFAULT_LIMIT: usize = 100;
@@ -105,18 +106,19 @@ const BASE_SQL: &str = "SELECT e.id, e.summary, e.status, e.owner, e.record_id, 
      FROM entities e JOIN ingested_items i ON i.id = e.item_id JOIN sources s ON s.id = i.source_id \
      WHERE e.kind = ?";
 
-/// Requested source ids ∩ the search scope (`None` = everything).
-fn resolve_scope(conn: &Connection, q: &RecordQuery) -> Option<HashSet<i64>> {
-    let scope = crate::answer::project_scope(conn, q.project_id, q.public_only.unwrap_or(false));
+/// Requested source ids ∩ the search scope (`None` = everything). R50.11:
+/// a failed scope query is an error, never "unscoped" or silently empty.
+fn resolve_scope(conn: &Connection, q: &RecordQuery) -> rusqlite::Result<Option<HashSet<i64>>> {
+    let scope = crate::answer::project_scope(conn, q.project_id, q.public_only.unwrap_or(false))?;
     let requested: Option<HashSet<i64>> = q
         .source_ids
         .as_deref()
         .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
         .filter(|s: &HashSet<i64>| !s.is_empty());
-    match (scope, requested) {
+    Ok(match (scope, requested) {
         (Some(a), Some(b)) => Some(a.intersection(&b).copied().collect()),
         (a, b) => a.or(b),
-    }
+    })
 }
 
 fn push_filters(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, kind: &str, q: &RecordQuery) {
@@ -148,23 +150,24 @@ fn push_filters(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, kind
     }
 }
 
-fn load_rows(conn: &Connection, kind: &str, q: &RecordQuery) -> Vec<Row> {
+/// Rows of one kind in scope. Records join their source (`JOIN sources`),
+/// so a source-less row never lists; a failed query is an error (R50.11).
+fn load_rows(conn: &Connection, kind: &str, q: &RecordQuery) -> rusqlite::Result<Vec<Row>> {
     let mut sql = BASE_SQL.to_string();
     let mut params = Vec::new();
     push_filters(&mut sql, &mut params, kind, q);
-    if let Some(scope) = resolve_scope(conn, q) {
+    if let Some(scope) = resolve_scope(conn, q)? {
         if scope.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         sql.push_str(&format!(" AND i.source_id IN ({})", crate::common::placeholders(scope.len())));
         params.extend(scope.into_iter().map(rusqlite::types::Value::Integer));
     }
     sql.push_str(" ORDER BY e.id");
-    let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
+    let mut stmt = conn.prepare(&sql)?;
     let exclude_disputed = qa_exclude_disputed() && !q.disputed.unwrap_or(false);
-    stmt.query_map(rusqlite::params_from_iter(params.iter()), row_from_sql)
-        .map(|rows| rows.flatten().filter(|r| crate::retrieval::status_ok(Some(&r.review_status), exclude_disputed)).collect())
-        .unwrap_or_default()
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_from_sql)?.collect::<rusqlite::Result<Vec<Row>>>()?;
+    Ok(rows.into_iter().filter(|r| crate::retrieval::status_ok(Some(&r.review_status), exclude_disputed)).collect())
 }
 
 fn qa_exclude_disputed() -> bool {
@@ -270,15 +273,15 @@ fn page(rows: Vec<Value>, q: &RecordQuery, key: &str, blocked: &[String]) -> Val
     json!({key: items, "total": total, "blocked": blocked.len(), "refusal": refusal})
 }
 
-pub fn list_decisions(conn: &Connection, q: &RecordQuery, open: bool) -> Listing {
-    let mut rows = load_rows(conn, "decision", q);
+pub fn list_decisions(conn: &Connection, q: &RecordQuery, open: bool) -> rusqlite::Result<Listing> {
+    let mut rows = load_rows(conn, "decision", q)?;
     link_supersession(&mut rows);
     rows.retain(|r| status_matches(r, q.status.as_deref()));
     // R35.5: `public_only` drops Sensitive whatever the caller or provider.
     let blocked = gate_rows(&mut rows, !open || q.public_only.unwrap_or(false));
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
     let items = rows.iter().map(decision_json).collect();
-    Listing { body: page(items, q, "decisions", &blocked), blocked }
+    Ok(Listing { body: page(items, q, "decisions", &blocked), blocked })
 }
 
 /// ISO-dated actions first (soonest due), then undated, then by id.
@@ -292,36 +295,43 @@ fn is_iso_date(s: &str) -> bool {
     b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && s[..4].bytes().chain(s[5..7].bytes()).chain(s[8..10].bytes()).all(|c| c.is_ascii_digit())
 }
 
-pub fn list_actions(conn: &Connection, q: &RecordQuery, open: bool) -> Listing {
-    let mut rows = load_rows(conn, "action", q);
+pub fn list_actions(conn: &Connection, q: &RecordQuery, open: bool) -> rusqlite::Result<Listing> {
+    let mut rows = load_rows(conn, "action", q)?;
     let blocked = gate_rows(&mut rows, !open || q.public_only.unwrap_or(false));
     rows.sort_by(action_order);
     let items = rows.iter().map(action_json).collect();
-    Listing { body: page(items, q, "actions", &blocked), blocked }
+    Ok(Listing { body: page(items, q, "actions", &blocked), blocked })
 }
 
-async fn serve(state: AppState, q: RecordQuery, headers: HeaderMap, list: fn(&Connection, &RecordQuery, bool) -> Listing) -> Json<Value> {
+type ListFn = fn(&Connection, &RecordQuery, bool) -> rusqlite::Result<Listing>;
+
+/// R50.11: a listing that can't be computed (DB unopenable, scope or row
+/// query failed, task panicked) is a 500 `{"detail"}`, never a 200.
+async fn serve(state: AppState, q: RecordQuery, headers: HeaderMap, list: ListFn) -> Result<Json<Value>, ApiError> {
     let open = crate::read_gate::Gate::from_request(&headers, &state.settings).open();
     let data_dir = state.data_dir.clone();
     let listing = tokio::task::spawn_blocking(move || {
-        let conn = crate::common::open_data_db(&data_dir);
-        list(&conn, &q, open)
+        let conn = crate::common::try_open_data_db(&data_dir)?;
+        list(&conn, &q, open).map_err(|e| e.to_string())
     })
-    .await;
-    let Ok(listing) = listing else {
-        return Json(json!({"detail": "listing failed"}));
-    };
+    .await
+    .map_err(|e| format!("listing task failed: {e}"))
+    .and_then(|r| r)
+    .map_err(|e| {
+        tracing::error!(target: "anchorcore::records", "listing failed: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("listing failed: {e}")})))
+    })?;
     if !listing.blocked.is_empty() {
         crate::answer::record_gate_event(&state.data_dir, &listing.blocked).await;
     }
-    Json(listing.body)
+    Ok(Json(listing.body))
 }
 
-pub async fn decisions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Json<Value> {
+pub async fn decisions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     serve(state, q, headers, list_decisions).await
 }
 
-pub async fn actions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Json<Value> {
+pub async fn actions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     serve(state, q, headers, list_actions).await
 }
 
@@ -405,30 +415,30 @@ mod tests {
     async fn rest_open_actions_by_owner() {
         let f = fixture(false);
         let q = RecordQuery { owner: Some("ALEX".into()), ..Default::default() };
-        let Json(v) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(tasks(&v), ["draft spec", "moonvault rotate keys"], "open only, owner case-insensitive, dated first");
         let a = &v["actions"][0];
         assert_eq!(a["due"], "2000-01-02");
         assert_eq!(a["provenance"]["path"], "meetings/retro.md");
         assert!(a["provenance"]["item_id"].as_i64().is_some());
         let q = RecordQuery { owner: Some("alex".into()), state: Some("done".into()), ..Default::default() };
-        let Json(v) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(tasks(&v), ["sign contract"]);
         let q = RecordQuery { overdue: Some(true), ..Default::default() };
-        let Json(v) = actions_handler(State(f.state), Query(q), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(f.state), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(tasks(&v), ["draft spec"], "only ISO-dated open items before today");
     }
 
     #[tokio::test]
     async fn rest_decisions_show_supersession() {
         let f = fixture(false);
-        let Json(v) = decisions_handler(State(f.state.clone()), Query(RecordQuery::default()), HeaderMap::default()).await;
+        let Json(v) = decisions_handler(State(f.state.clone()), Query(RecordQuery::default()), HeaderMap::default()).await.unwrap();
         let d5 = v["decisions"].as_array().unwrap().iter().find(|d| d["record_id"] == "D0005").unwrap().clone();
         assert_eq!(d5["status"], "superseded");
         assert_eq!(d5["superseded_by"], "D0012");
         assert_eq!(d5["current"], false);
         let q = RecordQuery { status: Some("current".into()), q: Some("provider".into()), ..Default::default() };
-        let Json(v) = decisions_handler(State(f.state), Query(q), HeaderMap::default()).await;
+        let Json(v) = decisions_handler(State(f.state), Query(q), HeaderMap::default()).await.unwrap();
         let ids: Vec<&str> = v["decisions"].as_array().unwrap().iter().map(|d| d["record_id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["D0012"]);
         assert_eq!(v["decisions"][0]["supersedes"], json!(["D0005"]));
@@ -450,8 +460,8 @@ mod tests {
         let search = crate::answer::search(&f.state.settings, &f.state.embedder, req, &f.state.data_dir, false).await.unwrap();
         assert_eq!(search.refusal.as_deref(), Some("gated_provider"));
         let q = RecordQuery { q: Some("moonvault".into()), ..Default::default() };
-        let Json(d) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await;
-        let Json(a) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await;
+        let Json(d) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await.unwrap();
+        let Json(a) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
         for v in [&d, &a] {
             assert_eq!(v["refusal"], "gated_provider", "{v}");
             assert_eq!(v["blocked"], 1);
@@ -460,25 +470,44 @@ mod tests {
         // R35.5: the UI caller lists the sensitive rows on the same fixture.
         let mut ui = HeaderMap::new();
         ui.insert(crate::read_gate::UI_CLIENT_HEADER, "ui".parse().unwrap());
-        let Json(du) = decisions_handler(State(f.state.clone()), Query(RecordQuery { q: Some("moonvault".into()), ..Default::default() }), ui).await;
+        let Json(du) = decisions_handler(State(f.state.clone()), Query(RecordQuery { q: Some("moonvault".into()), ..Default::default() }), ui).await.unwrap();
         assert_eq!(du["total"], 1, "{du}");
         assert!(du["refusal"].is_null(), "{du}");
         // Trusted path + explicit scope: the sensitive source is listable,
         // and a source_ids filter outside the scope yields nothing.
         let t = fixture(false);
         let q = RecordQuery { source_ids: Some(t.sensitive.to_string()), ..Default::default() };
-        let Json(v) = actions_handler(State(t.state.clone()), Query(q), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(t.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(tasks(&v), ["moonvault rotate keys"]);
         let q = RecordQuery { source_ids: Some(t.sensitive.to_string()), public_only: Some(true), ..Default::default() };
-        let Json(v) = actions_handler(State(t.state), Query(q), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(t.state), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(v["total"], 0, "public_only intersects like search");
+    }
+
+    /// R50.11: a scope that can't be resolved fails the listing (500
+    /// `{"detail"}`) — never an unscoped or silently empty 200.
+    #[tokio::test]
+    async fn failed_scope_query_is_an_error() {
+        let f = fixture(false);
+        f.conn.execute("INSERT INTO projects (name) VALUES ('p1')", []).unwrap();
+        let pid = f.conn.last_insert_rowid();
+        f.conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE project_sources RENAME TO project_sources_moved;").unwrap();
+        let q = RecordQuery { project_id: Some(pid), ..Default::default() };
+        let Err((status, Json(body))) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await else {
+            panic!("decisions must fail")
+        };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["detail"].as_str().unwrap_or("").starts_with("listing failed"), "{body}");
+        assert!(actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await.is_err());
+        // Unscoped listings never read `project_sources` and still work.
+        assert!(decisions_handler(State(f.state), Query(RecordQuery::default()), HeaderMap::default()).await.is_ok());
     }
 
     #[tokio::test]
     async fn stale_rows_drop_like_search() {
         let f = fixture(false);
         f.conn.execute("UPDATE entities SET status='stale' WHERE summary='close alerting gaps'", []).unwrap();
-        let Json(v) = actions_handler(State(f.state), Query(RecordQuery { owner: Some("Mike".into()), ..Default::default() }), HeaderMap::default()).await;
+        let Json(v) = actions_handler(State(f.state), Query(RecordQuery { owner: Some("Mike".into()), ..Default::default() }), HeaderMap::default()).await.unwrap();
         assert_eq!(v["total"], 0);
     }
 }
