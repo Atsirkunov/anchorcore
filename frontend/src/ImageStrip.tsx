@@ -98,28 +98,6 @@ export function ImageStrip({ images }: { images: AssetRef[] }) {
   );
 }
 
-/** The images of one item (GET /items/:id `assets`), fetched on mount. */
-export function ItemImages({ itemId }: { itemId: number }) {
-  const [images, setImages] = useState<AssetRef[] | null>(null);
-  useEffect(() => {
-    let live = true;
-    api
-      .item(itemId)
-      .then((it) => live && setImages(it.assets ?? []))
-      .catch(() => live && setImages([]));
-    return () => {
-      live = false;
-    };
-  }, [itemId]);
-  if (!images || images.length === 0) return null;
-  return (
-    <div style={{ marginBottom: 8 }}>
-      <div style={styles.heading}>Images · {images.length}</div>
-      <ImageStrip images={images} />
-    </div>
-  );
-}
-
 const styles: Record<string, React.CSSProperties> = {
   strip: { display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 },
   figure: { margin: 0, display: "grid", gap: 3 },
@@ -127,5 +105,4 @@ const styles: Record<string, React.CSSProperties> = {
   locked: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, color: theme.textDim },
   lockText: { fontFamily: theme.sans, fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em" },
   caption: { fontSize: 11, lineHeight: 1.35, color: theme.textDim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  heading: { fontSize: 10, color: theme.textDim, textTransform: "uppercase", marginBottom: 2 },
 };

@@ -2,7 +2,7 @@
 //! ingest (folder + Drive): notes, source code and config, HTML, PDF, Word,
 //! PowerPoint, Excel (modern + legacy), OpenDocument, RTF and email.
 //!
-//! Pure functions over bytes: `extract_file` for the folder connector,
+//! Pure functions over bytes: `extract_file_noted` for the folder connector,
 //! `extract_bytes` for the Drive connector (exports/downloads arrive as bytes
 //! with a MIME type, not a path). Unsupported formats return `Err` — folder
 //! treats that as "skipped" (kept out of purge, B57), Drive the same.
@@ -115,10 +115,6 @@ pub fn is_code_filename(name: &str) -> bool {
     }
 }
 
-pub fn is_code_path(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).map(is_code_filename).unwrap_or(false)
-}
-
 /// True when a filename is a hierarchical config file — drives the
 /// key/table chunking family and the pipeline extraction skip (R33.4).
 pub fn is_config_filename(name: &str) -> bool {
@@ -155,12 +151,8 @@ pub fn diagram_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Extract text from a file on disk (folder connector).
-pub fn extract_file(path: &Path) -> Result<String, String> {
-    extract_file_noted(path).0
-}
-
-/// `extract_file` plus the PDF catcher's report — `Some` only when a PDF
+/// Extract text from a file on disk (folder connector), plus the PDF
+/// catcher's report — `Some` only when a PDF
 /// tripped the split-word detector (repaired or not). The pipeline turns
 /// improved notes into `system_events` rows.
 ///
@@ -2414,8 +2406,8 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
         for no in ["notes.md", "report.pdf", "data.json", "config.yaml", ".gitignore", ".dockerignore", "Jira:KEY-1", "gdrive:abc123", "logo.png", "README"] {
             assert!(!is_code_filename(no), "{no} should not be code");
         }
-        assert!(is_code_path(Path::new("a/b/main.go")));
-        assert!(!is_code_path(Path::new("a/b/notes.md")));
+        assert!(is_code_filename("a/b/main.go"));
+        assert!(!is_code_filename("a/b/notes.md"));
     }
 
     #[test]

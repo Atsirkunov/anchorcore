@@ -1010,10 +1010,6 @@ fn split_oversized_para(para: &str, max_chars: usize, tables: bool) -> Vec<Strin
     chunk_text(para)
 }
 
-fn split_section(section: &str, max_chars: usize) -> Vec<String> {
-    split_section_opts(section, max_chars, false)
-}
-
 /// Paragraph packing with an R36.7 prose-only table rule: an over-cap table
 /// splits by row groups (header repeated) instead of mid-row. Code/config
 /// keep `tables = false` — tab-indented code must never read as a table.

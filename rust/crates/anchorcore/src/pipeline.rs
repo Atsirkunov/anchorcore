@@ -749,7 +749,7 @@ impl Pipeline {
     /// One fetched API doc: hash-skip or classify. Returns `Some(n)` when
     /// (re)classified with N entities.
     async fn sync_fetched_doc(&self, data_dir: &str, source_id: i64, job_id: i64, doc: &IngestionDoc, force: bool) -> Result<Option<usize>, String> {
-        let upserted = Box::pin(self.upsert_doc(data_dir, source_id, doc, force, None)).await?;
+        let upserted = Box::pin(self.upsert_doc(data_dir, source_id, doc, None)).await?;
         if upserted || force {
             let n = Box::pin(self.classify_and_store(data_dir, source_id, job_id, doc, force)).await?;
             Box::pin(self.mark_item_processed(data_dir, source_id, &doc.external_id, &content_hash(&doc.text), None)).await?;
@@ -858,7 +858,7 @@ impl Pipeline {
             source_ref: f.path.to_string_lossy().to_string(),
             package: None,
         };
-        let upserted = Box::pin(self.upsert_doc(data_dir, source_id, &doc, force, Some((f.mtime_ms, f.len)))).await?;
+        let upserted = Box::pin(self.upsert_doc(data_dir, source_id, &doc, Some((f.mtime_ms, f.len)))).await?;
         if upserted || force {
             let n = Box::pin(self.classify_and_store(data_dir, source_id, job_id, &doc, force)).await?;
             Box::pin(self.mark_item_processed(data_dir, source_id, &doc.external_id, &content_hash(&doc.text), Some((f.mtime_ms, f.len)))).await?;
@@ -922,7 +922,7 @@ impl Pipeline {
         .await
     }
 
-    async fn upsert_doc(&self, data_dir: &str, source_id: i64, doc: &IngestionDoc, _force: bool, fp: Option<(u64, u64)>) -> Result<bool, String> {
+    async fn upsert_doc(&self, data_dir: &str, source_id: i64, doc: &IngestionDoc, fp: Option<(u64, u64)>) -> Result<bool, String> {
         let digest = content_hash(&doc.text);
         let doc = doc.clone();
         run_db(data_dir, move |conn| {

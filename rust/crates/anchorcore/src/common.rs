@@ -138,10 +138,6 @@ pub fn provider_is_local(base_url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-pub fn provider_trusted(base_url: &str) -> bool {
-    provider_is_local(base_url) || provider_env_trusted(base_url)
-}
-
 /// R35.6: the admin overrides ("set by environment" in the Settings card):
 /// the provider is listed in `ANCHOR_TRUSTED_PROVIDERS`, or the global
 /// `ANCHOR_CLOUD_TRUST=1` is set. The person's per-destination switches
@@ -292,6 +288,11 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    /// Local or env-trusted — the two non-switch arms of `sharing::allowed`.
+    fn provider_trusted(base_url: &str) -> bool {
+        provider_is_local(base_url) || provider_env_trusted(base_url)
     }
 
     // One test (not three) so parallel runners can't interleave env mutations.

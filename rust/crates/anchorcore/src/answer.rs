@@ -284,11 +284,7 @@ fn rounded_score(score: f64) -> f64 {
     (score * 1000.0).round() / 1000.0
 }
 
-fn tags_for_chunk(conn: &Connection, chunk_id: i64) -> Vec<String> {
-    tags_for_chunks(conn, &[chunk_id]).remove(&chunk_id).unwrap_or_default()
-}
-
-/// Single batched tags lookup — replaces per-hit `tags_for_chunk` N+1.
+/// Single batched tags lookup (one query for every hit).
 fn tags_for_chunks(conn: &Connection, chunk_ids: &[i64]) -> std::collections::HashMap<i64, Vec<String>> {
     let mut out: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
     if chunk_ids.is_empty() {
@@ -615,12 +611,11 @@ pub async fn ask(
     let project_id = req.project_id;
     let public_only = req.public_only.unwrap_or(false);
     let history_for_gen: Vec<AskTurn> = req.history.clone().unwrap_or_default().into_iter().filter(|t| !t.content.trim().is_empty()).collect();
-    let settings_clone = settings_snapshot(settings);
     let q_for_block = retrieval_q.clone();
     let hits = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir_for_hits);
         let conn = crate::common::open_db_path(&db_path);
-        retrieve_sync(&conn, &q_for_block, project_id, public_only, &settings_clone, query_embedding)
+        retrieve_sync(&conn, &q_for_block, project_id, public_only, query_embedding)
     })
     .await
     .unwrap_or_default();
@@ -780,15 +775,6 @@ fn degraded_warning(mode: &str, refusal: Option<&str>) -> Option<String> {
     Some("No answer model ran — this is matching context, not a composed answer. Do not quote it as an answer; verify against the citations, or configure an answer model (Settings → Answer model: local Ollama or your own OpenAI-compatible endpoint).".to_string())
 }
 
-fn settings_snapshot(settings: &SettingsService) -> std::collections::HashMap<String, String> {
-    // snapshot needed for blocking thread (SettingsService is Sync but we clone needed values)
-    let mut m = std::collections::HashMap::new();
-    for k in ["answer_base_url","answer_api_key","answer_model","ollama_base_url"] {
-        if let Some(v) = settings.get(k, None) { m.insert(k.to_string(), v); }
-    }
-    m
-}
-
 // --- R15.2: single retrieval orchestration shared by ask + search ---
 
 struct RetrievalConfig {
@@ -858,7 +844,6 @@ fn retrieve_sync(
     question: &str,
     project_id: Option<i64>,
     public_only: bool,
-    _settings_map: &std::collections::HashMap<String, String>,
     query_embedding: Option<Vec<f32>>,
 ) -> Vec<crate::retrieval::Hit> {
     let scope = project_scope(conn, project_id, public_only);
@@ -1017,7 +1002,6 @@ pub async fn search(
     // Match-centered summaries need the query after `query` moves into the
     // blocking closure below.
     let query_text = req.query.clone();
-    let _settings_clone = settings_snapshot(settings);
     let hits = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir_for_block);
         let conn = crate::common::open_db_path(&db_path);

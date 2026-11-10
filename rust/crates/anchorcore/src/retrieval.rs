@@ -385,30 +385,6 @@ fn scope_hit_ok(h: &Hit, scope: Option<&HashSet<i64>>) -> bool {
     }
 }
 
-pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || b.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na == 0.0 || nb == 0.0 {
-        return 0.0;
-    }
-    dot / (na * nb)
-}
-
-pub fn unpack_f32(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
-    if blob.len() != dim * 4 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(dim);
-    for chunk in blob.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Some(out)
-}
-
 // --- DB-backed retrieval (mirrors answer_engine.py:610 _vector_search etc.) ---
 
 use rusqlite::Connection;
@@ -1050,7 +1026,6 @@ fn hits_from_ordered_ids(
 fn matching_tag_sections(
     conn: &Connection,
     query: &str,
-    _source_ids: Option<&HashSet<i64>>,
 ) -> Option<HashSet<i64>> {
     let tokens: Vec<String> = query
         .to_lowercase()
@@ -1415,7 +1390,7 @@ pub fn toc_search(
     top_k: usize,
     qa_exclude_disputed: bool,
 ) -> Vec<Hit> {
-    let tag_filter = matching_tag_sections(conn, query, source_ids);
+    let tag_filter = matching_tag_sections(conn, query);
     let summary_hits = if let Some(emb) = query_emb {
         summary_vector_search_filtered(conn, emb, source_ids, tag_filter.as_ref(), TOC_SUMMARY_FETCH, qa_exclude_disputed)
             .unwrap_or_default()
@@ -1459,12 +1434,6 @@ pub fn toc_search(
     // tight truncate here would drop live leaves before the partition.
     hits.truncate(top_k.saturating_mul(5).max(top_k));
     hits
-}
-
-pub fn fuse_evidence(mut lists: Vec<Vec<Hit>>, weights: Vec<f64>) -> Vec<Hit> {
-    if lists.is_empty() { return vec![]; }
-    if lists.len()==1 { let mut v = lists.remove(0); sort_hits(&mut v); return v; }
-    rrf_fuse_multi(lists, weights)
 }
 
 /// R39.1: single-list provenance — input order is the loader's rank order
@@ -2030,16 +1999,6 @@ pub fn prefer_live_envs(conn: &Connection, hits: &mut Vec<Hit>, query: &str) {
     }
     live.extend(test);
     *hits = live;
-}
-
-/// Path-derived environment class: "test" when the item path carries a
-/// test-env marker, else "live".
-pub fn env_for_path(path: &str) -> &'static str {
-    if has_env_marker(path) {
-        "test"
-    } else {
-        "live"
-    }
 }
 
 /// Item environment class: path markers, or fixture-grade vocabulary in the
@@ -4567,11 +4526,11 @@ status: Some("unverified".into()), content_truncated: false,
 
     #[test]
     fn env_for_path_classes_live_vs_test() {
-        assert_eq!(env_for_path("cfg/routing-config.yml"), "live");
-        assert_eq!(env_for_path("cfg/payment-routes.test.yml"), "test");
-        assert_eq!(env_for_path("sandbox/vars.yml"), "test");
-        assert_eq!(env_for_path("pkg/treasury/testdata/golden.json"), "test");
-        assert_eq!(env_for_path("reports/latest.yml"), "live");
+        assert_eq!(env_for_item("cfg/routing-config.yml", ""), "live");
+        assert_eq!(env_for_item("cfg/payment-routes.test.yml", ""), "test");
+        assert_eq!(env_for_item("sandbox/vars.yml", ""), "test");
+        assert_eq!(env_for_item("pkg/treasury/testdata/golden.json", ""), "test");
+        assert_eq!(env_for_item("reports/latest.yml", ""), "live");
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_ev", "internal");
         let live = insert_item(&conn, sid, "live");
@@ -5326,6 +5285,30 @@ status: None, content_truncated: false,
 
 
     // --- R43.9: the pre-slim scan, kept verbatim as the equivalence reference ---
+
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        if a.is_empty() || b.is_empty() || a.len() != b.len() {
+            return 0.0;
+        }
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if na == 0.0 || nb == 0.0 {
+            return 0.0;
+        }
+        dot / (na * nb)
+    }
+
+    fn unpack_f32(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
+        if blob.len() != dim * 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(dim);
+        for chunk in blob.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Some(out)
+    }
 
     fn legacy_vector_scan(
         conn: &Connection,

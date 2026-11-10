@@ -3,50 +3,11 @@
 //! and triggers `pipeline.sync_source` via bounded `JobManager`.
 //! Keeps `rusqlite::Connection` off async stack via `spawn_blocking`.
 
-#[allow(unused_imports)]
 use std::collections::{HashMap, HashSet};
-#[allow(unused_imports)]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::health::AppState;
-
-/// Week 2 — WatcherService with handle map + reload (P0 3.3 polish).
-/// Keeps per-source JoinHandle so `reload_sources` can abort + respawn.
-/// Uses debounce 3s (like `folder_watch_debounce` in Python) via `poll(3s)`.
-#[allow(dead_code)]
-pub struct WatcherService {
-    state: AppState,
-    handles: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
-}
-
-impl WatcherService {
-    pub fn new(state: AppState) -> Arc<Self> {
-        Arc::new(Self {
-            state,
-            handles: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// Spawn the watcher thread (runs forever). Call from inside the runtime.
-    #[cfg(not(test))]
-    pub fn spawn(self: Arc<Self>) -> std::thread::JoinHandle<()> {
-        run(self.state.clone())
-    }
-
-    #[cfg(test)]
-    pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async {})
-    }
-
-    pub fn reload(&self) {
-        let mut h = self.handles.lock().unwrap();
-        for (_, handle) in h.drain() {
-            handle.abort();
-        }
-        tracing::info!("watcher reload: aborted {} handles", h.len());
-    }
-}
 
 /// B56: cheap per-file fingerprint (mtime + size) so the watcher detects
 /// content edits, not just file adds/deletes. Content-hash at sync time
@@ -68,12 +29,9 @@ fn snapshot_from_listing(files: &[crate::connectors::folder::ListedFile]) -> Fil
         .collect()
 }
 
-/// Spawn the watcher thread. Caller keeps the `#[cfg(not(test))]` gate in
-/// `main.rs` too.
-#[cfg(not(test))]
+/// Spawn the watcher thread (`main.rs` skips it under `cfg(test)`).
 pub fn spawn(state: AppState) -> std::thread::JoinHandle<()> {
-    let svc = WatcherService::new(state);
-    svc.spawn()
+    run(state)
 }
 
 /// R30.3: missed-event fallback period (`ANCHOR_WATCH_FALLBACK_SECS`,
@@ -150,7 +108,6 @@ impl Snapshots {
     }
 }
 
-#[cfg(not(test))]
 struct WatchLoop {
     state: AppState,
     rt: tokio::runtime::Handle,
@@ -158,7 +115,6 @@ struct WatchLoop {
     snaps: Snapshots,
 }
 
-#[cfg(not(test))]
 impl WatchLoop {
     /// Start watchers for new sources, drop ones that were removed/disabled.
     fn reconcile(&mut self) {
@@ -241,7 +197,6 @@ impl WatchLoop {
 
 /// R30.3: the loop is blocking (notify channel, stat walks, SQLite), so it
 /// owns a plain thread and only hops onto the runtime to start a sync.
-#[cfg(not(test))]
 fn run(state: AppState) -> std::thread::JoinHandle<()> {
     let fallback = fallback_interval(std::env::var("ANCHOR_WATCH_FALLBACK_SECS").ok().as_deref());
     let looper = WatchLoop {
@@ -256,7 +211,6 @@ fn run(state: AppState) -> std::thread::JoinHandle<()> {
         .expect("spawn watcher thread")
 }
 
-#[cfg(not(test))]
 async fn trigger_sync(state: AppState, sid: i64) {
     let data_dir = state.data_dir.clone();
     let settings = state.settings.clone();
@@ -280,13 +234,6 @@ async fn trigger_sync(state: AppState, sid: i64) {
         // box inner future to keep stack bounded (8 MB test thread previously overflowed)
         Box::pin(pipeline.sync_source(sid, job_id, false)).await;
     }));
-}
-
-// When compiled for `cargo test`, provide a no-op spawn so `main.rs` can call without cfg.
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn spawn(_state: AppState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async {})
 }
 
 #[cfg(test)]
