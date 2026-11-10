@@ -16,6 +16,7 @@ export default defineConfig({
       "/settings": "http://localhost:8000",
       "/items": "http://localhost:8000",
       "/media": "http://localhost:8000",
+      "/auth": "http://localhost:8000",
     },
   },
   build: {
