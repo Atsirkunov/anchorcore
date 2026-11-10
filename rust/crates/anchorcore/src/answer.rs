@@ -2,6 +2,7 @@
 //! rewrite, shared fusion (`retrieval::orchestrate_fusion`), and generation
 //! (`local` mode) or `agent_compose` evidence (`agent` mode).
 
+use crate::common::ApiError;
 use crate::embedder::Embedder;
 use crate::retrieval;
 use crate::settings::SettingsService;
@@ -233,20 +234,6 @@ async fn expand_acronyms(settings: &SettingsService, question: &str, data_dir: &
         return question.to_string();
     }
     format!("{} {}", question, extras.join(" "))
-}
-
-async fn record_degraded(data_dir: &str) {
-    // R10.5: only record qa warnings when retrieval actually degraded (hits empty) — not on every qa
-    // Python records these only when embedding failed / no hits; previously Rust spammed 2 warnings per qa
-    let data_dir = data_dir.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        if let Ok(conn) = crate::db::init_db(&db_path) {
-            crate::common::best_effort("record_degraded", conn.execute("INSERT INTO system_events (component, level, message, detail) VALUES ('qa','warning','retrieval degraded to keyword-only','qa fallback')", []));
-            crate::common::best_effort("record_degraded", conn.execute("INSERT INTO system_events (component, level, message, detail) VALUES ('qa','warning','answer generation failed; returning matching context only','qa fallback')", []));
-        }
-    })
-    .await;
 }
 
 pub(crate) async fn record_gate_event(data_dir: &str, blocked: &[String]) {
@@ -593,7 +580,7 @@ pub async fn ask(
     req: AskRequest,
     data_dir: &str,
     ui_caller: bool,
-) -> AskResponse {
+) -> Result<AskResponse, ApiError> {
     // R45.2: agent mode runs no chat model — not even the follow-up
     // rewrite (the agent already sends standalone questions).
     let agent_mode = crate::settings::is_agent_mode(settings);
@@ -612,24 +599,24 @@ pub async fn ask(
     let public_only = req.public_only.unwrap_or(false);
     let history_for_gen: Vec<AskTurn> = req.history.clone().unwrap_or_default().into_iter().filter(|t| !t.content.trim().is_empty()).collect();
     let q_for_block = retrieval_q.clone();
-    let hits = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir_for_hits);
-        let conn = crate::common::open_db_path(&db_path);
-        retrieve_sync(&conn, &q_for_block, project_id, public_only, query_embedding)
+    // R50.10: a failed retrieval is an error (5xx), never "nothing found".
+    let hits = run_retrieval(move || {
+        let conn = crate::common::try_open_data_db(&data_dir_for_hits)?;
+        retrieve_sync(&conn, &q_for_block, project_id, public_only, query_embedding).map_err(|e| e.to_string())
     })
-    .await
-    .unwrap_or_default();
+    .await?;
 
+    // R50.10: a miss is not a degradation — `mode` + `retrieval` already
+    // say what happened, so nothing goes to `system_events`.
     if hits.is_empty() {
-        record_degraded(&data_dir_string).await;
-        return AskResponse {
+        return Ok(AskResponse {
             answer: "No relevant knowledge found yet. Ingest sources first.".to_string(),
             citations: vec![],
             refusal: None,
             mode: "none".to_string(),
             retrieval: retrieval.to_string(),
             warning: degraded_warning("none", None),
-        };
+        });
     }
 
     // R35.5: generation input and response citations are gated
@@ -641,11 +628,11 @@ pub async fn ask(
     let (gate_generation, gate_response) = ask_gates(is_answer_trusted(settings), response_open, public_only);
     let (gen_hits, resp_hits) = match gate_ask_hits(&data_dir_string, hits, gate_generation, gate_response, public_only, retrieval).await {
         Ok(pair) => pair,
-        Err(refusal) => return refusal,
+        Err(refusal) => return Ok(refusal),
     };
 
     if agent_mode {
-        return agent_compose_response(&resp_hits, &data_dir_string, &question, retrieval);
+        return Ok(agent_compose_response(&resp_hits, &data_dir_string, &question, retrieval));
     }
 
     // Build context and generate (no DB borrow across await) — R10.6 UTF-8 safe (was byte slice).
@@ -658,7 +645,25 @@ pub async fn ask(
     let citations = build_citations(&resp_hits, &data_dir_string, want_content, citations_limit(), &question);
     let mode = if composed { "composed" } else { "context_only" };
     let warning = degraded_warning(mode, None);
-    AskResponse { answer, citations, refusal: None, mode: mode.to_string(), retrieval: retrieval.to_string(), warning }
+    Ok(AskResponse { answer, citations, refusal: None, mode: mode.to_string(), retrieval: retrieval.to_string(), warning })
+}
+
+/// R50.10: run a retrieval on the blocking pool. A failed DB read or a
+/// panicking task is a 500 `{"detail"}` — never an empty hit list, which
+/// the caller would report as "No relevant knowledge found".
+async fn run_retrieval<F>(f: F) -> Result<Vec<retrieval::Hit>, ApiError>
+where
+    F: FnOnce() -> Result<Vec<retrieval::Hit>, String> + Send + 'static,
+{
+    let outcome = match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(e) if e.is_panic() => Err(format!("retrieval panicked: {}", crate::common::panic_message(&*e.into_panic()))),
+        Err(e) => Err(format!("retrieval task failed: {e}")),
+    };
+    outcome.map_err(|e| {
+        tracing::error!(target: "anchorcore::qa", "{e}");
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"detail": format!("retrieval failed: {e}")})))
+    })
 }
 
 /// R35.5: the search response gate — drops Sensitive hits for gated
@@ -803,15 +808,25 @@ impl RetrievalConfig {
 }
 
 pub(crate) fn project_scope(conn: &Connection, project_id: Option<i64>, public_only: bool) -> Option<HashSet<i64>> {
-    let mut scope = project_source_ids(conn, project_id);
-    if public_only {
-        let public_ids = public_source_ids(conn);
-        scope = match scope {
-            None => Some(public_ids),
-            Some(s) => Some(s.intersection(&public_ids).cloned().collect()),
-        };
+    // R50.10: callers without an error path fail closed (empty scope).
+    try_project_scope(conn, project_id, public_only).unwrap_or_else(|e| {
+        tracing::warn!(target: "anchorcore::qa", "scope lookup failed, nothing in scope: {e}");
+        Some(HashSet::new())
+    })
+}
+
+/// Project ∩ public scope (`None` = everything). R50.10: an unreadable
+/// public-source list is an error, not a panic.
+fn try_project_scope(conn: &Connection, project_id: Option<i64>, public_only: bool) -> rusqlite::Result<Option<HashSet<i64>>> {
+    let scope = project_source_ids(conn, project_id);
+    if !public_only {
+        return Ok(scope);
     }
-    scope
+    let public_ids = public_source_ids(conn)?;
+    Ok(Some(match scope {
+        None => public_ids,
+        Some(s) => s.intersection(&public_ids).cloned().collect(),
+    }))
 }
 
 /// Ranked retrieval for ask + search: scope resolution and embedding stay
@@ -845,11 +860,11 @@ fn retrieve_sync(
     project_id: Option<i64>,
     public_only: bool,
     query_embedding: Option<Vec<f32>>,
-) -> Vec<crate::retrieval::Hit> {
-    let scope = project_scope(conn, project_id, public_only);
+) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
+    let scope = try_project_scope(conn, project_id, public_only)?;
     let cfg = RetrievalConfig::from_env();
     // B30 gate moved to ask() for recording + trusted-source hack (R6.4)
-    orchestrate(conn, question, query_embedding, scope, &cfg)
+    Ok(orchestrate(conn, question, query_embedding, scope, &cfg))
 }
 
 fn project_source_ids(conn: &Connection, project_id: Option<i64>) -> Option<HashSet<i64>> {
@@ -859,9 +874,10 @@ fn project_source_ids(conn: &Connection, project_id: Option<i64>) -> Option<Hash
     if rows.is_empty() { Some(HashSet::new()) } else { Some(rows.into_iter().collect()) }
 }
 
-fn public_source_ids(conn: &Connection) -> HashSet<i64> {
-    let mut stmt = conn.prepare("SELECT id FROM sources WHERE label = 'public'").unwrap();
-    stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap().filter_map(|r| r.ok()).collect()
+fn public_source_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM sources WHERE label = 'public'")?;
+    let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<HashSet<i64>>>()?;
+    Ok(ids)
 }
 
 fn gate_answer_hits(conn: &Connection, hits: &[retrieval::Hit]) -> (Vec<retrieval::Hit>, Vec<String>) {
@@ -969,7 +985,7 @@ pub async fn search(
     req: SearchRequest,
     data_dir: &str,
     ui_caller: bool,
-) -> SearchResponse {
+) -> Result<SearchResponse, ApiError> {
     // R33.5: exact mode skips the embedding call entirely (nothing to
     // rank) and reports its own leg — never hybrid/keyword_only.
     let is_exact = is_exact_mode(&req.mode);
@@ -1002,19 +1018,18 @@ pub async fn search(
     // Match-centered summaries need the query after `query` moves into the
     // blocking closure below.
     let query_text = req.query.clone();
-    let hits = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir_for_block);
-        let conn = crate::common::open_db_path(&db_path);
+    let hits = run_retrieval(move || {
+        let conn = crate::common::try_open_data_db(&data_dir_for_block)?;
         // Same downstream tail (provider gate, pagination, hit mapping) —
         // only the candidate leg differs.
-        if is_exact {
+        let hits = if is_exact {
             exact_search_sync_inner(&conn, &query, k, project_id, public_only, &filters)
         } else {
             search_sync_inner(&conn, &query, k, project_id, public_only, query_embedding, &filters)
-        }
+        };
+        hits.map_err(|e| e.to_string())
     })
-    .await
-    .unwrap_or_default();
+    .await?;
     // R35.5: same response gate as ask — the UI sees everything, other
     // callers need the "AI agents" switch (R35.6), and public scopes drop
     // Sensitive whatever the caller or provider.
@@ -1025,8 +1040,7 @@ pub async fn search(
     let total_allowed = hits.len();
     let page: Vec<crate::retrieval::Hit> = hits.into_iter().skip(cursor).take(limit).collect();
     let next_cursor = if cursor + page.len() < total_allowed { Some(cursor + page.len()) } else { None };
-    let db_path = crate::db::resolve_db_path(&data_dir_string);
-    let conn = crate::common::open_db_path(&db_path);
+    let conn = crate::common::try_open_data_db(&data_dir_string).map_err(crate::common::db_err)?;
     let ids: Vec<i64> = page.iter().map(|h| h.chunk_id).collect();
     let conflict_map = conflicts_for_chunks(&conn, &ids);
     let tag_map = tags_for_chunks(&conn, &ids);
@@ -1072,7 +1086,7 @@ pub async fn search(
             images: want_images.then(|| crate::assets::refs_for_hit(&conn, h.chunk_id, h.section_id)),
         }
     }).collect();
-    SearchResponse { hits, blocked: blocked_count, refusal, next_cursor, retrieval: retrieval.to_string() }
+    Ok(SearchResponse { hits, blocked: blocked_count, refusal, next_cursor, retrieval: retrieval.to_string() })
 }
 
 /// `fields` selector: `name` itself or `all` (comma list, trimmed).
@@ -1275,17 +1289,17 @@ fn search_sync_inner(
     public_only: bool,
     query_embedding: Option<Vec<f32>>,
     filters: &SearchFilters,
-) -> Vec<crate::retrieval::Hit> {
-    let scope = project_scope(conn, project_id, public_only);
+) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
+    let scope = try_project_scope(conn, project_id, public_only)?;
     // Widen the pool when filtering: cuts run after ranking, so the fetch
     // must survive them (live-first ranking keeps fixtures in play).
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
     let cfg = RetrievalConfig::from_env_with_top_k(fetch_k);
     let hits = orchestrate(conn, query, query_embedding, scope, &cfg);
     if !filters.any() {
-        return hits;
+        return Ok(hits);
     }
-    apply_search_filters(conn, hits, filters, k)
+    Ok(apply_search_filters(conn, hits, filters, k))
 }
 
 /// R33.5: `"exact"` (case-insensitive, like the env filter) selects the
@@ -1321,15 +1335,15 @@ fn exact_search_sync_inner(
     project_id: Option<i64>,
     public_only: bool,
     filters: &SearchFilters,
-) -> Vec<crate::retrieval::Hit> {
-    let scope = project_scope(conn, project_id, public_only);
+) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
+    let scope = try_project_scope(conn, project_id, public_only)?;
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
     let cfg = RetrievalConfig::from_env_with_top_k(fetch_k);
     let hits = crate::retrieval::exact_search(conn, needle, scope.as_ref(), fetch_k, cfg.qa_exclude_disputed);
     if !filters.any() {
-        return hits;
+        return Ok(hits);
     }
-    apply_search_filters(conn, hits, filters, k)
+    Ok(apply_search_filters(conn, hits, filters, k))
 }
 
 fn turn_text(turn: &AskTurn) -> String {
@@ -1690,7 +1704,7 @@ mod tests {
         // Default settings: example remote base is untrusted (no ANCHOR_CLOUD_TRUST here).
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         let req = SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let res = search(&settings, &embedder, req, &data_dir, false).await;
+        let res = search(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert!(res.hits.is_empty(), "sensitive hit must be withheld, got {:?}", res.hits.len());
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
         assert!(res.blocked >= 1);
@@ -1706,7 +1720,7 @@ mod tests {
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         assert!(is_answer_trusted(&settings));
         let req = SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let res = search(&settings, &embedder, req, &data_dir, false).await;
+        let res = search(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert!(!res.hits.is_empty(), "trusted provider must see the sensitive hit");
         assert!(res.refusal.is_none());
         assert_eq!(res.blocked, 0);
@@ -1727,18 +1741,18 @@ mod tests {
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         let base = SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let compact = search(&settings, &embedder, base, &data_dir, false).await;
+        let compact = search(&settings, &embedder, base, &data_dir, false).await.unwrap();
         assert!(!compact.hits.is_empty());
         assert!(compact.hits.iter().all(|h| h.content.is_empty()), "default must omit chunk bytes");
         assert!(compact.hits.iter().all(|h| !h.summary.is_empty() && !h.source_ref.is_empty()));
         assert!(compact.hits.iter().all(|h| !h.item_title.is_empty()), "item_title must carry provenance");
         assert!(compact.hits.iter().all(|h| h.path == "docs/f.md"), "flat docs fall back to the item path");
         let full_req = SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: Some("summary,source_ref,score,content".to_string()), cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let full = search(&settings, &embedder, full_req, &data_dir, false).await;
+        let full = search(&settings, &embedder, full_req, &data_dir, false).await.unwrap();
         assert!(full.hits.iter().all(|h| !h.content.is_empty()), "fields incl. content must return bytes");
         // agent-friendly alias: include_content=true is fields=content
         let alias_req = SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: Some(true), env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let alias = search(&settings, &embedder, alias_req, &data_dir, false).await;
+        let alias = search(&settings, &embedder, alias_req, &data_dir, false).await.unwrap();
         assert!(alias.hits.iter().all(|h| !h.content.is_empty()), "include_content=true must return bytes");
     }
 
@@ -1751,10 +1765,10 @@ mod tests {
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         // Both seeded chunks share these words, so one page of 1 must leave a next cursor.
         let mk = |cursor: Option<usize>| SearchRequest { query: "quarterly report numbers".to_string(), k: Some(8), project_id: None, public_only: None, fields: Some("all".to_string()), cursor, limit: Some(1), include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let p1 = search(&settings, &embedder, mk(None), &data_dir, false).await;
+        let p1 = search(&settings, &embedder, mk(None), &data_dir, false).await.unwrap();
         assert_eq!(p1.hits.len(), 1, "page size 1 must return exactly one hit");
         let next = p1.next_cursor.expect("first page must carry a cursor when hits remain");
-        let p2 = search(&settings, &embedder, mk(Some(next)), &data_dir, false).await;
+        let p2 = search(&settings, &embedder, mk(Some(next)), &data_dir, false).await.unwrap();
         assert_eq!(p2.hits.len(), 1);
         assert!(p2.next_cursor.is_none(), "second page must exhaust the two seeded hits");
         let mut ids: Vec<Option<i64>> = vec![p1.hits[0].chunk_id, p2.hits[0].chunk_id];
@@ -1799,12 +1813,54 @@ mod tests {
             fields: None, cursor, limit, include_content: None, env: None, kind: None,
             path_prefix: None, symbol: None, mode: None,
         };
-        let res = search(&settings, &embedder, mk(None, None, Some(20)), &data_dir, false).await;
+        let res = search(&settings, &embedder, mk(None, None, Some(20)), &data_dir, false).await.unwrap();
         assert_eq!(res.hits.len(), 12, "bare limit=20 must see all 12 matches, got {}", res.hits.len());
         assert!(res.next_cursor.is_none());
         // Cursor + limit widen together: page [10..15) of the same 12.
-        let page = search(&settings, &embedder, mk(None, Some(10), Some(5)), &data_dir, false).await;
+        let page = search(&settings, &embedder, mk(None, Some(10), Some(5)), &data_dir, false).await.unwrap();
         assert_eq!(page.hits.len(), 2, "cursor=10 limit=5 over 12 hits must return 2, got {}", page.hits.len());
+    }
+
+    /// R50.10: a question with no match is an ordinary answer — `mode` says
+    /// "none", and nothing is written to the errors panel.
+    #[tokio::test]
+    async fn ask_without_match_writes_no_events() {
+        let (dir, conn, settings) = seed_gate_db();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        let count = |c: &Connection| c.query_row("SELECT COUNT(*) FROM system_events", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = count(&conn);
+        let req = AskRequest { question: "zebraquux".to_string(), history: None, project_id: None, public_only: None, include_content: None };
+        let res = ask(&settings, &embedder, req, &data_dir, true).await.unwrap();
+        assert_eq!(res.mode, "none");
+        assert!(res.citations.is_empty());
+        assert_eq!(count(&conn), before, "a miss must not record warnings");
+    }
+
+    /// R50.10: a failed retrieval is a 500 `{"detail"}` on ask and search,
+    /// never "No relevant knowledge found" — here the public-source lookup
+    /// (`public_only`) cannot read `sources`.
+    #[tokio::test]
+    async fn failed_retrieval_is_an_error() {
+        let (dir, conn, settings) = seed_gate_db();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE sources RENAME TO sources_moved;").unwrap();
+        let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: Some(true), include_content: None };
+        let Err((status, body)) = ask(&settings, &embedder, req, &data_dir, true).await else { panic!("ask must fail") };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["detail"].as_str().unwrap_or("").starts_with("retrieval failed"), "{}", body.0);
+        let sreq = SearchRequest { query: "sunshine".to_string(), k: Some(8), project_id: None, public_only: Some(true), fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
+        let Err((status, _)) = search(&settings, &embedder, sreq, &data_dir, true).await else { panic!("search must fail") };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// R50.10: a panicking retrieval task maps to a 500 too.
+    #[tokio::test]
+    async fn panicking_retrieval_is_an_error() {
+        let Err((status, body)) = run_retrieval(|| panic!("boom")).await else { panic!("must fail") };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["detail"].as_str().unwrap_or("").contains("boom"), "{}", body.0);
     }
 
     #[tokio::test]
@@ -1816,7 +1872,7 @@ mod tests {
         // model can compose — the response must say so (B58).
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert!(!res.citations.is_empty(), "keyword hit on ordinary source must survive");
         assert_eq!(res.mode, "context_only");
         assert_eq!(res.retrieval, "keyword_only");
@@ -1841,7 +1897,7 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("embed_base_url", "http://127.0.0.1:9", &conn).unwrap();
         let req = AskRequest { question: "xqzt blorpt wumpus".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.mode, "none");
         assert!(res.citations.is_empty(), "no-match ask must cite nothing");
         assert_eq!(res.retrieval, "keyword_only");
@@ -1849,7 +1905,7 @@ mod tests {
         let warning = res.warning.clone().unwrap_or_default();
         assert!(warning.contains("No relevant knowledge was found"), "warning: {warning}");
         let sreq = SearchRequest { query: "xqzt blorpt wumpus".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let sres = search(&settings, &embedder, sreq, &data_dir, false).await;
+        let sres = search(&settings, &embedder, sreq, &data_dir, false).await.unwrap();
         assert!(sres.hits.is_empty(), "no-match search must return no hits");
     }
 
@@ -1875,7 +1931,7 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         let req = AskRequest { question: "moonvault".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.mode, "none");
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
         assert!(res.citations.is_empty());
@@ -1905,7 +1961,7 @@ mod tests {
         });
         settings.set("answer_base_url", &format!("http://127.0.0.1:{}", port), &conn).unwrap();
         let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.mode, "composed");
         assert!(res.warning.is_none(), "composed must not warn, got {:?}", res.warning);
         assert_eq!(res.answer, "mocked answer");
@@ -2023,13 +2079,13 @@ mod tests {
         // mock's canned text and miss retrieval.
         let mut plain = followup_req("sunshine", None);
         plain.history = None;
-        let local = ask(&settings, &embedder, plain, &data_dir, false).await;
+        let local = ask(&settings, &embedder, plain, &data_dir, false).await.unwrap();
         assert_eq!(local.mode, "composed");
         let local_calls = mock.calls();
         assert!(local_calls >= 1, "local mode must reach the mock, got {local_calls}");
 
         settings.set("llm_mode", "agent", &conn).unwrap();
-        let res = ask(&settings, &embedder, followup_req("sunshine numbers for it", None), &data_dir, false).await;
+        let res = ask(&settings, &embedder, followup_req("sunshine numbers for it", None), &data_dir, false).await.unwrap();
         assert_eq!(mock.calls(), local_calls, "agent mode must make zero chat calls");
         assert_eq!(res.mode, "agent_compose");
         assert!(res.warning.is_none(), "agent_compose must not warn: {:?}", res.warning);
@@ -2057,7 +2113,7 @@ mod tests {
         conn.execute("INSERT INTO chunks (item_id, source_ref, content) VALUES (?1,'p.md','sunshine public digest')", [item]).unwrap();
         settings.set("llm_mode", "agent", &conn).unwrap();
         let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: Some(true), include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.mode, "agent_compose");
         assert!(!res.citations.is_empty());
         assert!(res.citations.iter().all(|c| c.content.contains("public")), "only public sources may be cited");
@@ -2082,10 +2138,10 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "http://localhost:11434/v1", &conn).unwrap();
         let req = || SearchRequest { query: "moonvault".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let res = search(&settings, &embedder, req(), &data_dir, false).await;
+        let res = search(&settings, &embedder, req(), &data_dir, false).await.unwrap();
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"), "agents stay gated with a local answer model");
         settings.set("sensitive_share_agents", "1", &conn).unwrap();
-        let res = search(&settings, &embedder, req(), &data_dir, false).await;
+        let res = search(&settings, &embedder, req(), &data_dir, false).await.unwrap();
         assert!(!res.hits.is_empty() && res.refusal.is_none(), "the agents switch opens the response");
     }
 
@@ -2099,7 +2155,7 @@ mod tests {
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         settings.set("llm_mode", "agent", &conn).unwrap();
         let req = AskRequest { question: "moonvault".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.mode, "none");
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
         assert!(res.citations.is_empty());
@@ -2116,7 +2172,7 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         let req = AskRequest { question: "quarterly report numbers".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, true).await;
+        let res = ask(&settings, &embedder, req, &data_dir, true).await.unwrap();
         assert!(res.refusal.is_none(), "the UI is never refused: {:?}", res.refusal);
         assert!(res.citations.iter().any(|c| c.summary.contains("moonvault") || c.snippet.contains("moonvault")), "UI cites the Sensitive hit");
         assert!(res.answer.contains("sunshine"), "allowed context still generates: {}", res.answer);
@@ -2138,7 +2194,7 @@ mod tests {
         let item: i64 = conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1", [pubsid], |r| r.get(0)).unwrap();
         conn.execute("INSERT INTO chunks (item_id, source_ref, content) VALUES (?1,'p.md','moonvault public digest')", [item]).unwrap();
         let req = AskRequest { question: "moonvault".to_string(), history: None, project_id: None, public_only: Some(true), include_content: None };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
         assert!(res.citations.is_empty());
         assert!(res.answer.contains("public scope"), "{}", res.answer);
@@ -2157,9 +2213,9 @@ mod tests {
             kind: None, path_prefix: None, symbol: None, mode: None,
         };
         let ids = |r: &SearchResponse| r.hits.iter().map(|h| (h.chunk_id, h.content.clone())).collect::<Vec<_>>();
-        let local = search(&settings, &embedder, mk(), &data_dir, false).await;
+        let local = search(&settings, &embedder, mk(), &data_dir, false).await.unwrap();
         settings.set("llm_mode", "agent", &conn).unwrap();
-        let agent = search(&settings, &embedder, mk(), &data_dir, false).await;
+        let agent = search(&settings, &embedder, mk(), &data_dir, false).await.unwrap();
         assert!(!local.hits.is_empty());
         assert_eq!(ids(&local), ids(&agent));
         assert_eq!(local.blocked, agent.blocked);
@@ -2183,7 +2239,7 @@ mod tests {
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         let req = SearchRequest { query: "sunshine".to_string(), k: Some(8), project_id: None, public_only: None, fields: None, cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let res = search(&settings, &embedder, req, &data_dir, false).await;
+        let res = search(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert!(!res.hits.is_empty(), "keyword search must find the seeded chunk");
         assert_eq!(res.retrieval, "keyword_only");
     }
@@ -2210,7 +2266,7 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
-        let res = search(&settings, &embedder, exact_req("moonvault"), &data_dir, false).await;
+        let res = search(&settings, &embedder, exact_req("moonvault"), &data_dir, false).await.unwrap();
         assert_eq!(res.hits.len(), 1, "only the sensitive chunk holds the needle");
         assert_eq!(res.retrieval, "exact");
         let h = &res.hits[0];
@@ -2221,7 +2277,7 @@ mod tests {
         assert!(h.item_id.is_some() && h.chunk_id.is_some(), "exact hits drill down like ranked ones");
         assert!(res.refusal.is_none() && res.blocked == 0);
         // Case-sensitive at the API boundary too.
-        let miss = search(&settings, &embedder, exact_req("Moonvault"), &data_dir, false).await;
+        let miss = search(&settings, &embedder, exact_req("Moonvault"), &data_dir, false).await.unwrap();
         assert!(miss.hits.is_empty(), "Moonvault (capital M) is absent verbatim");
         assert_eq!(miss.retrieval, "exact");
     }
@@ -2233,13 +2289,13 @@ mod tests {
         let data_dir = dir.path().to_string_lossy().to_string();
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
-        let res = search(&settings, &embedder, exact_req("moonvault"), &data_dir, false).await;
+        let res = search(&settings, &embedder, exact_req("moonvault"), &data_dir, false).await.unwrap();
         assert!(res.hits.is_empty(), "sensitive hit must be withheld, got {:?}", res.hits.len());
         assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
         assert!(res.blocked >= 1);
         assert_eq!(res.retrieval, "exact");
         // The ordinary-source needle still reads through the same gate.
-        let ok = search(&settings, &embedder, exact_req("sunshine"), &data_dir, false).await;
+        let ok = search(&settings, &embedder, exact_req("sunshine"), &data_dir, false).await.unwrap();
         assert_eq!(ok.hits.len(), 1);
         assert!(ok.refusal.is_none());
     }
@@ -2259,14 +2315,14 @@ mod tests {
         // Both seeded chunks hold "quarterly"; the project holds one source.
         let mut scoped = exact_req("quarterly");
         scoped.project_id = Some(pid);
-        let res = search(&settings, &embedder, scoped, &data_dir, false).await;
+        let res = search(&settings, &embedder, scoped, &data_dir, false).await.unwrap();
         assert_eq!(res.hits.len(), 1);
         assert!(res.hits[0].content.contains("sunshine"));
         // No public sources seeded: public_only empties without a refusal
         // (empty scope, not a gate — same as ranked).
         let mut pub_only = exact_req("quarterly");
         pub_only.public_only = Some(true);
-        let pub_res = search(&settings, &embedder, pub_only, &data_dir, false).await;
+        let pub_res = search(&settings, &embedder, pub_only, &data_dir, false).await.unwrap();
         assert!(pub_res.hits.is_empty());
         assert!(pub_res.refusal.is_none());
     }
@@ -2280,7 +2336,7 @@ mod tests {
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         let mut req = exact_req("sunshine");
         req.mode = Some("fuzzy".to_string());
-        let res = search(&settings, &embedder, req, &data_dir, false).await;
+        let res = search(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.retrieval, "keyword_only", "unknown mode falls back to the ranked leg");
         assert!(!res.hits.is_empty());
     }
@@ -2295,19 +2351,19 @@ mod tests {
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         let mut capped = exact_req("quarterly");
         capped.k = Some(1);
-        let cap = search(&settings, &embedder, capped, &data_dir, false).await;
+        let cap = search(&settings, &embedder, capped, &data_dir, false).await.unwrap();
         assert_eq!(cap.hits.len(), 1, "k caps the exact leg like the ranked one");
         assert!(cap.next_cursor.is_none(), "a capped fetch has no second page");
         // Fetch-wide, then walk one per page.
         let mut p1req = exact_req("quarterly");
         p1req.limit = Some(1);
-        let p1 = search(&settings, &embedder, p1req, &data_dir, false).await;
+        let p1 = search(&settings, &embedder, p1req, &data_dir, false).await.unwrap();
         assert_eq!(p1.hits.len(), 1);
         let next = p1.next_cursor.expect("one more exact hit remains");
         let mut page2 = exact_req("quarterly");
         page2.cursor = Some(next);
         page2.limit = Some(1);
-        let p2 = search(&settings, &embedder, page2, &data_dir, false).await;
+        let p2 = search(&settings, &embedder, page2, &data_dir, false).await.unwrap();
         assert_eq!(p2.hits.len(), 1);
         assert!(p2.next_cursor.is_none(), "second page exhausts the two exact hits");
         assert_ne!(p1.hits[0].chunk_id, p2.hits[0].chunk_id);
@@ -2487,11 +2543,11 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "https://untrusted.example.invalid/v1", &conn).unwrap();
         let req = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: None, include_content: Some(true) };
-        let res = ask(&settings, &embedder, req, &data_dir, false).await;
+        let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert!(!res.citations.is_empty());
         assert!(res.citations.iter().all(|c| !c.content.is_empty()), "opt-in ask must carry chunk bytes");
         let req2 = AskRequest { question: "sunshine".to_string(), history: None, project_id: None, public_only: None, include_content: None };
-        let res2 = ask(&settings, &embedder, req2, &data_dir, false).await;
+        let res2 = ask(&settings, &embedder, req2, &data_dir, false).await.unwrap();
         assert!(res2.citations.iter().all(|c| c.content.is_empty()), "default ask stays compact");
     }
 
@@ -2575,7 +2631,7 @@ mod tests {
             symbol: None,
             mode: None,
         };
-        let plain = search(&settings, &embedder, mk(None), &data_dir, false).await;
+        let plain = search(&settings, &embedder, mk(None), &data_dir, false).await.unwrap();
         assert_eq!(plain.hits.len(), 2, "both classes match the shared terms; the entity row stays out");
         assert!(plain.hits.iter().all(|h| h.item_id.is_some()), "every hit drills into its item");
         assert!(plain.hits.iter().all(|h| h.entity_id.is_none()), "no entity rows in retrieval");
@@ -2584,12 +2640,12 @@ mod tests {
         assert_eq!(plain.hits[1].env, "test");
         assert_eq!(plain.hits[1].item_id, Some(test_iid));
 
-        let live_only = search(&settings, &embedder, mk(Some("live")), &data_dir, false).await;
+        let live_only = search(&settings, &embedder, mk(Some("live")), &data_dir, false).await.unwrap();
         assert_eq!(live_only.hits.len(), 1);
         assert_eq!(live_only.hits[0].item_id, Some(live_iid));
         assert_eq!(live_only.hits[0].env, "live");
 
-        let test_only = search(&settings, &embedder, mk(Some("TEST")), &data_dir, false).await;
+        let test_only = search(&settings, &embedder, mk(Some("TEST")), &data_dir, false).await.unwrap();
         assert_eq!(test_only.hits.len(), 1);
         assert_eq!(test_only.hits[0].item_id, Some(test_iid));
         assert_eq!(test_only.hits[0].env, "test");
@@ -2740,18 +2796,18 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
-        let plain = search(&settings, &embedder, filter_req("acme ledger", None, None, None), &data_dir, false).await;
+        let plain = search(&settings, &embedder, filter_req("acme ledger", None, None, None), &data_dir, false).await.unwrap();
         assert_eq!(plain.hits.len(), 5, "five document chunks match; the seeded entity chunk stays out");
-        let docs = search(&settings, &embedder, filter_req("acme ledger", Some("document"), None, None), &data_dir, false).await;
+        let docs = search(&settings, &embedder, filter_req("acme ledger", Some("document"), None, None), &data_dir, false).await.unwrap();
         assert_eq!(docs.hits.len(), 5);
         assert!(docs.hits.iter().all(|h| h.entity_id.is_none()));
-        let ents = search(&settings, &embedder, filter_req("acme ledger", Some("ENTITY"), None, None), &data_dir, false).await;
+        let ents = search(&settings, &embedder, filter_req("acme ledger", Some("ENTITY"), None, None), &data_dir, false).await.unwrap();
         assert!(ents.hits.is_empty(), "R33.3: entities never enter retrieval, so kind=entity matches nothing");
-        let both = search(&settings, &embedder, filter_req("acme ledger", Some("document,entity"), None, None), &data_dir, false).await;
+        let both = search(&settings, &embedder, filter_req("acme ledger", Some("document,entity"), None, None), &data_dir, false).await.unwrap();
         assert_eq!(both.hits.len(), 5, "comma list unions over the document pool");
-        let bogus = search(&settings, &embedder, filter_req("acme ledger", Some("banana"), None, None), &data_dir, false).await;
+        let bogus = search(&settings, &embedder, filter_req("acme ledger", Some("banana"), None, None), &data_dir, false).await.unwrap();
         assert_eq!(bogus.hits.len(), 5, "unknown kind means unfiltered, like env");
-        let summaries = search(&settings, &embedder, filter_req("acme ledger", Some("section_summary"), None, None), &data_dir, false).await;
+        let summaries = search(&settings, &embedder, filter_req("acme ledger", Some("section_summary"), None, None), &data_dir, false).await.unwrap();
         assert!(summaries.hits.is_empty(), "known-but-absent kind matches nothing");
     }
 
@@ -2764,14 +2820,14 @@ mod tests {
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         // Relative: the cfg item's doc chunk only (its entity chunk stays
         // out of retrieval since R33.3).
-        let rel = search(&settings, &embedder, filter_req("acme ledger", None, Some("cfg/"), None), &data_dir, false).await;
+        let rel = search(&settings, &embedder, filter_req("acme ledger", None, Some("cfg/"), None), &data_dir, false).await.unwrap();
         assert_eq!(rel.hits.len(), 1);
         assert!(rel.hits.iter().all(|h| h.item_title == "cfg/a.yml"));
         // Absolute through the folder root spells the same cut.
-        let abs = search(&settings, &embedder, filter_req("acme ledger", None, Some(&format!("{root}/cfg")), None), &data_dir, false).await;
+        let abs = search(&settings, &embedder, filter_req("acme ledger", None, Some(&format!("{root}/cfg")), None), &data_dir, false).await.unwrap();
         assert_eq!(abs.hits.len(), 1);
         assert!(abs.hits.iter().all(|h| h.item_title == "cfg/a.yml"));
-        let none = search(&settings, &embedder, filter_req("acme ledger", None, Some("/no/such/root"), None), &data_dir, false).await;
+        let none = search(&settings, &embedder, filter_req("acme ledger", None, Some("/no/such/root"), None), &data_dir, false).await.unwrap();
         assert!(none.hits.is_empty());
     }
 
@@ -2782,13 +2838,13 @@ mod tests {
         let embedder = Arc::new(Embedder::new(settings.clone()));
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
-        let sym = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("fetch_user")), &data_dir, false).await;
+        let sym = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("fetch_user")), &data_dir, false).await.unwrap();
         assert_eq!(sym.hits.len(), 1);
         assert_eq!(sym.hits[0].item_title, "src/code.py");
         assert!(sym.hits[0].path.contains("fetch_user"), "hit path carries the section: {}", sym.hits[0].path);
-        let upper = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("FETCH_USER")), &data_dir, false).await;
+        let upper = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("FETCH_USER")), &data_dir, false).await.unwrap();
         assert_eq!(upper.hits.len(), 1, "symbol match is case-insensitive");
-        let miss = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("no_such_symbol")), &data_dir, false).await;
+        let miss = search(&settings, &embedder, filter_req("acme ledger", None, None, Some("no_such_symbol")), &data_dir, false).await.unwrap();
         assert!(miss.hits.is_empty(), "section-less chunks drop out of a symbol cut");
     }
 
@@ -2800,14 +2856,14 @@ mod tests {
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         // doc ∩ symbol: only the symbol-section chunk survives.
-        let both = search(&settings, &embedder, filter_req("acme ledger", Some("document"), None, Some("fetch_user")), &data_dir, false).await;
+        let both = search(&settings, &embedder, filter_req("acme ledger", Some("document"), None, Some("fetch_user")), &data_dir, false).await.unwrap();
         assert_eq!(both.hits.len(), 1);
         assert!(both.hits[0].entity_id.is_none());
         // entity ∩ symbol: entities never enter retrieval — empty intersection.
-        let empty = search(&settings, &embedder, filter_req("acme ledger", Some("entity"), None, Some("fetch_user")), &data_dir, false).await;
+        let empty = search(&settings, &embedder, filter_req("acme ledger", Some("entity"), None, Some("fetch_user")), &data_dir, false).await.unwrap();
         assert!(empty.hits.is_empty());
         // kind ∩ path: kind=entity matches nothing anywhere since R33.3.
-        let cfg_ent = search(&settings, &embedder, filter_req("acme ledger", Some("entity"), Some("cfg/"), None), &data_dir, false).await;
+        let cfg_ent = search(&settings, &embedder, filter_req("acme ledger", Some("entity"), Some("cfg/"), None), &data_dir, false).await.unwrap();
         assert!(cfg_ent.hits.is_empty());
         // Absolute prefix ∩ symbol: the symbol chunk lives under src/.
         let abs_sym = search(
@@ -2817,10 +2873,11 @@ mod tests {
             &data_dir,
             false,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(abs_sym.hits.len(), 1);
         // Scores survive filtering untouched (score-neutral cuts).
-        let plain = search(&settings, &embedder, filter_req("acme ledger", None, None, None), &data_dir, false).await;
+        let plain = search(&settings, &embedder, filter_req("acme ledger", None, None, None), &data_dir, false).await.unwrap();
         let plain_score = plain.hits.iter().find(|h| h.summary.contains("delta symbol")).map(|h| h.score);
         assert_eq!(both.hits[0].score, plain_score.unwrap_or(-1.0), "a cut must not rescore");
     }
@@ -2851,18 +2908,18 @@ mod tests {
             mode: None,
         };
         // Four-way: only the live doc chunk under src/ in the symbol section.
-        let four = search(&settings, &embedder, req(Some("live"), Some("document"), Some("src/"), Some("fetch_user")), &data_dir, false).await;
+        let four = search(&settings, &embedder, req(Some("live"), Some("document"), Some("src/"), Some("fetch_user")), &data_dir, false).await.unwrap();
         assert_eq!(four.hits.len(), 1);
         assert_eq!(four.hits[0].item_title, "src/code.py");
         assert!(four.hits[0].content.contains("[match "), "surviving hit is parent-shaped");
         // Same combo with an absolute prefix spells the same cut.
-        let abs = search(&settings, &embedder, req(Some("live"), Some("document"), Some(&format!("{root}/src")), Some("fetch_user")), &data_dir, false).await;
+        let abs = search(&settings, &embedder, req(Some("live"), Some("document"), Some(&format!("{root}/src")), Some("fetch_user")), &data_dir, false).await.unwrap();
         assert_eq!(abs.hits.len(), 1);
         // env=test empties the all-live seed under any combination.
-        let tst = search(&settings, &embedder, req(Some("test"), Some("document"), None, None), &data_dir, false).await;
+        let tst = search(&settings, &embedder, req(Some("test"), Some("document"), None, None), &data_dir, false).await.unwrap();
         assert!(tst.hits.is_empty());
         // kind ∩ env: kind=entity matches nothing since R33.3.
-        let ent = search(&settings, &embedder, req(Some("live"), Some("entity"), None, None), &data_dir, false).await;
+        let ent = search(&settings, &embedder, req(Some("live"), Some("entity"), None, None), &data_dir, false).await.unwrap();
         assert!(ent.hits.is_empty());
     }
 
@@ -2913,7 +2970,7 @@ mod tests {
         settings.set("answer_base_url", "http://127.0.0.1:11434/v1", &conn).unwrap();
         settings.set("sensitive_share_agents", "1", &conn).unwrap(); // R35.6: agent caller
         let req = SearchRequest { query: "tungsten invoice".to_string(), k: Some(8), project_id: None, public_only: None, fields: Some("all".to_string()), cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None, symbol: None, mode: None };
-        let res = search(&settings, &embedder, req, &data_dir, false).await;
+        let res = search(&settings, &embedder, req, &data_dir, false).await.unwrap();
         assert_eq!(res.hits.len(), 2, "two Billing matches merge into one parent");
         let bill = res.hits.iter().find(|h| h.breadcrumb == "Billing").expect("billing parent");
         assert!(bill.chunk_id.is_some() && bill.item_id.is_some() && bill.section_id.is_some(), "ids carried");

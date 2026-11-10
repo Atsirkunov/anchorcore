@@ -447,7 +447,7 @@ mod tests {
         // Index the sensitive item so search has something to withhold.
         let vault_item: i64 = f.conn.query_row("SELECT id FROM ingested_items WHERE external_id='vault/moonvault.md'", [], |r| r.get(0)).unwrap();
         f.conn.execute("INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','vault/moonvault.md','moonvault sealed text')", [vault_item]).unwrap();
-        let search = crate::answer::search(&f.state.settings, &f.state.embedder, req, &f.state.data_dir, false).await;
+        let search = crate::answer::search(&f.state.settings, &f.state.embedder, req, &f.state.data_dir, false).await.unwrap();
         assert_eq!(search.refusal.as_deref(), Some("gated_provider"));
         let q = RecordQuery { q: Some("moonvault".into()), ..Default::default() };
         let Json(d) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await;
