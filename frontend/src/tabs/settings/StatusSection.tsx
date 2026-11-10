@@ -80,10 +80,6 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
           <div style={styles.card}>
             <div style={styles.cardTitle}>API</div>
             <div>version {status.version}</div>
-            {/* The server masks the path as "redacted"; never print that as data. */}
-            {status.database && status.database !== "redacted" ? (
-              <div style={{ fontSize: 14, color: theme.textMuted, wordBreak: "break-all" }}>{status.database}</div>
-            ) : null}
           </div>
           <div style={styles.card}>
             <div style={styles.cardTitle}>
@@ -163,15 +159,6 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
               <div style={{ fontSize: 14, color: theme.amber }}>{status.pending_embeddings} chunks pending</div>
             </div>
           )}
-          {status.retrieval.calls > 0 && (
-            <div style={styles.card}>
-              <div style={styles.cardTitle}>Retrieval latency</div>
-              <div style={{ fontSize: 14 }}>
-                avg {status.retrieval.avg_latency_ms} ms · {status.retrieval.calls} calls
-                <div style={{ color: theme.textMuted }}>backend: {status.retrieval.backend}</div>
-              </div>
-            </div>
-          )}
           <div style={styles.card}>
             <div style={styles.cardTitle}>Entity extraction</div>
             <div style={{ fontSize: 14 }}>
@@ -192,7 +179,6 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
               · {status.embedder.model}
             </div>
           </div>
-          <StoppedTasks tasks={status.tasks} />
           {status.failing_sources.length > 0 && (
             <div style={styles.card}>
               <div style={styles.cardTitle}>Failing sources</div>
@@ -243,22 +229,6 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
           </li>
         ))}
       </ul>
-    </div>
-  );
-}
-
-/** Background tasks only show up here when one has stopped. */
-function StoppedTasks({ tasks }: { tasks: Record<string, string> }) {
-  const stopped = Object.entries(tasks).filter(([, state]) => state !== "running");
-  if (stopped.length === 0) return null;
-  return (
-    <div style={styles.card}>
-      <div style={styles.cardTitle}>Background tasks</div>
-      {stopped.map(([name, state]) => (
-        <div key={name} style={{ fontSize: 14, color: theme.red }}>
-          {name}: {state}
-        </div>
-      ))}
     </div>
   );
 }

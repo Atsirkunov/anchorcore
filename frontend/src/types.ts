@@ -108,13 +108,6 @@ export type Health = {
   };
 };
 
-export type RetrievalStatus = {
-  calls: number;
-  vec0_calls: number;
-  avg_latency_ms: number;
-  backend: "vec0" | "scan" | "none";
-};
-
 export type EmbedderStatus = {
   provider: "local" | "cloud";
   base_url: string;
@@ -140,8 +133,6 @@ export type OnboardingState = {
 
 export type SystemStatus = {
   version: string;
-  data_dir: string;
-  database: string;
   ollama: {
     reachable: boolean;
     base_url: string;
@@ -150,12 +141,10 @@ export type SystemStatus = {
   };
   /** R45.18: entity extraction is model-free — record-structure rules, or off. */
   extraction: { mode: "rules" | "off" };
-  retrieval: RetrievalStatus;
   embedder: EmbedderStatus;
   llm_mode?: LlmMode;
   answer: { provider: string; model: string; base_url: string; mode?: LlmMode };
   answer_ready: boolean;
-  tasks: Record<string, string>;
   pending_embeddings: number;
   failing_sources: { id: number; name: string; error: string | null; count: number }[];
 };

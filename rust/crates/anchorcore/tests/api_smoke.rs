@@ -53,12 +53,13 @@ async fn system_status_shape() {
     let srv = TestServer::start().await;
     let status: Value = srv.get("/system/status").await.json().await.expect("status");
     assert!(!status["version"].as_str().unwrap_or_default().is_empty(), "{status}");
-    assert!(status.get("data_dir").is_some(), "{status}");
-    assert!(status.get("tasks").is_some(), "{status}");
     assert!(status["ollama"]["reachable"].is_boolean(), "{status}");
     assert!(status["pending_embeddings"].is_i64(), "{status}");
     assert!(status.get("answer").is_some(), "{status}");
-    assert!(status.get("retrieval").is_some(), "{status}");
+    // R50.22: invented constants are gone from the payload.
+    for gone in ["retrieval", "tasks", "data_dir", "database"] {
+        assert!(status.get(gone).is_none(), "{gone} still in {status}");
+    }
 }
 
 #[tokio::test]
