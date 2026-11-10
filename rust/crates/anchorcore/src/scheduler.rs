@@ -307,7 +307,7 @@ impl Scheduler {
             for (cid, blob) in &updates {
                 conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid]).map_err(|e| e.to_string())?;
                 // R45.5: also stamps `embed_fp` (overwriting a stale one).
-                let _ = embedder.sync_vec(conn, *cid, blob);
+                embedder.stamp_embed_fp(conn, *cid, blob)?;
             }
             Ok(())
         })

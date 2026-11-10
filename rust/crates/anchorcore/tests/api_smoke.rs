@@ -62,7 +62,7 @@ async fn system_status_shape() {
 }
 
 #[tokio::test]
-async fn fts_and_vec_tables_exist_without_vec0() {
+async fn fts_table_exists_and_no_vector_copy() {
     let srv = TestServer::start().await;
     let db = srv.db();
     let fts: Option<String> = db
@@ -73,20 +73,12 @@ async fn fts_and_vec_tables_exist_without_vec0() {
         )
         .ok();
     assert_eq!(fts.as_deref(), Some("chunks_fts"));
-    // Scan-backed contract: vec_chunks is a PLAIN table (never a vec0
-    // virtual table — sqlite-vec is not linked) with chunk-sync triggers.
-    let sql: String = db
-        .query_row("SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'", [], |r| r.get(0))
-        .expect("vec_chunks table");
-    assert!(!sql.to_uppercase().contains("VIRTUAL"), "{sql}");
-    let triggers: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'vec_chunks_%'",
-            [],
-            |r| r.get(0),
-        )
-        .expect("trigger count");
-    assert_eq!(triggers, 3, "insert/delete/update sync triggers");
+    // Scan-backed contract (R50.6): vectors live only in chunks.embedding —
+    // no vec_chunks table and no triggers copying into one.
+    let vec_objects: i64 = db
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name GLOB 'vec_chunks*'", [], |r| r.get(0))
+        .expect("schema count");
+    assert_eq!(vec_objects, 0, "no second vector copy");
 }
 
 #[tokio::test]
@@ -515,14 +507,15 @@ async fn full_document_chunking_with_citations() {
 }
 
 #[tokio::test]
-async fn qa_without_hits_records_degraded_warnings() {
-    // R10.5: the qa warnings fire only when retrieval actually degrades
-    // (empty hits) — not on every call.
+async fn qa_without_hits_records_no_warnings() {
+    // R50.10: a question with no match is an ordinary answer (`mode: none`),
+    // not a degradation — nothing goes to the errors panel.
     let srv = TestServer::start().await;
     let qa = srv.post("/qa", &json!({"question": "zxqy wibble nonexistent term"})).await;
     assert_eq!(qa.status(), StatusCode::OK);
     let body: Value = qa.json().await.expect("qa");
     assert!(body["citations"].as_array().unwrap().is_empty(), "{body}");
+    assert_eq!(body["mode"], "none", "{body}");
     assert!(body["answer"].as_str().unwrap_or_default().contains("No relevant knowledge"), "{body}");
 
     let events: Value = srv
@@ -531,14 +524,7 @@ async fn qa_without_hits_records_degraded_warnings() {
         .json()
         .await
         .expect("events");
-    let messages: Vec<&str> = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["message"].as_str())
-        .collect();
-    assert!(messages.iter().any(|m| m.contains("retrieval degraded")), "{messages:?}");
-    assert!(messages.iter().any(|m| m.contains("answer generation")), "{messages:?}");
+    assert!(events.as_array().unwrap().is_empty(), "{events}");
 }
 
 #[tokio::test]

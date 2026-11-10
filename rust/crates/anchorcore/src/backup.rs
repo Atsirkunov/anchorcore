@@ -1220,7 +1220,7 @@ fn embed_dim_bytes() -> usize {
 }
 
 /// Decode an `embedding_b64` field, dropping vectors from another embed model
-/// (they would silently poison the vec0 index — the manifest records
+/// (the vector legs would compare them across spaces — the manifest records
 /// `embed_model`/`embed_dim` so a mismatch is visible, not silent).
 fn embedding_field(ctx: &mut ImportCtx, rec: &Value, key: &str, kind: &str) -> Option<Vec<u8>> {
     let encoded = rec.get(key).and_then(|v| v.as_str())?;

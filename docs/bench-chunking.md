@@ -9,8 +9,6 @@ questions, same corpora, same scoring, one command.
 - `rust/scripts/bench_parent_child.py` — the harness (stdlib only).
 - `rust/scripts/bench_questions.json` — the question set (13 entries:
   8 runnable against the repo corpora, 5 owner-run against private corpora).
-- `rust/scripts/bench_retrieval.py` — the older R0.1 vec0-vs-scan latency
-  gate. Different purpose (synthetic-corpus latency), kept as is.
 
 ## Method
 

@@ -102,9 +102,8 @@ The corpus is small on purpose, so every shared word matters:
   leg plumbing, not model quality.
 - `keyword`: the real FTS5 BM25 leg over leaf chunks.
 - `toc`: the real `toc_search` (summary admit → fenced leaf search).
-  Without a linked vec0 module the summary and leaf-vector stages
-  decline and TOC runs keyword-gated — the same as production on
-  bundled rusqlite.
+  Both stages are keyword legs — the same as production (no
+  sqlite-vec linked).
 - `fused`: `answer.rs::orchestrate` restated from its public pieces
   (TOC + discounted flat floor, else flat hybrid; production defaults),
   fusing exactly the reported leg outputs.

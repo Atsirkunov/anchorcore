@@ -9,11 +9,8 @@ required source docs present in top-k (breadth, scored SEPARATELY from
 depth), token estimate (chars/4, labeled estimate), wall time, plus a
 manually-recorded grep-and-read baseline column.
 
-Why a new script instead of extending bench_retrieval.py: that script
-measures vec0-vs-scan latency on a synthetic corpus (an R0.1 acceptance
-gate). This harness drives a live server over real corpora and scores
-answer-relevant retrieval quality — a different purpose, a different
-runner. Both stay.
+This harness drives a live server over real corpora and scores
+answer-relevant retrieval quality.
 
 Usage:
   python rust/scripts/bench_parent_child.py                  # runnable subset (sample + sample-ai)

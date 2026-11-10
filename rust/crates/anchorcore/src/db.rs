@@ -160,12 +160,10 @@ fn finish_init(conn: &Connection) -> Result<()> {
     // R25.1: rows created before the uid columns existed (or by insert paths
     // that don't set one) get their stable id here — SQL cannot make UUIDv7.
     let _ = backfill_uids(conn);
-    ensure_vec(conn);
     // Ensure PRAGMAs after migrations (some migrations may reset)
     conn.pragma_update(None, "foreign_keys", "ON")?;
     // R36.2: items an older chunker produced are rebuilt from their stored
-    // text now — after `ensure_columns` (chunks.kind/path/section_id) and
-    // `ensure_vec` (the vec_chunks sync triggers must see the deletes).
+    // text now — after `ensure_columns` (chunks.kind/path/section_id).
     // Migration 28 holds the per-item marker; a no-op query when current.
     // Failures are per item and retried next boot.
     if let Err(e) = crate::pipeline::rechunk_outdated_items(conn) {
@@ -320,59 +318,6 @@ pub fn backfill_uids(conn: &Connection) -> Result<usize, rusqlite::Error> {
     Ok(filled)
 }
 
-fn ensure_vec(conn: &Connection) {
-    // Try to create vec0 index; ignore if sqlite-vec not available (like Python fallback b33a0c1)
-    // Dim from ANCHOR_EMBED_DIM (default 768 = nomic-embed-text) — matches backend/app/config.py:64
-    let dim: usize = std::env::var("ANCHOR_EMBED_DIM")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(768);
-    let sql = format!(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[{}] distance_metric=cosine)",
-        dim
-    );
-    if let Err(e) = conn.execute(&sql, []) {
-        let msg = e.to_string();
-        if msg.contains("no such module: vec0") {
-            // fallback when sqlite-vec is not statically linked (Rust bundled sqlite):
-            // plain table + sync triggers so the scan-backed stack has a stable
-            // shape (pinned by tests/api_smoke.rs::fts_and_vec_tables_exist_without_vec0)
-            crate::common::best_effort("ensure_vec", conn.execute("CREATE TABLE IF NOT EXISTS vec_chunks (rowid INTEGER PRIMARY KEY, embedding BLOB)", []));
-            let fallbacks = [
-                r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_ai AFTER INSERT ON chunks WHEN new.embedding IS NOT NULL BEGIN INSERT OR IGNORE INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END"#,
-                r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_ad AFTER DELETE ON chunks BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; END"#,
-                r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_au AFTER UPDATE OF embedding ON chunks WHEN new.embedding IS NOT NULL BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; INSERT OR IGNORE INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END"#,
-            ];
-            for trg in fallbacks {
-                crate::common::best_effort("ensure_vec", conn.execute(trg, []));
-            }
-            return;
-        }
-        if !msg.contains("already exists") {
-            tracing::warn!("ensure_vec failed (sqlite-vec missing is ok): {}", msg);
-        }
-        return;
-    }
-    // Triggers like b33a0c1_add_vec_chunks.py
-    let dim_bytes = dim * 4;
-    let triggers = [
-        format!(r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_ai AFTER INSERT ON chunks WHEN new.embedding IS NOT NULL AND length(new.embedding) = {} BEGIN INSERT INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END"#, dim_bytes),
-        r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_ad AFTER DELETE ON chunks BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; END"#.to_string(),
-        format!(r#"CREATE TRIGGER IF NOT EXISTS vec_chunks_au AFTER UPDATE OF embedding ON chunks WHEN new.embedding IS NOT NULL AND length(new.embedding) = {} BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; INSERT INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END"#, dim_bytes),
-    ];
-    for trg in triggers {
-        if let Err(e) = conn.execute(&trg, []) {
-            let msg = e.to_string();
-            if !msg.contains("already exists") && !msg.contains("no such table") {
-                tracing::warn!("ensure_vec trigger failed: {}", msg);
-            }
-        }
-    }
-    // Backfill existing embeddings (like Python migration)
-    let backfill = format!("INSERT OR IGNORE INTO vec_chunks(rowid, embedding) SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL AND length(embedding) = {}", dim_bytes);
-    crate::common::best_effort("ensure_vec", conn.execute(&backfill, []));
-}
-
 fn vec_trigger_defs(conn: &Connection) -> Vec<(String, String)> {
     conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%vec_chunks%'")
         .and_then(|mut stmt| {
@@ -396,8 +341,8 @@ fn run_migrations(conn: &mut Connection, plan: &mut UpgradePlan) -> Result<(), I
         crate::common::best_effort("run_migrations", conn.execute(&format!("DROP TRIGGER IF EXISTS \"{}\"", name.replace('"', "\"\"")), []));
     }
     let result = apply_pending(conn, plan);
-    // Migration 21 removes an orphaned vec0 table; its triggers then point at
-    // nothing, and `ensure_vec` recreates the plain table + fallback triggers.
+    // Migrations 21 and 34 remove `vec_chunks`; its triggers then point at
+    // nothing and stay dropped. A rolled-back run keeps the table: restore.
     if table_exists(conn, "vec_chunks") {
         for (_, sql) in &saved {
             if let Err(e) = conn.execute(sql, []) {
@@ -491,6 +436,19 @@ fn drop_orphan_vec0(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResul
     Ok(())
 }
 
+/// R50.6 hook for migration 34: drop `vec_chunks` and every trigger that
+/// feeds it. No sqlite-vec is linked, so the table only held a second copy
+/// of `chunks.embedding` that nothing searched. A vec0-shaped table goes
+/// through `drop_orphan_vec0` first (DROP TABLE would need the module).
+fn drop_vec_chunks(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResult {
+    drop_orphan_vec0(tx)?;
+    for (name, _) in vec_trigger_defs(tx) {
+        tx.execute(&format!("DROP TRIGGER IF EXISTS \"{}\"", name.replace('"', "\"\"")), [])?;
+    }
+    tx.execute("DROP TABLE IF EXISTS vec_chunks", [])?;
+    Ok(())
+}
+
 /// A migration hook (runs inside the migration's transaction).
 type Hook = fn(&rusqlite::Transaction) -> rusqlite_migration::HookResult;
 
@@ -562,6 +520,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (ENTITY_FK_INDEXES, None, "indexing records"),
     // R48.18: extractor generation per item (stale items re-extract on their next sync)
     (include_str!("../migrations/33_extractor_gen.sql"), None, "adding extractor generations"),
+    // R50.6: drop the unused second vector copy (vectors stay in chunks.embedding)
+    (include_str!("../migrations/34_drop_vec_chunks.sql"), Some(drop_vec_chunks), "removing an unused copy of the vectors"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -883,6 +843,19 @@ mod tests {
         assert_eq!(left, 0, "the entity chunk still cascades");
     }
 
+    /// The plain `vec_chunks` table + sync triggers every build before
+    /// migration 34 created on boot (`ensure_vec`, R50.6 deleted it).
+    fn create_legacy_vec_chunks(conn: &Connection) {
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS vec_chunks (rowid INTEGER PRIMARY KEY, embedding BLOB)",
+            "CREATE TRIGGER IF NOT EXISTS vec_chunks_ai AFTER INSERT ON chunks WHEN new.embedding IS NOT NULL BEGIN INSERT OR IGNORE INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END",
+            "CREATE TRIGGER IF NOT EXISTS vec_chunks_ad AFTER DELETE ON chunks BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; END",
+            "CREATE TRIGGER IF NOT EXISTS vec_chunks_au AFTER UPDATE OF embedding ON chunks WHEN new.embedding IS NOT NULL BEGIN DELETE FROM vec_chunks WHERE rowid = old.id; INSERT OR IGNORE INTO vec_chunks(rowid, embedding) VALUES (new.id, new.embedding); END",
+        ] {
+            conn.execute(sql, []).unwrap();
+        }
+    }
+
     fn vec_trigger_sql(conn: &Connection) -> Vec<String> {
         let mut stmt = conn
             .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%vec_chunks%' ORDER BY name")
@@ -905,6 +878,8 @@ mod tests {
         // the schema entry directly — exactly what RENAME chokes on.
         {
             let conn = open_db(&path).unwrap();
+            // Every pre-34 boot created the plain vec_chunks + triggers.
+            create_legacy_vec_chunks(&conn);
             // One item whose completion marker migration 18 must adopt.
             conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
             let sid = conn.last_insert_rowid();
@@ -1023,7 +998,7 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 33);
+        assert_eq!(v, 34);
         // R41.10 (migration 31): per-item chunk lookups are indexed.
         // R41.8 (migration 32, also run by the 27 hook): entity cascades are.
         for (table, index) in [
@@ -1116,6 +1091,7 @@ mod tests {
         assert_eq!(vocab, "vocabulary", "migration 20 must create the table");
         // R45.0 (migration 21): the orphaned vec0 index and its triggers are
         // gone instead of restored — restoring them broke every chunk write.
+        // R50.6 (migration 34): no vec_chunks table of any shape remains.
         assert!(vec_trigger_sql(&conn).is_empty(), "vec0 triggers must not be restored");
         let leftovers: i64 = conn
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name GLOB 'vec_chunks*'", [], |r| r.get(0))
@@ -1143,9 +1119,7 @@ mod tests {
             .query_row("SELECT sql FROM sqlite_master WHERE name = 'system_events'", [], |r| r.get(0))
             .unwrap();
         assert!(sys_sql.contains("DEFAULT CURRENT_TIMESTAMP"), "migration 13 must apply: {sys_sql}");
-        // The boot path then rebuilds the plain fallback index, and chunk
-        // writes (insert, embedding update, delete) work again.
-        ensure_vec(&conn);
+        // Chunk writes (insert, embedding update, delete) work again.
         let item: i64 = conn.query_row("SELECT id FROM ingested_items", [], |r| r.get(0)).unwrap();
         conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'body', x'00')", [item])
             .unwrap();
@@ -1181,27 +1155,32 @@ mod tests {
     }
 
     #[test]
-    fn migration_21_keeps_plain_vec_chunks() {
-        // Fresh/Rust-made DBs have a plain vec_chunks table: migration 21
-        // must leave it and its fallback triggers alone.
+    fn migration_34_drops_plain_vec_chunks() {
+        // R50.6: a Rust-made DB has the plain vec_chunks copy + sync triggers;
+        // migration 34 drops both and leaves chunks.embedding untouched.
         let dir = tempdir().unwrap();
         let path = dir.path().join("plain.db");
         init_db(&path).unwrap();
         let mut conn = open_db(&path).unwrap();
-        let before = vec_trigger_sql(&conn);
-        assert!(!before.is_empty(), "ensure_vec must create fallback triggers");
-        // Rewinding to 20 re-runs migration 22 too: drop its artifacts first.
-        conn.execute("DROP INDEX ix_chunks_embed_fp", []).unwrap();
-        conn.execute("ALTER TABLE chunks DROP COLUMN embed_fp", []).unwrap();
-        conn.execute("DROP TABLE embed_state", []).unwrap();
-        conn.pragma_update(None, "user_version", 20).unwrap();
-        drop_entity_record_columns(&conn);
-        drop_glossary_artifacts(&conn);
-        conn.execute("ALTER TABLE ingested_items DROP COLUMN chunker_version", []).unwrap();
-        conn.execute("ALTER TABLE ingested_items DROP COLUMN extractor_gen", []).unwrap();
+        assert!(!table_exists(&conn, "vec_chunks"), "a fresh DB has no second vector copy");
+        create_legacy_vec_chunks(&conn);
+        conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
+        let sid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO ingested_items (source_id, content_hash) VALUES (?1,'h')", [sid]).unwrap();
+        let item = conn.last_insert_rowid();
+        conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'v', x'0000803f')", [item]).unwrap();
+        let copies: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap();
+        assert_eq!(copies, 1, "setup: the trigger copied the vector");
+        conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
-        assert!(table_exists(&conn, "vec_chunks"));
-        assert_eq!(vec_trigger_sql(&conn), before);
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 34);
+        assert!(!table_exists(&conn, "vec_chunks"));
+        assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
+        let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
+        assert_eq!(blob, vec![0x00, 0x00, 0x80, 0x3f], "the vector itself stays in chunks.embedding");
+        conn.execute("UPDATE chunks SET embedding = x'00000040' WHERE content = 'v'", []).unwrap();
+        conn.execute("DELETE FROM chunks WHERE content = 'v'", []).unwrap();
     }
 
     #[test]
