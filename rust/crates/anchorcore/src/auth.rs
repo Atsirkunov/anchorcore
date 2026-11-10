@@ -286,6 +286,28 @@ pub struct AuthIn {
     pub password: String,
 }
 
+/// R50.2: signup creates the first account only. Once `users` has a row,
+/// every later signup is 403 (login is unchanged). The check and the insert
+/// share one `BEGIN IMMEDIATE` write transaction, so two racing first
+/// signups can't both win; any early return rolls back on drop.
+fn insert_first_user(conn: &mut rusqlite::Connection, email: &str, hash: &str) -> Result<i64, (StatusCode, Json<Value>)> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(crate::common::db_err)?;
+    let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0)).map_err(crate::common::db_err)?;
+    if taken {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Signup is closed: this instance already has an account. Sign in instead."})),
+        ));
+    }
+    tx.execute("INSERT INTO users (email, password_hash) VALUES (?1, ?2)", rusqlite::params![email, hash])
+        .map_err(crate::common::db_err)?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(crate::common::db_err)?;
+    Ok(id)
+}
+
 pub async fn signup_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -311,30 +333,13 @@ pub async fn signup_handler(
     let hash = hash_password(&payload.password);
     let res = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
-        let conn = crate::common::open_db_path(&db_path);
-        let exists: bool = conn.query_row("SELECT 1 FROM users WHERE email=?1", [&email_clone], |_| Ok(())).is_ok();
-        if exists {
-            return Err((StatusCode::CONFLICT, Json(json!({"detail": "Email already registered"}))));
-        }
-        conn.execute("INSERT INTO users (email, password_hash) VALUES (?1, ?2)", rusqlite::params![email_clone, hash]).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))?;
-        let id = conn.last_insert_rowid();
-        Ok::<i64, (StatusCode, Json<Value>)>(id)
+        let mut conn = crate::common::open_db_path(&db_path);
+        insert_first_user(&mut conn, &email_clone, &hash)
     })
     .await
-    .unwrap();
-    let user_id = match res {
-        Ok(id) => {
-            auth_record_success(&rate_key);
-            id
-        },
-        Err(e) => {
-            // CONFLICT counts as failure for brute-force (enumeration)
-            if e.0 == StatusCode::CONFLICT {
-                auth_record_failure(&rate_key);
-            }
-            return Err(e);
-        },
-    };
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))?;
+    let user_id = res?;
+    auth_record_success(&rate_key);
     let token = create_token(user_id, &email).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))))?;
     Ok((StatusCode::CREATED, Json(json!({"access_token": token, "token_type": "bearer", "user": {"id": user_id, "email": email}}))))
 }
