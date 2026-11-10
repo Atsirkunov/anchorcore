@@ -85,7 +85,7 @@ Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro
 
 **Ingest**
 - New file types go in `extract.rs` only (folder + Drive both call it); diagrams resolve by full name first (`.drawio.svg`, `.excalidraw.json`). Legacy `.doc`/`.ppt`/`.vsd` are deliberately unsupported. Folder walking honours `.gitignore` and prunes `SKIP_DIRS`.
-- Unreadable files are `skipped`, never purged.
+- Unreadable files are `skipped`, never purged; a listing entry the walk can't read (`FolderListing.unreadable`) spares its whole subtree, `""` = the root (R48.22).
 - Folder sync: mtime+size decide whether to extract, content hash whether to re-process; the watcher compares stat listings, never content. NULL fingerprints extract once, then backfill.
 - Completion is two markers: `content_hash` (stored) vs `processed_hash` (fully finished).
 - Chunker dispatch: code by symbols (`doc_type == "code"`), config by key (`extract::is_config_filename`), markdown via `markdown.rs` (fence-aware blocks, line ranges, breadcrumbs). Code/config keep raw text (`skips_extraction`). B12 cleaning runs only on prose (not code, config or markdown). New splitters skip empty parents (no leading `" > "` paths).

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::classifier::Classifier;
-use crate::connectors::{folder::{FolderConnector, ListedFile}, gdrive::GDriveConnector, jira::JiraConnector, linear::LinearConnector, miro::MiroConnector, rest::RestConnector, IngestionDoc};
+use crate::connectors::{folder::{FolderConnector, FolderListing, ListedFile}, gdrive::GDriveConnector, jira::JiraConnector, linear::LinearConnector, miro::MiroConnector, rest::RestConnector, IngestionDoc};
 use crate::embedder::Embedder;
 use crate::secrets::SecretStore;
 use crate::settings::SettingsService;
@@ -74,6 +74,25 @@ async fn record_pdf_quality(data_dir: &str, source_id: i64, detail: String) {
     let _ = run_db(data_dir, move |conn| {
         crate::common::best_effort("record_pdf_quality", conn.execute(
             "INSERT INTO system_events (component, level, source_id, message, detail) VALUES ('pipeline','warning',?1,'pdf split-word repair',?2)",
+            rusqlite::params![source_id, detail],
+        ));
+        Ok::<(), String>(())
+    })
+    .await;
+}
+/// R48.22: a listing with unreadable entries gets one warning row (count +
+/// first few paths) — those items are kept, not purged, and the person
+/// should know the folder is only partly readable.
+async fn record_unreadable_listing(data_dir: &str, source_id: i64, unreadable: &[String]) {
+    if unreadable.is_empty() {
+        return;
+    }
+    let shown: Vec<&str> = unreadable.iter().take(5).map(|s| if s.is_empty() { "(root)" } else { s.as_str() }).collect();
+    let detail = format!("{} unreadable: {}", unreadable.len(), shown.join(", "));
+    tracing::warn!("folder source {}: {}", source_id, detail);
+    let _ = run_db(data_dir, move |conn| {
+        crate::common::best_effort("record_unreadable_listing", conn.execute(
+            "INSERT INTO system_events (component, level, source_id, message, detail) VALUES ('pipeline','warning',?1,'folder entries unreadable (kept, not purged)',?2)",
             rusqlite::params![source_id, detail],
         ));
         Ok::<(), String>(())
@@ -282,8 +301,20 @@ async fn purge_missing_items(
     data_dir: &str,
     source_id: i64,
     fetched: std::collections::HashSet<String>,
+    skipped: Vec<String>,
 ) -> Result<i64, String> {
-    run_db(data_dir, move |conn| purge_missing_inner(conn, source_id, &fetched)).await
+    run_db(data_dir, move |conn| purge_missing_inner(conn, source_id, &fetched, &skipped)).await
+}
+
+/// R48.22: a skipped entry spares itself and every item under it (an
+/// unreadable directory hides its whole subtree); `""` is the root — spares
+/// everything.
+fn spared_by_skipped(skipped: &[String], external_id: &str) -> bool {
+    skipped.iter().any(|s| {
+        s.is_empty()
+            || external_id == s
+            || external_id.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with(['/', '\\']))
+    })
 }
 
 /// B57: sync-time entry point. Purge is cleanup — a failure must not fail
@@ -300,25 +331,26 @@ async fn purge_missing_for_sync(
     if !connector_supports_purge(connector_type) {
         return 0;
     }
-    let mut fetched: std::collections::HashSet<String> =
+    let fetched: std::collections::HashSet<String> =
         docs.iter().map(|d| d.external_id.clone()).collect();
     // unreadable-but-present files still exist at the source — never purge them
-    fetched.extend(skipped.iter().cloned());
-    purge_fetched_set(data_dir, source_id, fetched).await
+    purge_fetched_set(data_dir, source_id, fetched, skipped.to_vec()).await
 }
 
 /// Purge stored items absent from a complete `fetched` set. Cleanup only — a
 /// failure logs and counts as zero, and an empty set purges nothing (a
-/// misconfiguration must not wipe the index).
+/// misconfiguration must not wipe the index). `skipped` entries exist at the
+/// source but could not be read — they and their subtrees are spared.
 async fn purge_fetched_set(
     data_dir: &str,
     source_id: i64,
     fetched: std::collections::HashSet<String>,
+    skipped: Vec<String>,
 ) -> i64 {
-    if fetched.is_empty() {
+    if fetched.is_empty() || skipped.iter().any(|s| s.is_empty()) {
         return 0;
     }
-    match purge_missing_items(data_dir, source_id, fetched).await {
+    match purge_missing_items(data_dir, source_id, fetched, skipped).await {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!("purge failed for source {}: {}", source_id, e);
@@ -331,6 +363,7 @@ fn purge_missing_inner(
     conn: &Connection,
     source_id: i64,
     fetched: &std::collections::HashSet<String>,
+    skipped: &[String],
 ) -> Result<i64, String> {
     let stored: Vec<(i64, String)> = conn
         .prepare("SELECT id, external_id FROM ingested_items WHERE source_id=?1")
@@ -341,7 +374,7 @@ fn purge_missing_inner(
         .collect();
     let mut purged = 0i64;
     for (id, external_id) in stored {
-        if fetched.contains(&external_id) {
+        if fetched.contains(&external_id) || spared_by_skipped(skipped, &external_id) {
             continue;
         }
         purge_item(conn, id)?;
@@ -762,14 +795,16 @@ impl Pipeline {
     /// listing up front, stored fingerprints decide *whether to extract*, and
     /// the content hash stays the authority for *whether to reclassify*.
     /// Unreadable files stay in the listing, so purge can never mistake them
-    /// for deleted (B57) — no separate `skipped` set needed.
+    /// for deleted (B57); entries the walk itself could not read travel as
+    /// `unreadable` and spare their subtrees (R48.22).
     async fn run_folder_sync(&self, source_id: i64, job_id: i64, force_reclassify: bool, config: &serde_json::Value, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
         let fc = FolderConnector::new(config).map_err(|e| e.to_string())?;
         let t_list = std::time::Instant::now();
-        let listed = fc.list_files().map_err(|e| e.to_string())?;
+        let FolderListing { files: listed, unreadable } = fc.list().map_err(|e| e.to_string())?;
         tracing::debug!(target: "anchorcore::perf", files = listed.len(), ms = t_list.elapsed().as_millis(), "list");
+        record_unreadable_listing(data_dir, source_id, &unreadable).await;
         let fetched: std::collections::HashSet<String> = listed.iter().map(|f| f.rel.clone()).collect();
-        let purged_items = purge_fetched_set(data_dir, source_id, fetched).await;
+        let purged_items = purge_fetched_set(data_dir, source_id, fetched, unreadable).await;
         let total = listed.len() as i64;
         run_db(data_dir, move |conn| {
             crate::common::best_effort("run_folder_sync", conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total, job_id]));
@@ -2323,7 +2358,7 @@ mod tests {
         assert_eq!(fts_before, 1);
 
         let fetched: std::collections::HashSet<String> = ["keep.md".to_string()].into_iter().collect();
-        let n = purge_missing_inner(&conn, sid, &fetched).unwrap();
+        let n = purge_missing_inner(&conn, sid, &fetched, &[]).unwrap();
         assert_eq!(n, 1);
         let items: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items", [], |r| r.get(0)).unwrap();
         assert_eq!(items, 1);
@@ -2834,6 +2869,65 @@ mod tests {
         assert_eq!(ids, vec!["good.md".to_string()], "the panicking file is skipped, the rest ingested");
     }
 
+    /// R48.22: a permission error on one subdirectory must not purge the
+    /// items under it — the listing carries it as unreadable, purge spares
+    /// the subtree, and one warning event surfaces the count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_subdir_keeps_its_items() {
+        use std::os::unix::fs::PermissionsExt;
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let folder = folder_tmp.path();
+        write_doc(folder, "top.md", "# Top\n\nRelease plan notes.\n");
+        let locked = folder.join("locked");
+        std::fs::create_dir_all(locked.join("deep")).unwrap();
+        write_doc(&locked, "inner.md", "# Inner\n\nOwner notes.\n");
+        write_doc(&locked.join("deep"), "deeper.md", "# Deeper\n\nMore notes.\n");
+        write_doc(folder, "lockedness.md", "# Sibling\n\nShares a name prefix.\n");
+        let (settings, sid) = seed_folder_source(&data_dir, folder);
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let pipe = Pipeline::new_for_test(classifier, embedder, settings, data_dir.clone());
+        let cfg = serde_json::json!({"path": folder.to_string_lossy()});
+        run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
+        std::fs::remove_file(folder.join("lockedness.md")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::read_dir(&locked).is_ok(); // running as root
+        let (_, _, purged, _, _) = run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable_anyway {
+            return;
+        }
+        assert_eq!(purged, 1, "only the really deleted sibling is purged");
+        let conn = crate::db::init_db(&crate::db::resolve_db_path(&data_dir)).unwrap();
+        let mut ids: Vec<String> = conn
+            .prepare("SELECT external_id FROM ingested_items WHERE source_id=?1")
+            .unwrap()
+            .query_map([sid], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["locked/deep/deeper.md", "locked/inner.md", "top.md"]);
+        let detail: String = conn
+            .query_row("SELECT detail FROM system_events WHERE source_id=?1 AND message LIKE 'folder entries unreadable%'", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(detail, "1 unreadable: locked");
+    }
+
+    #[test]
+    fn skipped_entries_spare_their_subtree_only() {
+        let skipped = vec!["docs/private".to_string()];
+        assert!(spared_by_skipped(&skipped, "docs/private"));
+        assert!(spared_by_skipped(&skipped, "docs/private/a.md"));
+        assert!(spared_by_skipped(&["docs\\private".to_string()], "docs\\private\\a.md"), "Windows separators");
+        assert!(!spared_by_skipped(&skipped, "docs/private-notes.md"));
+        assert!(!spared_by_skipped(&skipped, "docs/other.md"));
+        assert!(spared_by_skipped(&["".to_string()], "anything.md"), "the root spares everything");
+    }
+
     /// R30.5: an item whose extracted text is empty (an image-only PDF, an
     /// empty file) hash-skips like any other once processed — re-extraction
     /// (touched file, connector without stat fingerprints) must not re-ingest
@@ -3152,7 +3246,7 @@ mod tests {
         let sid = conn.last_insert_rowid();
         conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, stale) VALUES (?1,'a.md','t','text','h','',0)", [sid]).unwrap();
         let fetched: std::collections::HashSet<String> = ["a.md".to_string()].into_iter().collect();
-        let n = purge_missing_inner(&conn, sid, &fetched).unwrap();
+        let n = purge_missing_inner(&conn, sid, &fetched, &[]).unwrap();
         assert_eq!(n, 0);
         let items: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items", [], |r| r.get(0)).unwrap();
         assert_eq!(items, 1);
