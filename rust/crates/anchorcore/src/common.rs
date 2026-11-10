@@ -128,14 +128,9 @@ pub fn provider_is_local(base_url: &str) -> bool {
         return false;
     };
     let authority = after_scheme.split('/').next().unwrap_or("");
-    // strip userinfo (`user@host`) — the host follows the last `@`
-    let hostport = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(rest) = hostport.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    // userinfo (`user@host`) is stripped: the host follows the last `@`.
+    let host = crate::security::authority_host(authority);
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 /// R35.6: the admin overrides ("set by environment" in the Settings card):

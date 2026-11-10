@@ -1042,127 +1042,6 @@ fn extract_top_sections(conn: &Connection, summary_hits: &[Hit]) -> HashSet<i64>
     out
 }
 
-/// R39.8: the R36.10 `suspect` predicates (`extract.rs`, verbatim).
-/// `items::pdf_quality_for` is private and `items.rs` is read-only under
-/// this scope, so the flag can't be called — and `crate::extract` doesn't
-/// resolve here either: the R39.10 eval target compiles this file
-/// standalone via `#[path]` (`{db, common, retrieval}` closure), while
-/// `extract`↔`chunking` form a cycle that only resolves in the full bin.
-/// The 30k word list stays single-sourced (`include_str!` of the same
-/// sibling file); only the small predicates duplicate. Reunify by moving
-/// the detector to `common.rs` (or extending the eval includes).
-mod suspect_pdf {
-    pub(super) fn is_pdf_filename(name: &str) -> bool {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-        match base.rsplit('.').next() {
-            Some(ext) if ext != base.as_str() => ext == "pdf",
-            _ => false,
-        }
-    }
-
-    pub(super) fn pdf_spacing_suspect(text: &str) -> bool {
-        let (splits, tokens) = split_suspects(text);
-        pdf_trips_detector(splits, tokens)
-    }
-
-    /// Short tokens that are real words — never split-word fragments.
-    const COMMON_SHORT_WORDS: &[&str] = &[
-        "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no",
-        "of", "on", "or", "so", "to", "up", "us", "we", "vs", "ok", "ex", "re", "and", "the", "for", "are",
-        "but", "not", "you", "all", "any", "can", "had", "her", "was", "one", "our", "out", "day", "get",
-        "has", "him", "his", "how", "man", "new", "now", "old", "see", "two", "way", "who", "did", "its",
-        "let", "put", "say", "she", "too", "use", "etc", "per", "via", "pro", "aka", "that", "with", "have",
-        "this", "will", "your", "from", "they", "them", "then", "than",
-    ];
-
-    /// English frequency set for the split-word catcher: top-30k wordfreq
-    /// 3.1.1 words (`^[a-z]{2,}$`), Apache-2.0 — see `pdf_words.NOTICE`.
-    fn pdf_words() -> &'static std::collections::HashSet<&'static str> {
-        static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
-            std::sync::OnceLock::new();
-        WORDS.get_or_init(|| include_str!("pdf_words.txt").split_whitespace().collect())
-    }
-
-    /// Domain abbreviations below the frequency cutoff — real tokens, never
-    /// split fragments. Two-to-four lowercase letters only (the fragment
-    /// shape); longer tokens never query this set.
-    const TECH_ALLOW_WORDS: &[&str] = &[
-        "cli", "json", "yaml", "csv", "orm", "jwt", "cors", "csrf", "crud", "sdk", "xls", "jsx", "tsx",
-        "scss", "ssl", "tls", "udp", "grpc", "tiff", "bmp", "webp", "avif", "mkv", "exe", "dll", "dmg",
-        "deb", "rpm", "apk", "epub", "mobi", "faq", "wip", "tbd", "fyi", "asap", "eta", "eod", "pto",
-        "ooo", "kpi", "okr", "sla", "sop", "rfp", "poc", "mvp", "arr", "mrr", "cac", "ltv", "yoy", "qoq",
-        "ai", "llm", "rag", "nlp", "ocr", "vpn", "lan", "wan", "nat", "iam", "sso", "mfa", "kms",
-        "mttr", "mtbf", "qbr", "kyc", "pii", "ttl", "aml", "gdpr", "ccpa", "pci", "dss", "iso", "nist",
-        "oecd", "dpa", "sar", "ofac", "itil", "fips", "cc", "bcc", "oss", "bss",
-    ];
-
-    fn is_known_word(tok: &str) -> bool {
-        COMMON_SHORT_WORDS.contains(&tok) || TECH_ALLOW_WORDS.contains(&tok) || pdf_words().contains(tok)
-    }
-
-    /// Split-word suspects over lowercased tokens: a short unknown fragment
-    /// beside a lowercase neighbour ("noti fi", "cati ons"), or a pair whose
-    /// join is a known word while at least one side is not ("Cancellati"+"ons").
-    /// Two known words never trip ("sun day", "the rapist", "on line").
-    /// Returns (suspect_count, token_count).
-    fn split_suspects(text: &str) -> (usize, usize) {
-        let toks: Vec<String> = text
-            .split_whitespace()
-            .map(|raw| raw.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let mut splits = 0usize;
-        for (i, tok) in toks.iter().enumerate() {
-            if is_split_fragment(tok, toks.get(i.wrapping_sub(1)), toks.get(i + 1)) {
-                splits += 1;
-            }
-            if let Some(next) = toks.get(i + 1) {
-                if is_split_join(tok, next) {
-                    splits += 1;
-                }
-            }
-        }
-        (splits, toks.len())
-    }
-
-    fn is_pure_alpha(tok: &str) -> bool {
-        !tok.is_empty() && tok.chars().all(|c| c.is_ascii_lowercase())
-    }
-
-    /// Short unknown token (single letters are math variables, never splits)
-    /// touching a lowercase neighbour on either side.
-    fn is_split_fragment(tok: &str, prev: Option<&String>, next: Option<&String>) -> bool {
-        let n = tok.chars().count();
-        if !(2..=4).contains(&n) || !is_pure_alpha(tok) || is_known_word(tok) {
-            return false;
-        }
-        prev.map(|p| p.chars().last().is_some_and(|c| c.is_ascii_lowercase())).unwrap_or(false)
-            || next.map(|n| n.chars().next().is_some_and(|c| c.is_ascii_lowercase())).unwrap_or(false)
-    }
-
-    /// Adjacent pure-alpha pair whose join is a known word with at least one
-    /// unknown side — the rejoin test for ngram-artifact fragments.
-    fn is_split_join(a: &str, b: &str) -> bool {
-        if a.chars().count() < 2 || b.chars().count() < 2 || !is_pure_alpha(a) || !is_pure_alpha(b) {
-            return false;
-        }
-        let joined = format!("{a}{b}");
-        if joined.chars().count() < 5 || !is_known_word(&joined) {
-            return false;
-        }
-        !is_known_word(a) || !is_known_word(b)
-    }
-
-    /// Detector trip wire: an absolute floor (short clean texts stay silent)
-    /// plus a density ceiling (scattered false positives stay silent).
-    const PDF_TRIP_MIN_SPLITS: usize = 6;
-    const PDF_TRIP_PER_MILLE: usize = 6;
-
-    fn pdf_trips_detector(splits: usize, tokens: usize) -> bool {
-        splits >= PDF_TRIP_MIN_SPLITS && splits.saturating_mul(1000) >= tokens.saturating_mul(PDF_TRIP_PER_MILLE)
-    }
-}
-
 /// R39.8: items whose summaries can't be trusted — the R36.10 `suspect`
 /// branch of the item PDF flag (shredded stored text on a PDF row), batched
 /// into one query over in-scope PDF rows (the `LIKE` pre-filter only bounds
@@ -1190,8 +1069,8 @@ fn suspect_pdf_items(conn: &Connection, source_ids: Option<&HashSet<i64>>) -> Ha
     };
     rows.into_iter()
         .filter(|(_, title, external_id, text)| {
-            (suspect_pdf::is_pdf_filename(title) || suspect_pdf::is_pdf_filename(external_id))
-                && suspect_pdf::pdf_spacing_suspect(text)
+            (crate::extract::is_pdf_filename(title) || crate::extract::is_pdf_filename(external_id))
+                && crate::extract::pdf_spacing_suspect(text)
         })
         .map(|(id, _, _, _)| id)
         .collect()

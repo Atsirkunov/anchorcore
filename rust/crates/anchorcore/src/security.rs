@@ -15,12 +15,9 @@ use axum::{
 };
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use crate::health::AppState;
-
-static CACHED_HOSTS: OnceLock<Mutex<(Option<String>, HashSet<String>)>> = OnceLock::new();
-static CACHED_ORIGINS: OnceLock<Mutex<(Option<String>, Vec<String>)>> = OnceLock::new();
 
 // ----- CSRF -----
 pub fn generate_csrf_token() -> String {
@@ -30,128 +27,76 @@ pub fn generate_csrf_token() -> String {
     hex::encode(bytes)
 }
 
-// ----- Allowlist (R11.8: cached OnceLock) -----
-fn allowed_hosts_set() -> HashSet<String> {
-    let env_val = std::env::var("ANCHOR_CORS_ORIGINS").ok();
-    let cache = CACHED_HOSTS.get_or_init(|| Mutex::new((None, HashSet::new())));
-    let mut guard = cache.lock().unwrap();
-    if guard.0 == env_val && !guard.1.is_empty() {
-        return guard.1.clone();
-    }
-    let mut set = HashSet::new();
-    for h in ["localhost", "127.0.0.1", "::1", "[::1]"] {
-        set.insert(h.to_string());
-    }
-    if let Some(v) = &env_val {
-        for part in v.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let host = if part.contains("://") {
-                let after_scheme = part.split("://").nth(1).unwrap_or(part);
-                let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-                if host_port.starts_with('[') {
-                    if let Some(end) = host_port.find(']') {
-                        &host_port[..end + 1]
-                    } else {
-                        host_port
-                    }
-                } else {
-                    host_port.split(':').next().unwrap_or(host_port)
-                }
-            } else if part.starts_with('[') {
-                if let Some(end) = part.find(']') {
-                    &part[..end + 1]
-                } else {
-                    part
-                }
-            } else {
-                part.split(':').next().unwrap_or(part)
-            };
-            set.insert(host.to_lowercase());
-            if host == "[::1]" {
-                set.insert("::1".to_string());
-            }
-        }
-    }
-    guard.0 = env_val;
-    guard.1 = set.clone();
-    set
-}
+// ----- Allowlist (R11.8, R50.4: built once per process) -----
 
-fn allowed_origin_prefixes() -> Vec<String> {
-    let env_val = std::env::var("ANCHOR_CORS_ORIGINS").ok();
-    let cache = CACHED_ORIGINS.get_or_init(|| Mutex::new((None, Vec::new())));
-    let mut guard = cache.lock().unwrap();
-    if guard.0 == env_val && !guard.1.is_empty() {
-        return guard.1.clone();
-    }
-    let mut prefixes = vec![
-        "http://localhost".to_string(),
-        "http://127.0.0.1".to_string(),
-        "http://[::1]".to_string(),
-    ];
-    if let Some(v) = &env_val {
-        for part in v.split(',') {
-            let p = part.trim().trim_end_matches('/');
-            if !p.is_empty() {
-                prefixes.push(p.to_string());
-            }
-        }
-    }
-    guard.0 = env_val.clone();
-    guard.1 = prefixes.clone();
-    prefixes
-}
-
-pub fn is_host_allowed(host: &str) -> bool {
-    if host.is_empty() {
-        return true; // allow missing Host for non-browser clients (curl, tests)
-    }
-    let host = host.trim();
-    // extract host without port, handle IPv6
-    let host_only = if host.starts_with('[') {
-        // [::1]:port or [::1]
-        if let Some(end) = host.find(']') {
-            &host[..end + 1]
-        } else {
-            host
-        }
+/// The host part of an authority (`host`, `host:port`, `[v6]:port`,
+/// `user@host:port`), lowercased, IPv6 without brackets. The one host/port
+/// parser for the Host header, `ANCHOR_CORS_ORIGINS` and
+/// `common::provider_is_local`.
+pub fn authority_host(authority: &str) -> String {
+    let hostport = authority.trim().rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if hostport.matches(':').count() > 1 {
+        hostport // bare IPv6 (`::1`) — no port to strip
     } else {
-        host.split(':').next().unwrap_or(host)
+        hostport.split(':').next().unwrap_or("")
     };
-    let host_only = host_only.to_lowercase();
-    let allowed = allowed_hosts_set();
-    // also allow case where host_only includes brackets vs not
-    if allowed.contains(&host_only) {
-        return true;
+    host.to_lowercase()
+}
+
+/// The authority of a URL (`scheme://authority/path`), or the input when it has no scheme.
+fn url_authority(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after_scheme.split('/').next().unwrap_or(after_scheme)
+}
+
+/// Loopback plus `ANCHOR_CORS_ORIGINS`, read from the environment once.
+struct AllowList {
+    hosts: HashSet<String>,
+    origins: Vec<String>,
+}
+
+impl AllowList {
+    fn from_env_value(env_val: Option<&str>) -> Self {
+        let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].iter().map(|h| h.to_string()).collect();
+        let mut origins: Vec<String> =
+            ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().map(|o| o.to_string()).collect();
+        for part in env_val.unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            hosts.insert(authority_host(url_authority(part)));
+            origins.push(part.trim_end_matches('/').to_string());
+        }
+        Self { hosts, origins }
     }
-    // normalize ::1 variants
-    if (host_only == "::1" || host_only == "[::1]") && (allowed.contains("::1") || allowed.contains("[::1]")) {
-        return true;
+
+    fn host_allowed(&self, host: &str) -> bool {
+        host.is_empty() || self.hosts.contains(&authority_host(host))
     }
-    false
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        let origin = origin.trim().trim_end_matches('/');
+        origin.is_empty()
+            || self.origins.iter().any(|prefix| {
+                origin
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+            })
+    }
+}
+
+static ALLOW_LIST: OnceLock<AllowList> = OnceLock::new();
+
+fn allow_list() -> &'static AllowList {
+    ALLOW_LIST.get_or_init(|| AllowList::from_env_value(std::env::var("ANCHOR_CORS_ORIGINS").ok().as_deref()))
+}
+
+/// A missing Host is allowed (non-browser clients: curl, tests).
+pub fn is_host_allowed(host: &str) -> bool {
+    allow_list().host_allowed(host)
 }
 
 pub fn is_origin_allowed(origin: &str) -> bool {
-    if origin.is_empty() {
-        return true;
-    }
-    let origin = origin.trim().trim_end_matches('/');
-    let prefixes = allowed_origin_prefixes();
-    for prefix in prefixes {
-        if origin == prefix {
-            return true;
-        }
-        if origin.starts_with(&prefix) {
-            let rest = &origin[prefix.len()..];
-            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
-                return true;
-            }
-        }
-    }
-    false
+    allow_list().origin_allowed(origin)
 }
 
 // ----- Middleware: Host/Origin validation -----
@@ -214,10 +159,6 @@ pub async fn csrf_middleware(
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-
-    if std::env::var("ANCHOR_CSRF_DISABLE").as_deref() == Ok("1") {
-        return Ok(next.run(request).await);
-    }
 
     // R48.16: constant time, like the password check.
     if crate::common::ct_eq(header_val, token) {
@@ -283,10 +224,27 @@ mod tests {
 
     #[test]
     fn origin_allowlist_env() {
-        std::env::set_var("ANCHOR_CORS_ORIGINS", "https://app.example.com, http://localhost:3000");
-        assert!(is_origin_allowed("https://app.example.com"));
-        assert!(is_origin_allowed("https://app.example.com:443"));
-        assert!(is_host_allowed("app.example.com"));
-        std::env::remove_var("ANCHOR_CORS_ORIGINS");
+        let list = AllowList::from_env_value(Some("https://app.example.com/, http://localhost:3000, [fd00::5]:9000"));
+        assert!(list.origin_allowed("https://app.example.com"));
+        assert!(list.origin_allowed("https://app.example.com:443"));
+        assert!(!list.origin_allowed("https://app.example.com.evil.net"));
+        assert!(list.host_allowed("app.example.com"));
+        assert!(list.host_allowed("APP.example.com:8443"));
+        assert!(list.host_allowed("[fd00::5]:8000"));
+        assert!(!list.host_allowed("example.com"));
+        assert!(list.host_allowed("localhost:3000"));
+    }
+
+    /// R50.4: one host/port parser for every authority shape.
+    #[test]
+    fn authority_host_shapes() {
+        assert_eq!(authority_host("LocalHost:8123"), "localhost");
+        assert_eq!(authority_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(authority_host("[::1]:8123"), "::1");
+        assert_eq!(authority_host("[::1]"), "::1");
+        assert_eq!(authority_host("::1"), "::1");
+        assert_eq!(authority_host("user:pw@evil.com:80"), "evil.com");
+        assert_eq!(authority_host("127.0.0.1@evil.com"), "evil.com");
+        assert_eq!(authority_host(""), "");
     }
 }
