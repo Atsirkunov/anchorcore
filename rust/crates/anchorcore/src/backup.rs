@@ -469,11 +469,13 @@ fn export_items(conn: &Connection, zip: &mut ArchiveWriter, opts: &ExportOptions
         "SELECT json_object('type','item','uid',i.uid,'source_uid',s.uid,'external_id',i.external_id, \
             'title',i.title,'doc_type',i.doc_type,'text',i.text,'content_hash',i.content_hash, \
             'processed_hash',i.processed_hash,'chunker_version',i.chunker_version,'extractor_gen',i.extractor_gen, \
+            'pdf_suspect',{pdf_suspect}, \
             'author',i.author,'updated_at',i.updated_at,'stale',{stale},'sensitive_override',{sensitive_override}, \
             'is_glossary',{is_glossary},'created_at',i.created_at) \
          FROM ingested_items i JOIN sources s ON s.id = i.source_id WHERE 1=1{} ORDER BY i.id",
         scope,
         stale = json_bool("i.stale"),
+        pdf_suspect = json_bool("i.pdf_suspect"),
         sensitive_override = json_override("i.sensitive_override"),
         is_glossary = json_bool("i.is_glossary")
     );
@@ -1378,16 +1380,27 @@ fn apply_item(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
 /// arrived older than the current chunker.
 /// R48.18: and the extractor generation (old archives read as 1); the next
 /// folder sync re-extracts whatever arrived older than its format.
+/// R50.18: and the PDF-suspect verdict; archives from before migration 36
+/// lack it, so it is scored from the arriving text (never left unscored).
 fn apply_item_glossary(ctx: &mut ImportCtx, rec: &Value, id: i64) -> Result<(), String> {
     let generation = rec.get("chunker_version").and_then(Value::as_i64).unwrap_or(crate::chunking::BASE_CHUNKER_VERSION);
     let egen = rec.get("extractor_gen").and_then(Value::as_i64).unwrap_or(crate::extract::BASE_EXTRACTOR_VERSION);
+    let suspect = archived_pdf_suspect(rec);
     ctx.conn
         .execute(
-            "UPDATE ingested_items SET is_glossary = ?1, chunker_version = ?2, extractor_gen = ?3 WHERE id = ?4",
-            rusqlite::params![bool_int(rec, "is_glossary"), generation, egen, id],
+            "UPDATE ingested_items SET is_glossary = ?1, chunker_version = ?2, extractor_gen = ?3, pdf_suspect = ?4 WHERE id = ?5",
+            rusqlite::params![bool_int(rec, "is_glossary"), generation, egen, suspect, id],
         )
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// R50.18: an archived item's PDF-suspect verdict, or (archives from before
+/// migration 36) the verdict scored from its text.
+fn archived_pdf_suspect(rec: &Value) -> bool {
+    rec.get("pdf_suspect").and_then(Value::as_bool).unwrap_or_else(|| {
+        crate::extract::pdf_suspect_verdict(&str_field(rec, "title"), &str_field(rec, "external_id"), &str_field(rec, "text"))
+    })
 }
 
 /// R45.13: one vocabulary row. Rows have no uid — the natural key (term,
@@ -3132,6 +3145,36 @@ mod tests {
         let conn = db(dst.path());
         let got: i64 = conn.query_row("SELECT extractor_gen FROM ingested_items", [], |r| r.get(0)).unwrap();
         assert_eq!(got, 7);
+    }
+
+    #[test]
+    fn item_pdf_suspect_survives_export_import() {
+        // R50.18: the stored verdict travels with the item; an archive from
+        // before migration 36 (no field) is scored from the arriving text.
+        let _env = EnvGuard::file_only();
+        let src = tempdir().unwrap();
+        let sid = seed(src.path());
+        let conn = db(src.path());
+        // Not derivable from the seeded text: proves the field is read.
+        conn.execute("UPDATE ingested_items SET pdf_suspect = 1 WHERE source_id = ?1", [sid]).unwrap();
+        drop(conn);
+        let archive = exported(src.path(), ExportOptions::default());
+        let dst = tempdir().unwrap();
+        import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
+        let conn = db(dst.path());
+        let got: bool = conn.query_row("SELECT pdf_suspect FROM ingested_items", [], |r| r.get(0)).unwrap();
+        assert!(got, "the archived verdict is restored");
+    }
+
+    #[test]
+    fn old_archive_item_gets_pdf_suspect_scored_from_text() {
+        let shredded = "Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons";
+        let rec = serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": shredded});
+        assert!(archived_pdf_suspect(&rec), "no field: scored from the text");
+        let clean = serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": "Cancellations and notifications."});
+        assert!(!archived_pdf_suspect(&clean));
+        let stored = serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": shredded, "pdf_suspect": false});
+        assert!(!archived_pdf_suspect(&stored), "an archived verdict is taken as is");
     }
 
     #[test]
