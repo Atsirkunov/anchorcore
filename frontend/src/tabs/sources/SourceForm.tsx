@@ -35,12 +35,15 @@ export function JiraProjectPicker({
   token,
   project,
   onChange,
+  sourceId,
 }: {
   base_url: string;
   email: string;
   token: string;
   project: string;
   onChange: (next: string) => void;
+  /** Editing a saved source: a masked token is filled in by the server. */
+  sourceId?: number;
 }) {
   const [projects, setProjects] = useState<{ key: string; name: string }[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -51,10 +54,15 @@ export function JiraProjectPicker({
     setLoading(true);
     setErr(null);
     try {
-      if (token === "***set***") {
+      const masked = token === "***set***";
+      if (masked && sourceId === undefined) {
         throw new Error("Re-enter API token to load projects (stored token is hidden)");
       }
-      const res = await api.listJiraProjects({ base_url, email, token });
+      // R50.12 follow-up: the stored token never reaches the page — the
+      // server reads it for `source_id`, and only toward the stored URL.
+      const res = await api.listJiraProjects(
+        masked ? { base_url, email, source_id: sourceId } : { base_url, email, token },
+      );
       setProjects(res);
       if (res.length === 0) setErr("No projects found or no permission");
     } catch (e) {
@@ -366,7 +374,7 @@ export function SourceEditForm({
             onChange={(e) => setEditJira({ ...editJira, token: e.target.value })}
           />
           <input style={commonStyles.input} placeholder="Project keys, e.g. PM or PM,TEST" value={editJira.project} onChange={(e) => setEditJira({ ...editJira, project: e.target.value })} />
-          <JiraProjectPicker base_url={editJira.base_url} email={editJira.email} token={editJira.token} project={editJira.project} onChange={(v) => setEditJira({ ...editJira, project: v })} />
+          <JiraProjectPicker sourceId={source.id} base_url={editJira.base_url} email={editJira.email} token={editJira.token} project={editJira.project} onChange={(v) => setEditJira({ ...editJira, project: v })} />
         </>
       )}
       <LabelSelect value={editLabel} onChange={setEditLabel} />

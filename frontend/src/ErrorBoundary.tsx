@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { api } from "./api";
+import { LogDownloadLink } from "./LogDownloadLink";
 import { theme, radius } from "./theme";
 
 type Props = {
@@ -45,9 +45,7 @@ export class ErrorBoundary extends Component<Props, State> {
           >
             Copy error
           </button>
-          <a href={api.logDownloadUrl("anchorcore.log")} download style={styles.link}>
-            Download log
-          </a>
+          <LogDownloadLink name="anchorcore.log" label="Download log" style={styles.link} />
         </div>
       </div>
     );

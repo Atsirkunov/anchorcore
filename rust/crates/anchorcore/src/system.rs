@@ -91,9 +91,8 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
         }))).unwrap().filter_map(|r| r.ok()).collect();
         let version = env!("CARGO_PKG_VERSION");
         serde_json::json!({
+            // R50.22: only measured fields — no constant placeholders.
             "version": version,
-            "data_dir": "redacted",
-            "database": "redacted",
             "ollama": {
                 "reachable": readiness.reachable,
                 "base_url": snap.ollama_base,
@@ -101,12 +100,6 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
                 "missing_models": readiness.missing_models
             },
             "extraction": { "mode": extraction },
-            "retrieval": {
-                "calls": 0,
-                "vec0_calls": 0,
-                "avg_latency_ms": 0.0,
-                "backend": "vec0"
-            },
             "embedder": {
                 "provider": if embed_is_local { "local" } else { "cloud" },
                 "base_url": snap.embed_base,
@@ -127,8 +120,7 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
             },
             "answer_ready": answer_ready,
             "pending_embeddings": pending,
-            "failing_sources": failing,
-            "tasks": {}
+            "failing_sources": failing
         })
     }).await.unwrap();
     Json(result)
