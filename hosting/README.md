@@ -83,6 +83,15 @@ Same options as Personal:
   token in local storage until **Sign out** (header) or until it expires
   (`ANCHOR_AUTH_TOKEN_HOURS`, default 168), then asks again. Keep the secret
   stable: changing it signs everyone out.
+- `ANCHOR_CORS_ORIGINS` is read once at startup; restart after changing it.
+- Failed logins are rate-limited per client address **and** email: 5 failures
+  in a minute lock that email from that address for a minute (429), and 50
+  failures from one address across any emails lock the address. A teammate on
+  another address is never locked out by someone else's guesses. The address
+  is the TCP peer; behind a reverse proxy set `ANCHOR_TRUSTED_PROXY=1` so the
+  first `X-Forwarded-For` (or `X-Real-IP`) hop counts instead — only when the
+  proxy overwrites those headers, since clients can send them too.
+- Requests without a valid token get 401 with a JSON `{"detail": …}` body.
 
 ## Operations
 

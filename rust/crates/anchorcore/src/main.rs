@@ -678,7 +678,8 @@ async fn serve(args: Args, tray_handoff: Option<TrayHandoff>) {
     let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
     let advertised = advertise_runtime(&data_dir, &resolve_host(&args.host), &listener);
     tokio::spawn(boot_database(state, db_path));
-    let served = axum::serve(listener, app)
+    // R43.21: the login limiter keys on the socket peer IP.
+    let served = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal(shutdown))
         .await;
     if let Some(pid) = advertised {
