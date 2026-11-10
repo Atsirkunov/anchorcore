@@ -3,7 +3,8 @@ import { api, errMsg, RequestAbortedError } from "../api";
 import { theme, radius } from "../theme";
 import type { AskResponse, AskTurn, Project } from "../types";
 import { AnswerView, type AnswerTurn } from "./AnswerView";
-import { onlySampleSources, SAMPLE_QUESTIONS, startersFromRecords } from "../starters";
+import { onlySampleSources, startersFromRecords } from "../starters";
+import { librarySizeLine, pickStarters } from "./ask/askStarters";
 
 // R23.4: the server warns in plain language whenever no answer model ran
 // (`AskResponse.warning`, Some unless mode == "composed"). Carried per turn
@@ -43,7 +44,9 @@ export function AskTab({
   // folder roots, so citations read "specs/runbook.md" instead of an absolute path
   const [roots, setRoots] = useState<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
-  const starters = useStarters(roots, sourceCount, projectId);
+  const docCount = useDocCount(sourceCount);
+  const starters = useStarters(roots, sourceCount, docCount, projectId);
+  const sizeLine = librarySizeLine(docCount, sourceCount);
 
   useEffect(() => {
     let cancelled = false;
@@ -188,6 +191,7 @@ export function AskTab({
       )}
       {turns.length === 0 && !busy && (
         <div style={styles.starter}>
+          {sizeLine && <p style={styles.sizeLine}>{sizeLine}</p>}
           {starters.length > 0 && (
             <>
               <p style={styles.starterLabel}>Try one</p>
@@ -233,11 +237,34 @@ export function AskTab({
   );
 }
 
+/** R50.39: the library size for the empty state — `GET /items` total
+ *  (metadata only, one row fetched). Null until known or on error. */
+function useDocCount(sourceCount: number | null): number | null {
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!sourceCount) return;
+    let cancelled = false;
+    api
+      .listItems({ limit: 1 })
+      .then((r) => {
+        if (!cancelled) setCount(r.total);
+      })
+      .catch(() => {
+        if (!cancelled) setCount(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceCount]);
+  return sourceCount === 0 ? 0 : count;
+}
+
 /** Wave 1: the bundled sample's questions on the sample corpus only;
- *  otherwise up to two built from the person's newest records. */
-function useStarters(roots: string[], sourceCount: number | null, projectId?: number): string[] {
+ *  otherwise up to two built from the person's newest records, and
+ *  (R50.39) general starters when there are documents but no records. */
+function useStarters(roots: string[], sourceCount: number | null, docCount: number | null, projectId?: number): string[] {
   const sample = onlySampleSources(roots, sourceCount);
-  const [fromRecords, setFromRecords] = useState<string[]>([]);
+  const [fromRecords, setFromRecords] = useState<string[] | null>(null);
   useEffect(() => {
     if (sample || !sourceCount) return;
     let cancelled = false;
@@ -252,7 +279,7 @@ function useStarters(roots: string[], sourceCount: number | null, projectId?: nu
       cancelled = true;
     };
   }, [sample, sourceCount, projectId]);
-  return sample ? SAMPLE_QUESTIONS : fromRecords;
+  return pickStarters(sample, fromRecords, docCount);
 }
 
 const styles: Record<string, React.CSSProperties> = {
@@ -273,6 +300,7 @@ const styles: Record<string, React.CSSProperties> = {
     paddingTop: 18,
     borderTop: `1px solid ${theme.border}`,
   },
+  sizeLine: { margin: "0 0 12px", fontSize: 13, color: theme.textMuted },
   starterLabel: { margin: "0 0 8px", fontFamily: theme.sans, fontWeight: 600, fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", color: theme.textDim },
   chip: {
     background: theme.bgCard,

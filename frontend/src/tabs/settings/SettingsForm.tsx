@@ -113,16 +113,16 @@ export function SettingsForm({ section }: { section: FormSection }) {
       const raw = await api.ask("Summarize what this memory contains in one sentence.", [], undefined, undefined, false);
       const res = raw as AskResponse & { warning?: string | null };
       if (res.mode === "composed") {
-        setProbeResult({ status: "pass", message: "Composed answer confirmed (mode: composed). Your answer model is working." });
+        setProbeResult({ status: "pass", message: "Your answer model wrote a real answer. Answers work." });
       } else if (res.refusal) {
-        setProbeResult({ status: "fail", message: res.warning ?? "Probe refused: relevant knowledge is gated from this provider." });
+        setProbeResult({ status: "fail", message: res.warning ?? "The check was refused: the matching documents are Sensitive and not shared with this provider." });
       } else if ((res.citations?.length ?? 0) === 0) {
         setProbeResult({
           status: "inconclusive",
-          message: "No matching content to compose from. Sync a source first, then probe again. (An empty memory reports mode: none even with a working model.)",
+          message: "Nothing in your library to answer from yet, so the check can't tell. Sync a source, then try again.",
         });
       } else {
-        setProbeResult({ status: "fail", message: res.warning ?? `No answer model ran (mode: ${res.mode ?? "unknown"}). Save settings, then probe again.` });
+        setProbeResult({ status: "fail", message: res.warning ?? "No answer model ran. Save your settings, then try again." });
       }
     } catch (e) {
       setError(errMsg(e));
@@ -278,9 +278,9 @@ export function SettingsForm({ section }: { section: FormSection }) {
             <option value="local">A local model on this computer</option>
           </select>
           <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 4, lineHeight: 1.5 }}>
-            Agent: AnchorCore runs no chat model for answers. <code>ask</code> returns ranked, cited passages
-            (<code>mode: agent_compose</code>) and your agent composes. Local: the answer model below writes them.
-            Switching needs no re-ingest.
+            Your AI agent: AnchorCore runs no answer model. A question returns the best-matching passages with
+            their sources, and your agent writes the answer. A local model: the answer model below writes it.
+            You can switch any time; nothing is re-read.
           </div>
         </div>
 
@@ -322,13 +322,14 @@ export function SettingsForm({ section }: { section: FormSection }) {
               style={styles.button}
               disabled={probeBusy}
               onClick={runComposeProbe}
-              title="Save first, then probe: asks a real question and requires a composed answer (mode: composed)"
+              title="Asks one real question of your saved settings and checks that the answer model wrote the reply"
             >
-              {probeBusy ? "Probing…" : "Run compose probe"}
+              {probeBusy ? "Checking…" : "Try a real question"}
             </button>
           </div>
           <div style={{ fontSize: 14, color: theme.textDim, marginTop: 4 }}>
-            One flow: pick local Ollama or your own endpoint → Save → Test → Probe. Only a probe reporting mode: composed means answers really work.
+            Pick local Ollama or your own endpoint and save. "Test answer model" checks that it can be reached;
+            "Try a real question" checks that it actually writes answers.
           </div>
           {probeResult && (
             <div

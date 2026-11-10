@@ -14,11 +14,13 @@ export function AgentsTab() {
       <p style={{ margin: "0 0 20px", color: theme.textMuted, fontSize: 14 }}>
         Let a coding agent search your library and cite it. AnchorCore stays read-only to agents.
       </p>
+      {/* R50.39: one card frame (`agents/cardStyles.ts`, matching the MCP
+          card) and one 16px gap between cards; the MCP card brings its own. */}
       <McpConnectCard />
-      <div style={{ marginBottom: 16 }}>
-        <SensitiveSharingCard refreshKey={0} only={["agents"]} />
+      <div style={{ display: "grid", gap: 16 }}>
+        <SensitiveSharingCard refreshKey={0} only={["agents"]} compact />
+        <AgentSkillsCard />
       </div>
-      <AgentSkillsCard />
     </div>
   );
 }

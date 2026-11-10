@@ -3,6 +3,7 @@ import { api, errMsg } from "../../api";
 import { theme, radius } from "../../theme";
 import type { McpClient } from "../../types";
 import { SkillHandleField } from "../../SkillHandleField";
+import { agentCard } from "./cardStyles";
 import { handleError, initialHandle, installNote } from "../../skillHandle";
 
 const SKILLS = [
@@ -121,10 +122,10 @@ export function AgentSkillsCard() {
   };
 
   return (
-    <div style={{ ...styles.card, marginBottom: 16 }}>
-      <div style={styles.cardTitle}>Agent skills</div>
-      <div style={{ fontSize: 12, color: theme.textMuted }}>
-        Served by this app. An agent can fetch them over HTTP with no git clone.
+    <div style={agentCard.card}>
+      <div style={agentCard.title}>Agent skills</div>
+      <div style={agentCard.intro}>
+        For agents that can't use MCP. Served by this app; an agent can fetch them over HTTP with no git clone.
       </div>
       {offerInstall && installClients && (
         <div style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -213,8 +214,6 @@ export function AgentSkillsCard() {
 const styles: Record<string, React.CSSProperties> = {
   button: { padding: "0.5rem 1rem", borderRadius: radius, border: "none", background: theme.buttonBg, color: theme.text, cursor: "pointer" },
   select: { padding: "0.5rem 0.75rem", borderRadius: radius, border: `1px solid ${theme.border}`, background: theme.bgCard, color: theme.text },
-  card: { background: theme.bgCard, border: `1px solid ${theme.border}`, borderRadius: radius, padding: "0.7rem 0.9rem" },
-  cardTitle: { fontWeight: 600, marginBottom: 4 },
   row: { display: "flex", flexDirection: "column", gap: 2, background: theme.bgCard, border: `1px solid ${theme.border}`, borderRadius: radius, padding: "0.5rem 0.75rem" },
   link: { color: theme.accentAlt, fontSize: 13, textDecoration: "none" },
 };
