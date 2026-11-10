@@ -1,5 +1,5 @@
 //! Embedder + IDF gate — port of `backend/app/embedder.py:1`.
-//! `pack_f32`, cloud-trust gate for labeled sources, `vec0` sync triggers, `signal()` gating via `idf::signal`.
+//! `pack_f32`, cloud-trust gate for labeled sources, `embed_fp` stamping, `signal()` gating via `idf::signal`.
 
 use std::sync::Arc;
 
@@ -428,15 +428,10 @@ impl Embedder {
         place_vectors(contents.len(), &embeddable_idx, vectors)
     }
 
-    /// Sync vec0 table after embedding (mirrors trigger-less fallback for `rust`).
-    /// In Python, `vec_chunks` is kept via triggers; in Rust we upsert explicitly when needed.
-    ///
-    /// R45.5: every chunk-vector write path (ingest, re-embed job, backfill)
-    /// calls this right after `UPDATE chunks SET embedding`, so it is also
-    /// where the vector's provenance fingerprint is stamped.
-    pub fn sync_vec(&self, conn: &rusqlite::Connection, chunk_id: i64, embedding: &[u8]) -> Result<(), String> {
-        // embedding stored as blob in chunks.embedding; vec0 is virtual via `vec_chunks` - we insert rowid=chunk_id
-        // If vec0 unavailable, ignore.
+    /// Stamp `chunks.embed_fp` for a vector just written to `chunks.embedding`.
+    /// Every chunk-vector write path (ingest, re-embed job, backfill) calls
+    /// this right after its `UPDATE chunks SET embedding` (R45.5).
+    pub fn stamp_embed_fp(&self, conn: &rusqlite::Connection, chunk_id: i64, embedding: &[u8]) -> Result<(), String> {
         if embedding.is_empty() {
             return Ok(());
         }
@@ -444,25 +439,8 @@ impl Embedder {
             "UPDATE chunks SET embed_fp = ?1 WHERE id = ?2",
             rusqlite::params![self.fingerprint(embedding.len() / 4), chunk_id],
         )
-        .map_err(|e| e.to_string())?;
-        let dim: usize = std::env::var("ANCHOR_EMBED_DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(768);
-        if embedding.len() != dim * 4 {
-            return Ok(());
-        }
-        let floats: Vec<f32> = unpack_f32(embedding, dim).ok_or("unpack failed")?;
-        let json = serde_json::to_string(&floats).map_err(|e| e.to_string())?;
-        // try vec0 insert; ignore if module missing
-        match conn.execute("INSERT OR REPLACE INTO vec_chunks(rowid, embedding) VALUES (?1, ?2)", rusqlite::params![chunk_id, json]) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("no such table: vec_chunks") || msg.contains("no such module: vec0") {
-                    Ok(())
-                } else {
-                    Err(msg)
-                }
-            }
-        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     }
 }
 

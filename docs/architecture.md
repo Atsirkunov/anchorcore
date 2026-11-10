@@ -167,7 +167,7 @@ sequenceDiagram
 | `ingested_items` | one row per document: text, content/processed hashes, stat fingerprint, bucket (`doc_type`), `sensitive_override` / `is_glossary` marks, `chunker_version` |
 | `sections` | heading tree per item: parent, level, path, extractive summary, line range |
 | `chunks` | `document` / `entity` / `caption` leaves + `section_summary` / `doc_summary`; path, line range, embedding + `embed_fp` |
-| `chunks_fts`, `vec_chunks` | FTS5 index; plain embeddings table (no `sqlite-vec` linked — retrieval scans) |
+| `chunks_fts` | FTS5 index (no `sqlite-vec` linked — the vector legs scan `chunks.embedding`) |
 | `entities` | decisions / actions / notes with record fields, owner, status `unverified\|verified\|disputed\|stale` |
 | `relationships`, `disputes`, `merge_actions` | `conflicts_with` etc. links, dispute audit, past duplicate merges (kept for backups; the `/review/*` API was removed in R48.5) |
 | `tags`, `chunk_tags` | deterministic topic tags |

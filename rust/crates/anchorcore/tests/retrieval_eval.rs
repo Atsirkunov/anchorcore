@@ -26,10 +26,9 @@
 //!   L2-normalized) computed with the same function for chunks and queries.
 //!   They are a *lexical proxy*, not semantics: they understate true vector
 //!   recall on paraphrase queries. The eval measures leg plumbing + fusion,
-//!   not model quality. Dim 256 ≠ `ANCHOR_EMBED_DIM` on purpose: the vec0
-//!   path returns `None` on dim mismatch and the real scan fallback
-//!   (`cosine > 0.2`) runs — exactly what production does on bundled
-//!   rusqlite (no vec0 module), including the TOC summary→keyword fallback.
+//!   not model quality. The vector leg is the production scan over
+//!   `chunks.embedding` (`cosine > 0.2`); the TOC stages are keyword-only,
+//!   as in production (no sqlite-vec linked).
 //! - Fused recall calls the production fusion path itself
 //!   (`retrieval::orchestrate_fusion`, shared with `answer.rs::orchestrate`
 //!   since R39.12 — the old `orchestrate_mirror` restatement is deleted, so
@@ -57,9 +56,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Recall depth: legs and fusion are all called and scored at k=5.
 const K: usize = 5;
-/// Hash-embedding dim. Must only be self-consistent (chunks + queries);
-/// 256 deliberately differs from `ANCHOR_EMBED_DIM` so the vec0 path
-/// declines and the production scan fallback runs (see module docs).
+/// Hash-embedding dim. Must only be self-consistent (chunks + queries).
 const DIM: usize = 256;
 const EVAL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/eval_data");
 

@@ -1,9 +1,9 @@
-//! R2.1: Retrieval (RRF + FTS + vec0) — port of `backend/app/answer_engine.py:1`
+//! R2.1: Retrieval (RRF + FTS + vector scan) — port of `backend/app/answer_engine.py:1`
 //!
 //! - `_fts_match_query` -> `fts_match_query`
 //! - `_rrf_fuse` / `_rrf_fuse_multi` -> `rrf_fuse*`
 //! - `_age_decay`, `_content_signature`, `_status_ok`
-//! - `_vector_search` (vec0 + scan fallback), `_keyword_search` (`_who_knows` and
+//! - `_vector_search` (scan over `chunks.embedding`), `_keyword_search` (`_who_knows` and
 //!   `_graph_expand` were deleted in R45.9 — ownership is `GET /actions?owner=`)
 //!
 //! This is the CPU-bound hot path. LLM calls stay in `answer.rs`.
@@ -407,20 +407,7 @@ pub fn vector_search_filtered(
     top_k: usize,
     qa_exclude_disputed: bool,
 ) -> Vec<Hit> {
-    if let Some(hits) = vector_search_vec0_filtered(conn, query_emb, source_ids, section_ids, top_k, qa_exclude_disputed) {
-        if !hits.is_empty() || vec_chunk_count(conn) > 0 {
-            return hits;
-        }
-        // else: the index holds no rows (desync) — fall through to the scan
-        // instead of reporting "no vector match" for an embedded corpus.
-    }
     vector_search_scan_filtered(conn, query_emb, source_ids, section_ids, top_k, qa_exclude_disputed)
-}
-
-/// Row count of the vec0 index; 1 on error (a working index that cannot
-/// be counted must not trigger a full-table scan).
-fn vec_chunk_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap_or(1)
 }
 
 // --- R15.1: shared search helpers (single implementation for every scope) ---
@@ -440,10 +427,10 @@ enum KindScope {
 }
 
 impl KindScope {
-    fn kind_clause(&self) -> Option<&'static str> {
+    fn kind_clause(&self) -> &'static str {
         match self {
-            KindScope::Summary => Some(" AND c.kind IN ('section_summary','doc_summary')"),
-            KindScope::Leaf => Some(" AND c.kind IN ('document','caption')"),
+            KindScope::Summary => " AND c.kind IN ('section_summary','doc_summary')",
+            KindScope::Leaf => " AND c.kind IN ('document','caption')",
         }
     }
 
@@ -495,19 +482,10 @@ pub(crate) fn sort_hits(hits: &mut [Hit]) {
     hits.sort_by(|a, b| key(b).total_cmp(&key(a)));
 }
 
-/// FTS/vec0 over-fetch multiplier: short fixture chunks crowd long live docs
+/// FTS/vector over-fetch multiplier: short fixture chunks crowd long live docs
 /// out of a small candidate pool on BM25 length norm (1.0.24 retest) —
 /// live-first can only promote what was fetched.
 const CANDIDATE_MULT: usize = 10;
-
-/// vec0 distance → score; mirrors the `0.2` floor used by every vec path.
-fn vec_score_from_distance(distance: f64) -> Option<f64> {
-    let score = 1.0 - distance as f32;
-    if score <= 0.2 {
-        return None;
-    }
-    Some(score as f64)
-}
 
 /// Single Hit constructor + filter. All loaders go through here:
 /// `status_ok` gate, source scoping, section scoping (uniform since R33.3 —
@@ -564,85 +542,6 @@ fn make_hit(
     })
 }
 
-/// Shared vec0 tail: distances → hydrated, scored, sorted hits.
-fn hits_from_distances(
-    conn: &Connection,
-    rows: Vec<(i64, f64)>,
-    source_ids: Option<&HashSet<i64>>,
-    section_ids: Option<&HashSet<i64>>,
-    qa_exclude_disputed: bool,
-) -> Vec<Hit> {
-    if rows.is_empty() {
-        return vec![];
-    }
-    let by_id: HashMap<i64, f64> = rows.into_iter().collect();
-    let ids: Vec<i64> = by_id.keys().cloned().collect();
-    let hits = load_hits_filtered(conn, &ids, source_ids, section_ids, qa_exclude_disputed);
-    let mut out = Vec::new();
-    for mut h in hits {
-        if let Some(d) = by_id.get(&h.chunk_id) {
-            if let Some(score) = vec_score_from_distance(*d) {
-                h.score = score;
-                // R39.3: the RRF score won't survive fusion — carry the raw
-                // cosine for the relevance gate.
-                h.cosine = Some(score);
-                out.push(h);
-            }
-        }
-    }
-    sort_hits(&mut out);
-    out
-}
-
-/// Single vec0 implementation for every scope (empty-section and kind
-/// rules come from `scope` — see `KindScope`).
-fn exec_vec_search(
-    conn: &Connection,
-    query_emb: &[f32],
-    source_ids: Option<&HashSet<i64>>,
-    section_ids: Option<&HashSet<i64>>,
-    top_k: usize,
-    qa_exclude_disputed: bool,
-    scope: KindScope,
-) -> Option<Vec<Hit>> {
-    if let Some(ids) = section_ids {
-        if ids.is_empty() && scope.empty_section_is_empty() {
-            return Some(vec![]);
-        }
-    }
-    let dim: usize = std::env::var("ANCHOR_EMBED_DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(768);
-    if query_emb.len() != dim {
-        return None;
-    }
-    let q_json = serde_json::to_string(query_emb).ok()?;
-    let mut sql = String::from(
-        "SELECT v.rowid, v.distance FROM vec_chunks v \
-         JOIN chunks c ON c.id = v.rowid \
-         LEFT JOIN entities e ON e.id = c.entity_id \
-         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id) \
-         WHERE v.embedding MATCH ?",
-    );
-    let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(q_json)];
-    append_source_filter(&mut sql, &mut params, source_ids);
-    append_section_filter(&mut sql, &mut params, section_ids);
-    append_vector_family_filter(conn, &mut sql, &mut params);
-    if let Some(clause) = scope.kind_clause() {
-        sql.push_str(clause);
-    }
-    sql.push_str(" AND k = ?");
-    let limit = (top_k * CANDIDATE_MULT) as i64;
-    params.push(rusqlite::types::Value::Integer(limit));
-    let mut stmt = conn.prepare(&sql).ok()?;
-    let rows: Vec<(i64, f64)> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-        })
-        .ok()?
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    Some(hits_from_distances(conn, rows, source_ids, section_ids, qa_exclude_disputed))
-}
-
 /// Shared FTS tail: bm25 ranks → hydrated, scored, sorted hits.
 /// Rows carry their highlight column for the R47.1 evidence verdict.
 fn hits_from_ranks(
@@ -679,7 +578,7 @@ fn hits_from_ranks(
 }
 
 /// Single FTS implementation for every scope. Source/section filters are
-/// pushed into the SQL — mirroring `exec_vec_search` — so `LIMIT` applies
+/// pushed into the SQL so `LIMIT` applies
 /// to the scoped candidate set, not the global BM25 ranking (F-04: the old
 /// fetch-then-filter order starved project/public/TOC-scoped searches).
 /// The in-memory pass in `hits_from_ranks` stays as the final authority.
@@ -699,7 +598,7 @@ fn exec_fts_search(
         }
     }
     let limit = (top_k * CANDIDATE_MULT) as i64;
-    // Same join shape as the vec0 leg (1:1 per FTS row — the LEFT JOINs
+    // One row per FTS row (the LEFT JOINs
     // can't multiply rows, so ORDER BY rank LIMIT stays correct).
     // The highlight column rides along for the R47.1 evidence verdict
     // (matched spans, FTS-accurate — FTS5 has no matchinfo).
@@ -713,9 +612,7 @@ fn exec_fts_search(
     let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(match_q)];
     append_source_filter(&mut sql, &mut params, source_ids);
     append_section_filter(&mut sql, &mut params, section_ids);
-    if let Some(clause) = scope.kind_clause() {
-        sql.push_str(clause);
-    }
+    sql.push_str(scope.kind_clause());
     sql.push_str(" ORDER BY rank LIMIT ?");
     params.push(rusqlite::types::Value::Integer(limit));
     let mut stmt = match conn.prepare(&sql) {
@@ -730,17 +627,6 @@ fn exec_fts_search(
         Err(e) => return crate::common::query_failed(e),
     };
     hits_from_ranks(conn, rows, source_ids, section_ids, qa_exclude_disputed)
-}
-
-fn vector_search_vec0_filtered(
-    conn: &Connection,
-    query_emb: &[f32],
-    source_ids: Option<&HashSet<i64>>,
-    section_ids: Option<&HashSet<i64>>,
-    top_k: usize,
-    qa_exclude_disputed: bool,
-) -> Option<Vec<Hit>> {
-    exec_vec_search(conn, query_emb, source_ids, section_ids, top_k, qa_exclude_disputed, KindScope::Leaf)
 }
 
 /// R43.9 slim scan: no sqlite-vec is linked, so the vector leg reads every
@@ -979,9 +865,7 @@ pub fn exact_search(
     );
     let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(needle.to_string())];
     append_source_filter(&mut sql, &mut params, source_ids);
-    if let Some(clause) = KindScope::Leaf.kind_clause() {
-        sql.push_str(clause);
-    }
+    sql.push_str(KindScope::Leaf.kind_clause());
     sql.push_str(" ORDER BY COALESCE(c.item_id, e.item_id), c.id LIMIT ?");
     params.push(rusqlite::types::Value::Integer(top_k as i64));
     let mut stmt = match conn.prepare(&sql) {
@@ -1063,17 +947,6 @@ fn matching_tag_sections(
     }
 }
 
-fn summary_vector_search_filtered(
-    conn: &Connection,
-    query_emb: &[f32],
-    source_ids: Option<&HashSet<i64>>,
-    section_filter: Option<&HashSet<i64>>,
-    top_k: usize,
-    qa_exclude_disputed: bool,
-) -> Option<Vec<Hit>> {
-    exec_vec_search(conn, query_emb, source_ids, section_filter, top_k, qa_exclude_disputed, KindScope::Summary)
-}
-
 fn summary_keyword_search_filtered(
     conn: &Connection,
     query: &str,
@@ -1083,17 +956,6 @@ fn summary_keyword_search_filtered(
     qa_exclude_disputed: bool,
 ) -> Vec<Hit> {
     exec_fts_search(conn, query, source_ids, section_filter, top_k, qa_exclude_disputed, KindScope::Summary)
-}
-
-fn leaf_vector_search_filtered(
-    conn: &Connection,
-    query_emb: &[f32],
-    source_ids: Option<&HashSet<i64>>,
-    section_ids: Option<&HashSet<i64>>,
-    top_k: usize,
-    qa_exclude_disputed: bool,
-) -> Option<Vec<Hit>> {
-    exec_vec_search(conn, query_emb, source_ids, section_ids, top_k, qa_exclude_disputed, KindScope::Leaf)
 }
 
 fn leaf_keyword_search_filtered(
@@ -1354,54 +1216,41 @@ fn append_suspect_hits(fenced: &mut Vec<Hit>, flat: Vec<Hit>, suspects: &HashSet
 
 /// R39.8: suspect-PDF fence skip — the TOC fence admits sections by summary
 /// match, but a suspect PDF's summaries are poor, so its leaf chunks would
-/// stay hidden. Run the flat leaf legs unfenced and splice the suspect-item
-/// hits into the fenced legs (same legs, trailing ranks — precision-first,
+/// stay hidden. Run the flat leaf keyword leg unfenced and splice the suspect-item
+/// hits into the fenced leg (trailing ranks — precision-first,
 /// recall for the untrustworthy). No-op when nothing is suspect: clean
-/// corpora never run the extra legs.
-#[allow(clippy::too_many_arguments)]
-fn append_suspect_flat_legs(
+/// corpora never run the extra leg.
+fn append_suspect_flat_leg(
     conn: &Connection,
     query: &str,
-    query_emb: Option<&[f32]>,
     source_ids: Option<&HashSet<i64>>,
     top_k: usize,
     qa_exclude_disputed: bool,
-    leaf_vec: &mut Vec<Hit>,
     leaf_kw: &mut Vec<Hit>,
 ) {
     let suspects = suspect_pdf_items(conn, source_ids);
     if suspects.is_empty() {
         return;
     }
-    if let Some(emb) = query_emb {
-        if let Some(flat) = leaf_vector_search_filtered(conn, emb, source_ids, None, top_k, qa_exclude_disputed) {
-            append_suspect_hits(leaf_vec, flat, &suspects);
-        }
-    }
     let flat = leaf_keyword_search_filtered(conn, query, source_ids, None, top_k, qa_exclude_disputed);
     append_suspect_hits(leaf_kw, flat, &suspects);
 }
 
+/// Both TOC stages are keyword legs: summaries pick the sections, leaves are
+/// fenced to them. There is no ANN index, and a full vector scan per stage
+/// would cost more than the flat vector leg the caller already runs, so
+/// `_query_emb` is unused until an index exists (R43.10).
 pub fn toc_search(
     conn: &Connection,
     query: &str,
-    query_emb: Option<&[f32]>,
+    _query_emb: Option<&[f32]>,
     source_ids: Option<&HashSet<i64>>,
     top_k: usize,
     qa_exclude_disputed: bool,
 ) -> Vec<Hit> {
     let tag_filter = matching_tag_sections(conn, query);
-    let summary_hits = if let Some(emb) = query_emb {
-        summary_vector_search_filtered(conn, emb, source_ids, tag_filter.as_ref(), TOC_SUMMARY_FETCH, qa_exclude_disputed)
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-    let mut summary_hits = if summary_hits.is_empty() {
-        summary_keyword_search_filtered(conn, query, source_ids, tag_filter.as_ref(), TOC_SUMMARY_FETCH, qa_exclude_disputed)
-    } else {
-        summary_hits
-    };
+    let mut summary_hits =
+        summary_keyword_search_filtered(conn, query, source_ids, tag_filter.as_ref(), TOC_SUMMARY_FETCH, qa_exclude_disputed);
     // Live sections must survive the diversity cut: fixture summaries win BM25
     // on length norm and would otherwise prune every live section.
     prefer_live_envs(conn, &mut summary_hits, query);
@@ -1412,23 +1261,9 @@ pub fn toc_search(
     if top_secs.is_empty() {
         return vec![];
     }
-    let mut leaf_vec = query_emb
-        .and_then(|emb| leaf_vector_search_filtered(conn, emb, source_ids, Some(&top_secs), top_k, qa_exclude_disputed))
-        .unwrap_or_default();
-    let mut leaf_kw = leaf_keyword_search_filtered(conn, query, source_ids, Some(&top_secs), top_k, qa_exclude_disputed);
+    let mut hits = leaf_keyword_search_filtered(conn, query, source_ids, Some(&top_secs), top_k, qa_exclude_disputed);
     // R39.8: suspect-PDF fence skip — poor summaries must not hide leaves.
-    append_suspect_flat_legs(conn, query, query_emb, source_ids, top_k, qa_exclude_disputed, &mut leaf_vec, &mut leaf_kw);
-    if leaf_vec.is_empty() && leaf_kw.is_empty() {
-        return vec![];
-    }
-    let fused = if leaf_vec.is_empty() {
-        leaf_kw
-    } else if leaf_kw.is_empty() {
-        leaf_vec
-    } else {
-        rrf_fuse_multi(vec![leaf_vec, leaf_kw], vec![1.0, 1.0])
-    };
-    let mut hits = fused;
+    append_suspect_flat_leg(conn, query, source_ids, top_k, qa_exclude_disputed, &mut hits);
     sort_hits(&mut hits);
     // Over-fetch for the downstream live-first cut in `fuse_and_rank`: a
     // tight truncate here would drop live leaves before the partition.
@@ -3603,10 +3438,7 @@ status: Some("unverified".into()), content_truncated: false,
 
     #[test]
     fn harness_vector_search_section_filter() {
-        let _guard = ENV_LOCK.lock().unwrap();
         let (_dir, conn) = harness_db();
-        // use small dim for test
-        std::env::set_var("ANCHOR_EMBED_DIM", "4");
         let sid = insert_source(&conn, "s_vec", "internal");
         let iid = insert_item(&conn, sid, "doc_vec");
         conn.execute(
@@ -3646,11 +3478,8 @@ status: Some("unverified".into()), content_truncated: false,
         let mut filter_a = HashSet::new();
         filter_a.insert(sec_a);
         let hits_a = vector_search_filtered(&conn, &query, None, Some(&filter_a), 5, true);
-        // may be via vec0 or scan; at least should contain ca and not cb
-        if !hits_a.is_empty() {
-            assert!(hits_a.iter().any(|h| h.chunk_id == ca), "filtered to sec_a should contain ca");
-            assert!(!hits_a.iter().any(|h| h.chunk_id == cb), "filtered to sec_a should not contain cb");
-        }
+        assert!(hits_a.iter().any(|h| h.chunk_id == ca), "filtered to sec_a should contain ca");
+        assert!(!hits_a.iter().any(|h| h.chunk_id == cb), "filtered to sec_a should not contain cb");
         let mut filter_b = HashSet::new();
         filter_b.insert(sec_b);
         let hits_b = vector_search_filtered(&conn, &query, None, Some(&filter_b), 5, true);
@@ -3664,7 +3493,6 @@ status: Some("unverified".into()), content_truncated: false,
         let kw_b = keyword_search_filtered(&conn, "billing", None, Some(&filter_b), 5, true);
         // billing term only in sec_a, so filtered to sec_b should be empty
         assert!(kw_b.is_empty() || kw_b.iter().all(|h| h.section_id == Some(sec_b)));
-        std::env::remove_var("ANCHOR_EMBED_DIM");
     }
 
     #[test]
@@ -3723,7 +3551,7 @@ status: Some("unverified".into()), content_truncated: false,
         // ensure FTS index populated (triggers)
         // toc_search with query "billing" should coarse to billing section and return billing leaf, not auth
         let hits = toc_search(&conn, "billing", None, None, 5, true);
-        // if summary search fails due to missing vec0, it falls back to keyword on section_summary – should still find billing summary
+        // the TOC coarse stage is keyword-only: it finds the billing section summary
         // then leaf search should return leaf_billing
         if !hits.is_empty() {
             assert!(hits.iter().any(|h| h.chunk_id == leaf_billing), "toc should return billing leaf");
@@ -3843,30 +3671,6 @@ status: Some("unverified".into()), content_truncated: false,
         let ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
         assert!(ids.contains(&md_leaf), "fenced md leaf kept: {ids:?}");
         assert!(!ids.contains(&pdf_leaf), "clean-pdf leaf stays fenced out: {ids:?}");
-    }
-
-    #[test]
-    fn vector_search_falls_through_when_vec_index_empty() {
-        // Desync simulation: the chunk carries an embedding but vec_chunks
-        // holds no rows (triggers missed it) — the scan fallback must still
-        // find it instead of reporting "no vector match".
-        let (_dir, conn) = harness_db();
-        let sid = insert_source(&conn, "s1", "internal");
-        let iid = insert_item(&conn, sid, "doc1");
-        let cid = insert_chunk(&conn, Some(iid), None, "routing config raised bed alpha");
-        // 768 dims = default ANCHOR_EMBED_DIM (no env games in parallel tests)
-        let mut v = vec![0.0f32; 768];
-        v[0] = 1.0;
-        let blob = crate::embedder::pack_single(&v);
-        conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid]).unwrap();
-        // Wipe whatever the triggers synced, then prove the desync is real
-        // (on boxes without vec0 this passes via the scan path instead).
-        let _ = conn.execute("DELETE FROM vec_chunks", []);
-        let vec_rows: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap();
-        assert_eq!(vec_rows, 0);
-        let hits = vector_search_filtered(&conn, &v, None, None, 8, false);
-        assert_eq!(hits.len(), 1, "empty vec0 must not shadow the populated scan");
-        assert!(hits[0].score > 0.99);
     }
 
     #[test]
@@ -4942,7 +4746,7 @@ status: None, content_truncated: false,
 
     #[test]
     fn leaf_scan_excludes_entity_chunks() {
-        // R33.3: the vector-scan fallback leg matches the vec0/FTS legs —
+        // R33.3: the vector-scan leg matches the FTS leg —
         // document chunks only, even when an entity row embeds identically.
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_scan", "internal");
@@ -5343,7 +5147,7 @@ status: None, content_truncated: false,
         section_ids: Option<&HashSet<i64>>,
         qa_exclude_disputed: bool,
     ) -> Vec<Hit> {
-        // Document chunks only — the scan path must match the vec0 path (R33.3).
+        // Document chunks only — the scan path must match the FTS leg (R33.3).
         let mut sql = String::from(
             "SELECT c.id, c.entity_id, COALESCE(c.item_id, e.item_id), c.content, c.source_ref, e.status, i.source_id, c.section_id, c.path \
              FROM chunks c \

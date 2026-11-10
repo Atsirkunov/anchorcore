@@ -71,7 +71,7 @@ Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro
 - `RENAME COLUMN` keeps the column's constraints: to make a `try_add_column` column nullable, add a new one, copy, drop. Migration sims must build legacy columns with their real `ensure_columns` definition.
 - One-shot backfills go in real migration SQL, never `ensure_columns` (re-runs every boot). Extend the v10-sim migration test with each migration.
 - Multi-statement writes use a manual `BEGIN IMMEDIATE`/`COMMIT` (`run_db` hands out `&Connection`; an early `?` rolls back on drop).
-- No `sqlite-vec` is linked: `vec_chunks` is a plain table and every query scans. Never recreate vec0 triggers (migration 21 removed Python-era ones); linking is R43.10.
+- No `sqlite-vec` is linked: vectors live only in `chunks.embedding` and every vector leg scans; the TOC stages are keyword-only. Migration 34 dropped `vec_chunks` and its triggers — never recreate a second vector copy; linking is R43.10 (one module: table + triggers + legs).
 - Empty-string `app_settings` rows mean unset: `non_empty()` reads `""` as `None`, `set("")` deletes. Never reintroduce `Some("")`.
 
 **Secrets and security**
@@ -93,7 +93,7 @@ Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro
 - Extractor generations (R48.18): an extractor change that alters its output bumps that format in `extract::extractor_version`; every `upsert_doc` stamps `ingested_items.extractor_gen` (migration 33, backup round-trips it), and folder sync re-extracts stale items despite a matching fingerprint — the content hash still decides.
 - Embedding inputs are `embed_input(path, content)` on all three paths; the IDF gate reads raw content — keep them split.
 - Re-chunking keeps vectors: `store_doc_chunks` copies `embedding` + `embed_fp` onto new chunks with an exact `(kind, path, content)` match (summaries via `restore_vectors`). Anything that changes what `embed_input` reads must change that key too. Clean + chunk run before `BEGIN IMMEDIATE`. `ANCHOR_EMBED_CONCURRENCY` (default 2) only helps remote providers — local Ollama is compute-bound.
-- Every chunk-vector write stamps `chunks.embed_fp` (`Embedder::sync_vec` does it); vectors are compared only within a family (`SHARED_FAMILIES` is an explicit allowlist). The backfill (startup + 15 min) is deliberately ungated; backup-import re-embed stays gated.
+- Every chunk-vector write stamps `chunks.embed_fp` (`Embedder::stamp_embed_fp` does it); vectors are compared only within a family (`SHARED_FAMILIES` is an explicit allowlist). The backfill (startup + 15 min) is deliberately ungated; backup-import re-embed stays gated.
 - PDF extraction is adaptive: the repair pass runs only when the split-word detector trips and wins only on strict improvement.
 - Job concurrency: `MAX_CONCURRENT=2`, excess queues as `pending`. At most one sync/reclassify per source — explicit POSTs get 409 with the live `job_id`, watcher/scheduler triggers coalesce. Job `total` is set by the run phase, not `finish_job`.
 - Job bodies run through `Pipeline::finish_guarded` (`jobs::guard_job` catches panics → `failed`, slot freed); a new job kind must too. Extractor panics are caught in `extract.rs` → file skipped. Take `PROMOTE_LOCK` via `promote_lock()` (poison-recovering), never `.lock().unwrap()`.

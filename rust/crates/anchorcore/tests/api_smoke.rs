@@ -62,7 +62,7 @@ async fn system_status_shape() {
 }
 
 #[tokio::test]
-async fn fts_and_vec_tables_exist_without_vec0() {
+async fn fts_table_exists_and_no_vector_copy() {
     let srv = TestServer::start().await;
     let db = srv.db();
     let fts: Option<String> = db
@@ -73,20 +73,12 @@ async fn fts_and_vec_tables_exist_without_vec0() {
         )
         .ok();
     assert_eq!(fts.as_deref(), Some("chunks_fts"));
-    // Scan-backed contract: vec_chunks is a PLAIN table (never a vec0
-    // virtual table — sqlite-vec is not linked) with chunk-sync triggers.
-    let sql: String = db
-        .query_row("SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'", [], |r| r.get(0))
-        .expect("vec_chunks table");
-    assert!(!sql.to_uppercase().contains("VIRTUAL"), "{sql}");
-    let triggers: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'vec_chunks_%'",
-            [],
-            |r| r.get(0),
-        )
-        .expect("trigger count");
-    assert_eq!(triggers, 3, "insert/delete/update sync triggers");
+    // Scan-backed contract (R50.6): vectors live only in chunks.embedding —
+    // no vec_chunks table and no triggers copying into one.
+    let vec_objects: i64 = db
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name GLOB 'vec_chunks*'", [], |r| r.get(0))
+        .expect("schema count");
+    assert_eq!(vec_objects, 0, "no second vector copy");
 }
 
 #[tokio::test]

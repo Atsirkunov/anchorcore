@@ -1,0 +1,6 @@
+-- R50.6: no sqlite-vec is linked, so `vec_chunks` was a plain table holding a
+-- second copy of every vector that nothing searched (the scan reads
+-- `chunks.embedding`). The work is in the Rust hook (`drop_vec_chunks`,
+-- db.rs): drop the vec_chunks_* triggers on chunks and the table, whatever
+-- its shape (plain, or a Python-era vec0 table migration 21 left behind).
+-- Vectors stay in `chunks.embedding`. Fresh DBs: no-op.
