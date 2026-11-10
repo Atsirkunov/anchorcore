@@ -1,6 +1,7 @@
 # AnchorCore — Architecture Overview
 
-> Stack: **Rust (Axum) · React (Vite) · SQLite (FTS5 + embedding scan)** · embeddings via Ollama or any
+> Stack: **Rust (Axum) · React (Vite) · SQLite (FTS5 + embedding scan)** · embeddings via the built-in
+> engine (candle, nomic-embed-text v1.5 — one explicit download from `huggingface.co`), Ollama or any
 > OpenAI-compatible API · answers written by your agent (`agent` mode) or by Ollama / a BYO cloud model
 > (`local` mode). One binary serves the API and the embedded UI — locally and in the one-container Team
 > image (`hosting/`). Retrieval knobs live in [guides/retrieval-tuning.md](./guides/retrieval-tuning.md);
@@ -12,7 +13,8 @@
 
 One local process is the whole product: no Docker, no required sidecars. **Local:** the `anchorcore`
 binary (`frontend/dist` embedded, SQLite + FTS5, data in `~/.anchorcore`). **Team self-hosted:** the same
-binary in one container (`/data` volume, license-gated). A future Hosted tier would swap SQLite for
+binary in one container (`/data` volume, license-gated) — single-tenant, trusted network only until
+invite-only signup + roles (R43.18) and the SPA login (R43.19) land. A future Hosted tier would swap SQLite for
 Postgres (B49, `hosted-cloud-plan.md`).
 
 **Ingest uses no chat model** (R45.18): decisions and actions are read from record structure by rules.
@@ -51,6 +53,9 @@ flowchart TB
         api --- db
         api --- secrets
         browser --- api
+        builtin["Built-in embedder<br/>nomic v1.5 (candle)"]
+        pipeline --- builtin
+        rag --- builtin
         ollama["Ollama (optional)<br/>embed + local answers"]
         api --- ollama
     end
@@ -192,7 +197,7 @@ Migrations are in `rust/crates/anchorcore/migrations/` (registered in `db.rs`).
 | Interface | Today | Later |
 |---|---|---|
 | Vector search | SQLite embedding scan | `sqlite-vec` (R43.10); pgvector for hosted |
-| Embedder | Ollama · OpenAI-compatible | built-in local engine (R45.4) |
+| Embedder | built-in local engine (R45.4, nomic v1.5 via candle) · Ollama · OpenAI-compatible | — |
 | Answers | agent (MCP/REST) · Ollama · OpenAI-compatible | MCP sampling (R45.2b) |
 | Connectors | Folder · Drive · Jira · Linear · Miro · REST | demand-driven (FigJam, Lucid, Slack…) |
 | Agent access | MCP stdio (`anchorcore mcp`) + REST skill — see [mcp.md](./mcp.md) | MCP HTTP transport (B14.2) |
