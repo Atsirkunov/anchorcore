@@ -1915,7 +1915,7 @@ fn insert_doc_chunks(
     Ok(())
 }
 
-// embed (gated) — wire embedder.embed_gated + sync_vec (P0 3.2)
+// embed (gated) — embedder.embed_gated + stamp_embed_fp (P0 3.2)
 /// One batch of chunks of `source_id` that still need a vector (ascending ids
 /// so iteration always advances, even when the IDF gate embeds nothing).
 /// `skip_marked` (untrusted embedder, R35.4) leaves override-marked items out.
@@ -1968,13 +1968,14 @@ async fn note_marked_embed_skips(data_dir: &str, source_id: i64, item_id: Option
     .await;
 }
 
-/// Write embeddings + keep the vec0 index in sync (R25.3 re-embed job).
+/// Write embeddings + their family stamps (R25.3 re-embed job).
 async fn store_embeddings(data_dir: &str, embedder: Arc<Embedder>, updates: Vec<(i64, Vec<u8>)>) -> Result<(), String> {
     run_db(data_dir, move |conn| {
         for (cid, blob) in &updates {
             conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid])
                 .map_err(|e| e.to_string())?;
-            let _ = embedder.sync_vec(conn, *cid, blob);
+            // R48.12: a vector without its family stamp is never searched.
+            embedder.stamp_embed_fp(conn, *cid, blob)?;
         }
         Ok(())
     })
@@ -2024,7 +2025,7 @@ async fn embed_chunks(ctx: &ClassifyCtx) -> Result<(), String> {
         for (cid, blob) in &updates {
             // R48.12: a vector without its family stamp is never searched — both or an error.
             conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid]).map_err(|e| e.to_string())?;
-            embedder.sync_vec(conn, *cid, blob)?;
+            embedder.stamp_embed_fp(conn, *cid, blob)?;
         }
         Ok(())
     })
@@ -2352,8 +2353,6 @@ mod tests {
         conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, solo]).unwrap();
         conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, shared]).unwrap();
         conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![keep_c, shared]).unwrap();
-        let vec_before: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
-        assert_eq!(vec_before, 1);
         let fts_before: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
         assert_eq!(fts_before, 1);
 
@@ -2374,8 +2373,6 @@ mod tests {
         assert_eq!(disputes, 0);
         let secs: i64 = conn.query_row("SELECT COUNT(*) FROM sections WHERE item_id=?1", [gone], |r| r.get(0)).unwrap();
         assert_eq!(secs, 0);
-        let vec_after: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
-        assert_eq!(vec_after, 0);
         let fts_after: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
         assert_eq!(fts_after, 0);
         let solo_left: i64 = conn.query_row("SELECT COUNT(*) FROM tags WHERE id=?1", [solo], |r| r.get(0)).unwrap();

@@ -162,7 +162,7 @@ Code constants (need a rebuild; change only with a failing test in hand):
   the eval.
 - Vector provenance (R45.5, migration 22, `embed_fp.rs`): every chunk
   vector is stamped `chunks.embed_fp = provider:model:dim` at write time
-  (`Embedder::sync_vec`, which every embed path already calls), and each
+  (`Embedder::stamp_embed_fp`, which every embed path calls), and each
   query vector records its fingerprint in `embed_state` before retrieval
   runs. The vector legs compare only stored vectors in
   the query's *family* + dim; everything else (another model, unstamped
@@ -231,10 +231,10 @@ Code constants (need a rebuild; change only with a failing test in hand):
   Perf guard: `vector_scan_perf_guard_50k` (budget 2.5 s debug / 0.5 s
   release, `ANCHOR_PERF_BUDGET_MS` overrides); re-measure with
   `cargo test -p anchorcore --lib slim_vs_legacy -- --ignored --nocapture`.
-  Cost still grows linearly with the corpus; an index is R43.10. The TOC
-  summary/leaf vector legs still go through `exec_vec_search`, which needs
-  vec0 and returns nothing without it — TOC pruning is keyword-only until
-  R43.10.
+  Cost still grows linearly with the corpus; an index is R43.10. Both TOC
+  stages (summary pruning and the fenced leaves) are keyword-only until
+  R43.10; R50.6 deleted the vec0 query path and the `vec_chunks` copy
+  (migration 34), so vectors live only in `chunks.embedding`.
 - Still open: suspect detector duplicated pending reunification (R39.13,
   P3). The cross-encoder reranker (R39.11) was closed 2026-10-26 — no model
   scores a chunk; in agent mode the agent reranks.
