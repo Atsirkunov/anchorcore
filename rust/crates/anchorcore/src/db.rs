@@ -69,6 +69,9 @@ struct UpgradePlan {
     from: usize,
     to: usize,
     backup: bool,
+    /// R50.19: a database the Python build created — the only case where an
+    /// "already exists" migration error is tolerated.
+    legacy_python: bool,
     step: u32,
     backup_file: Option<PathBuf>,
 }
@@ -84,7 +87,8 @@ impl UpgradePlan {
         // backup (if any) + one step per pending migration + finishing up
         let of = u32::from(backup) + to.saturating_sub(from) as u32 + 1;
         crate::startup::plan(of, from > 0 && to > from);
-        Ok(Self { from, to, backup, step: 0, backup_file: None })
+        let legacy_python = is_legacy_python_db(conn, from);
+        Ok(Self { from, to, backup, legacy_python, step: 0, backup_file: None })
     }
 
     fn has_upgrade_work(&self) -> bool {
@@ -360,12 +364,13 @@ fn apply_pending(conn: &mut Connection, plan: &mut UpgradePlan) -> Result<(), In
         plan.next("migrations", &format!("Migration {version}: {name}"));
         test_slow_step();
         let Err(e) = migrations.to_version(conn, version) else { continue };
-        // "already exists" is ok because Python/Alembic already created
-        // tables before the rusqlite_migration tracking existed: log, stop
-        // migrating, continue with `ensure_columns` (pre-R41.7 behaviour).
+        // R50.19: on a Python-built DB, "already exists" means Python/Alembic
+        // created the object before rusqlite_migration tracking existed: log,
+        // stop migrating, continue with `ensure_columns`. Anywhere else it is
+        // a real failure and the boot stops (R41.7).
         let msg = e.to_string();
-        if msg.contains("already exists") || msg.contains("duplicate column") {
-            tracing::warn!("migration ignored (idempotent rerun on Python DB): {}", msg);
+        if plan.legacy_python && (msg.contains("already exists") || msg.contains("duplicate column")) {
+            tracing::warn!("migration {version} ignored (idempotent rerun on Python DB): {}", msg);
             return Ok(());
         }
         return Err(InitFailure::new(format!("migration {version} ({name}) failed: {msg}"), migration_data_state(plan, version)));
@@ -389,6 +394,14 @@ fn migration_data_state(plan: &UpgradePlan, failed: usize) -> String {
     }
     s.push_str(" Restarting AnchorCore retries from this step.");
     s
+}
+
+/// R50.19: the Python build's schema is recognisable before any migration
+/// runs — `user_version` 0 with its tables already present — and afterwards
+/// by its `alembic_version` table, which this build never creates or drops
+/// (so a Python DB stopped by a tolerated error stays tolerated next boot).
+fn is_legacy_python_db(conn: &Connection, user_version: usize) -> bool {
+    table_exists(conn, "alembic_version") || (user_version == 0 && table_exists(conn, "sources"))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
@@ -752,6 +765,63 @@ mod tests {
     fn migrate_all(conn: &mut Connection) {
         let mut plan = UpgradePlan::for_db(conn).unwrap();
         run_migrations(conn, &mut plan).unwrap();
+    }
+
+    /// A fully migrated DB rewound to `version`: migration 14's
+    /// `ADD COLUMN uid` then fails with "duplicate column name".
+    fn rewound_db(dir: &Path, version: i64) -> Connection {
+        let path = dir.join("rewound.db");
+        drop(init_db(&path).unwrap());
+        let conn = open_db(&path).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        conn
+    }
+
+    fn user_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn modern_db_fails_boot_on_already_exists() {
+        // R50.19: mid-chain (13 runs, 14 hits "duplicate column") on a DB
+        // this build created stops the boot at the last good version.
+        let dir = tempdir().unwrap();
+        let mut conn = rewound_db(dir.path(), 12);
+        let mut plan = UpgradePlan::for_db(&conn).unwrap();
+        assert!(!plan.legacy_python);
+        let err = run_migrations(&mut conn, &mut plan).unwrap_err();
+        assert!(err.error.contains("migration 14") && err.error.contains("duplicate column"), "{}", err.error);
+        assert!(err.data_state.contains("schema version 13"), "{}", err.data_state);
+        assert_eq!(user_version(&conn), 13, "migration 13 kept, 14 rolled back");
+    }
+
+    #[test]
+    fn python_db_tolerates_already_exists() {
+        // R50.19: user_version 0 with the legacy tables present (a Python
+        // build's DB): the same error is tolerated and the boot goes on.
+        let dir = tempdir().unwrap();
+        let mut conn = rewound_db(dir.path(), 0);
+        let mut plan = UpgradePlan::for_db(&conn).unwrap();
+        assert!(plan.legacy_python);
+        run_migrations(&mut conn, &mut plan).unwrap();
+        assert_eq!(user_version(&conn), 13, "stops before the tolerated step");
+        finish_init(&conn).unwrap();
+        // Next boot: user_version is no longer 0, the alembic marker keeps it legacy.
+        conn.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)", []).unwrap();
+        let mut plan = UpgradePlan::for_db(&conn).unwrap();
+        assert!(plan.legacy_python);
+        run_migrations(&mut conn, &mut plan).unwrap();
+        // Without the marker a DB at 13 is a modern one: the error fails the boot.
+        conn.execute("DROP TABLE alembic_version", []).unwrap();
+        let mut plan = UpgradePlan::for_db(&conn).unwrap();
+        assert!(!plan.legacy_python);
+        assert!(run_migrations(&mut conn, &mut plan).is_err());
+    }
+
+    #[test]
+    fn fresh_db_is_not_legacy() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!is_legacy_python_db(&conn, 0));
     }
 
     #[test]
