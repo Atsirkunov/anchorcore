@@ -1292,14 +1292,38 @@ fn apply_source(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// R50.8: an item is unique per `(source_id, external_id)`. An archive item
+/// whose uid is new but whose document already exists in that source (a
+/// re-created local row, or a duplicate inside an archive taken before
+/// migration 35) is the same document: it merges into that row, and its
+/// children attach there, instead of failing the import on the key.
+fn item_by_natural_key(ctx: &ImportCtx, source_id: i64, external_id: &str) -> Result<Option<i64>, String> {
+    use rusqlite::OptionalExtension;
+    ctx.conn
+        .query_row(
+            "SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = ?2",
+            rusqlite::params![source_id, external_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 fn apply_item(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let source_id = ctx.require("sources", &str_field(rec, "source_uid"), "source")?;
-    let existing = ctx.lookup("ingested_items", &uid)?;
+    let existing = match ctx.lookup("ingested_items", &uid)? {
+        Some(id) => Some(id),
+        None => item_by_natural_key(ctx, source_id, &str_field(rec, "external_id"))?,
+    };
     let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM ingested_items WHERE id=?1", id));
     let stamp = opt_str_field(rec, "updated_at").or_else(|| opt_str_field(rec, "created_at"));
     let action = decide(existing.is_some(), stamp.as_deref(), existing_stamp.as_deref());
     ctx.record("item", &uid, action);
+    if let Some(id) = existing {
+        // A natural-key match keeps its local uid: children name the archive's.
+        ctx.remember("ingested_items", &uid, id);
+    }
     if !ctx.write || action == Action::Skip {
         return Ok(());
     }
@@ -3216,6 +3240,26 @@ mod tests {
             .conflicts
             .iter()
             .any(|c| c["type"] == "entity" && c["action"] == "kept-local"));
+    }
+
+    #[test]
+    fn import_merges_an_item_by_source_and_external_id() {
+        // R50.8: a local row for the same document under another uid (re-created
+        // since the export) is the same item: the import merges into it instead
+        // of failing on the (source_id, external_id) key.
+        let _env = EnvGuard::file_only();
+        let src = tempdir().unwrap();
+        seed(src.path());
+        let archive = exported(src.path(), ExportOptions::default());
+        let dst = tempdir().unwrap();
+        import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
+        let conn = db(dst.path());
+        conn.execute("UPDATE ingested_items SET uid = 'recreated-locally'", []).unwrap();
+        import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT COUNT(*) FROM ingested_items"), 1);
+        assert_eq!(one::<String>(&conn, "SELECT external_id FROM ingested_items"), "payments.md");
+        let orphans = one::<i64>(&conn, "SELECT COUNT(*) FROM chunks WHERE item_id NOT IN (SELECT id FROM ingested_items)");
+        assert_eq!(orphans, 0);
     }
 
     #[test]

@@ -522,6 +522,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/33_extractor_gen.sql"), None, "adding extractor generations"),
     // R50.6: drop the unused second vector copy (vectors stay in chunks.embedding)
     (include_str!("../migrations/34_drop_vec_chunks.sql"), Some(drop_vec_chunks), "removing an unused copy of the vectors"),
+    // R50.8: one item per (source, external id): duplicates removed, key enforced
+    (include_str!("../migrations/35_item_natural_key.sql"), None, "removing duplicate documents"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -863,6 +865,58 @@ mod tests {
         stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
     }
 
+    /// R50.8 setup: two copies of `dup.md` in one source, each with a chunk
+    /// and a section. The newer copy has the lower id, so migration 35 must
+    /// choose by recency, not by id.
+    fn seed_duplicate_items(conn: &Connection, sid: i64) {
+        // A real v10 DB predates the key.
+        conn.execute("DROP INDEX ux_ingested_items_source_external", []).unwrap();
+        for (hash, stamp) in [("keep", "2026-01-02 00:00:00"), ("lose", "2026-01-01 00:00:00")] {
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, external_id, content_hash, updated_at) VALUES (?1,'dup.md',?2,?3)",
+                rusqlite::params![sid, hash, stamp],
+            )
+            .unwrap();
+            let iid = conn.last_insert_rowid();
+            conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1, ?2)", rusqlite::params![iid, format!("dup chunk {hash}")])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO sections (item_id, level, title, path, created_at) VALUES (?1, 1, ?2, ?2, datetime('now'))",
+                rusqlite::params![iid, format!("dup section {hash}")],
+            )
+            .unwrap();
+        }
+    }
+
+    /// R50.8 (migration 35): one `dup.md` survives with its children, the
+    /// loser's children cascade away, empty external ids are kept apart,
+    /// and the key is enforced (and serves source deletes).
+    fn assert_duplicate_items_resolved(conn: &Connection) {
+        let kept: Vec<String> = conn
+            .prepare("SELECT content_hash FROM ingested_items WHERE external_id = 'dup.md'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(kept, vec!["keep".to_string()], "the most recent copy survives");
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk keep'"), 1, "the survivor keeps its chunk");
+        assert_eq!(count("SELECT COUNT(*) FROM sections WHERE title = 'dup section keep'"), 1, "the survivor keeps its section");
+        assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk lose'"), 0, "the loser's chunk cascades");
+        assert_eq!(count("SELECT COUNT(*) FROM sections WHERE title = 'dup section lose'"), 0, "the loser's section cascades");
+        assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE item_id NOT IN (SELECT id FROM ingested_items)"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM ingested_items WHERE content_hash IN ('h','r')"), 2, "empty external ids are not merged");
+        assert_eq!(count("SELECT COUNT(*) FROM ingested_items WHERE external_id LIKE '#legacy-item-%'"), 1);
+        let sid: i64 = conn.query_row("SELECT source_id FROM ingested_items WHERE external_id = 'dup.md'", [], |r| r.get(0)).unwrap();
+        let dup = conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'dup.md','again')", [sid]);
+        assert!(dup.is_err(), "the unique key rejects a second copy");
+        let plan: String = conn
+            .query_row("EXPLAIN QUERY PLAN SELECT id FROM ingested_items WHERE source_id = 1", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("ux_ingested_items_source_external"), "source lookups use the key: {plan}");
+    }
+
     #[test]
     fn migrate_pending_with_vec_triggers_and_no_vec0() {
         // Live-DB repro: schema at v10 + vec0 triggers (created by a vec0-capable
@@ -884,6 +938,7 @@ mod tests {
             conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
             let sid = conn.last_insert_rowid();
             conn.execute("INSERT INTO ingested_items (source_id, content_hash) VALUES (?1,'h')", [sid]).unwrap();
+            seed_duplicate_items(&conn, sid);
             // A real v10 DB predates R25.1 — drop the uid columns/indexes so
             // migration 14 has real work to do (re-running it on a DB that
             // already has them hits "duplicate column name" by design).
@@ -998,7 +1053,8 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 34);
+        assert_eq!(v, 35);
+        assert_duplicate_items_resolved(&conn);
         // R41.10 (migration 31): per-item chunk lookups are indexed.
         // R41.8 (migration 32, also run by the 27 hook): entity cascades are.
         for (table, index) in [
@@ -1174,7 +1230,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 34);
+        assert_eq!(v, 35);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
