@@ -3,7 +3,8 @@
 > Shipped in 1.0.12. **TL;DR:** documents are section-aware now. Headings
 > (`§434`, `4.2.1`, `Article 12`, ALL-CAPS) become a saved sections tree;
 > each section gets a summary plus topic tags. Search goes coarse-to-fine —
-> tags, then summaries, then passages — instead of scanning all 150k chunks.
+> tags, then summaries, then passages — to rank the best sections first,
+> while a flat recall floor over every passage still runs alongside it.
 > The UI shows a `Art 12 › 12.3` breadcrumb plus tag chips on every citation.
 
 ## 1. Why
@@ -62,14 +63,24 @@ The TOC vector steps need the `sqlite-vec` index, which is not linked yet
 on keywords, and vectors reach the answer through the flat legs (the
 R43.9 slim scan; see `retrieval-tuning.md`).
 
-If the TOC pass comes back empty, retrieval falls back to the flat hybrid
-search. Context expansion reads same-section siblings instead of ±1
+The TOC pass narrows ranking, not recall: the flat hybrid legs (vector +
+keyword over every leaf chunk in scope) always run as a recall floor and are
+RRF-fused under the TOC list (TOC at 1.0, floor legs at 0.5 — R39.12,
+`toc_fusion_lists` in `retrieval.rs`), with reserved slots for floor keyword
+hits the fusion would lock out (R39.2). So a passage outside the top
+sections can still be cited. If the TOC pass comes back empty, the flat
+legs alone are fused. Context expansion reads same-section siblings instead of ±1
 neighbors. What happens after the legs (fusion, slots, gates) is in
 [retrieval-tuning.md](./retrieval-tuning.md).
 
-Benchmarks: hierarchical search ~7ms vs ~40ms flat on a 30k-chunk probe
-(5.6×); projected ~7ms vs ~200ms at 150k chunks (28×) — meets the
-`p50 <50ms` bar.
+Benchmarks: the only current measurement is the flat vector leg after the
+R43.9 slim scan — 88 ms unscoped and 70 ms scoped to one source on a
+50k-chunk × 768-d corpus (release build, M-series Mac, best of 3; was 340
+and 201 ms). Because the flat floor always runs, that scan bounds search
+latency today. The earlier "~7 ms at 30k chunks" figure came from a
+Python-era vec0 probe and no longer describes this build; TOC-path timings
+and larger libraries are projected, not yet measured (they wait on
+sqlite-vec, R43.10).
 
 ## 5. API
 
