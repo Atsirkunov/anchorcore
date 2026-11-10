@@ -120,7 +120,10 @@ Semantics:
 - **merge** matches records by uid. An existing record is updated only when the
   incoming `updated_at`/`created_at` is newer (lexicographic timestamp LWW;
   Phase B replaces this with a hybrid logical clock) — otherwise the local copy
-  wins and the record is reported as a conflict.
+  wins and the record is reported as a conflict. Items are also unique per
+  source + `external_id` (R50.8): an item whose uid is new but whose document
+  already exists in that source merges into the existing row under the same
+  rule, and its children attach there.
 - **replace** needs the typed confirmation, takes an automatic safety backup
   (`exports/safety-backup-*.anchorcore-backup`, which the sweep never deletes),
   then deletes all data records inside the same transaction. Settings, ops data
