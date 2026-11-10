@@ -462,6 +462,34 @@ fn drop_vec_chunks(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResult
     Ok(())
 }
 
+/// R50.18 hook for migration 36: score every existing PDF row from its
+/// stored text, so no row keeps the column default unscored. The `LIKE`
+/// pre-filter only bounds the scan (SQLite's `LIKE` is ASCII
+/// case-insensitive — a superset of `is_pdf_filename`); the verdict
+/// decides. Rows stream one at a time: a large library never holds every
+/// PDF text in memory.
+fn backfill_pdf_suspect(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResult {
+    let mut suspects: Vec<i64> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, COALESCE(title, ''), COALESCE(external_id, ''), COALESCE(text, '') FROM ingested_items \
+             WHERE title LIKE '%.pdf' OR external_id LIKE '%.pdf'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (title, external_id, text): (String, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            if crate::extract::pdf_suspect_verdict(&title, &external_id, &text) {
+                suspects.push(r.get(0)?);
+            }
+        }
+    }
+    let mut update = tx.prepare("UPDATE ingested_items SET pdf_suspect = 1 WHERE id = ?1")?;
+    for id in suspects {
+        update.execute([id])?;
+    }
+    Ok(())
+}
+
 /// A migration hook (runs inside the migration's transaction).
 type Hook = fn(&rusqlite::Transaction) -> rusqlite_migration::HookResult;
 
@@ -537,6 +565,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/34_drop_vec_chunks.sql"), Some(drop_vec_chunks), "removing an unused copy of the vectors"),
     // R50.8: one item per (source, external id): duplicates removed, key enforced
     (include_str!("../migrations/35_item_natural_key.sql"), None, "removing duplicate documents"),
+    // R50.18: stored PDF-suspect verdict; the hook scores existing rows
+    (include_str!("../migrations/36_pdf_suspect.sql"), Some(backfill_pdf_suspect), "checking PDF text quality (reads each PDF once)"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -958,6 +988,38 @@ mod tests {
         }
     }
 
+    /// R50.18 setup: a pre-36 DB has no verdict column; one shredded PDF, one
+    /// clean PDF and one shredded non-PDF wait for migration 36's hook.
+    fn seed_unscored_pdfs(conn: &Connection, sid: i64) {
+        let shredded = "Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons";
+        for (ext, text) in [("shredded.PDF", shredded), ("clean.pdf", "Cancellations and notifications for processing."), ("shredded.md", shredded)] {
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,?2,?2,?3,'pdf')",
+                rusqlite::params![sid, ext, text],
+            )
+            .unwrap();
+        }
+        conn.execute("DROP INDEX ix_ingested_items_pdf_suspect", []).unwrap();
+        conn.execute("ALTER TABLE ingested_items DROP COLUMN pdf_suspect", []).unwrap();
+    }
+
+    /// R50.18 (migration 36): existing rows are scored from stored text —
+    /// only the shredded PDF reads suspect, and the lookup has its index.
+    fn assert_pdfs_scored(conn: &Connection) {
+        let suspects: Vec<String> = conn
+            .prepare("SELECT external_id FROM ingested_items WHERE pdf_suspect = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(suspects, vec!["shredded.PDF".to_string()], "migration 36 scores existing PDFs from their text");
+        let idx: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_ingested_items_pdf_suspect'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(idx, 1);
+    }
+
     /// R50.8 (migration 35): one `dup.md` survives with its children, the
     /// loser's children cascade away, empty external ids are kept apart,
     /// and the key is enforced (and serves source deletes).
@@ -1009,6 +1071,10 @@ mod tests {
             let sid = conn.last_insert_rowid();
             conn.execute("INSERT INTO ingested_items (source_id, content_hash) VALUES (?1,'h')", [sid]).unwrap();
             seed_duplicate_items(&conn, sid);
+            // A real v10 DB also predates R50.18 — drop the verdict column
+            // so migration 36 has real work to do, with one shredded and one
+            // clean PDF for its hook to score from stored text.
+            seed_unscored_pdfs(&conn, sid);
             // A real v10 DB predates R25.1 — drop the uid columns/indexes so
             // migration 14 has real work to do (re-running it on a DB that
             // already has them hits "duplicate column name" by design).
@@ -1123,8 +1189,9 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 35);
+        assert_eq!(v, 36);
         assert_duplicate_items_resolved(&conn);
+        assert_pdfs_scored(&conn);
         // R41.10 (migration 31): per-item chunk lookups are indexed.
         // R41.8 (migration 32, also run by the 27 hook): entity cascades are.
         for (table, index) in [
@@ -1297,10 +1364,13 @@ mod tests {
         conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'v', x'0000803f')", [item]).unwrap();
         let copies: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap();
         assert_eq!(copies, 1, "setup: the trigger copied the vector");
+        // A real v33 DB predates migration 36's column too.
+        conn.execute("DROP INDEX ix_ingested_items_pdf_suspect", []).unwrap();
+        conn.execute("ALTER TABLE ingested_items DROP COLUMN pdf_suspect", []).unwrap();
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 35);
+        assert_eq!(v, 36);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();

@@ -959,6 +959,9 @@ impl Pipeline {
 
     async fn upsert_doc(&self, data_dir: &str, source_id: i64, doc: &IngestionDoc, fp: Option<(u64, u64)>) -> Result<bool, String> {
         let digest = content_hash(&doc.text);
+        // R50.18: the PDF-suspect verdict is scored once, here, from the text
+        // being stored; retrieval and the item flag read the column.
+        let suspect = crate::extract::pdf_suspect_verdict(&doc.title, &doc.external_id, &doc.text);
         let doc = doc.clone();
         run_db(data_dir, move |conn| {
             let existing: Option<(i64, String, Option<String>, Option<String>)> = conn.query_row("SELECT id, content_hash, text, processed_hash FROM ingested_items WHERE source_id=?1 AND external_id=?2", rusqlite::params![source_id, doc.external_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok();
@@ -980,10 +983,10 @@ impl Pipeline {
                     stamp_extractor_gen(conn, id, &doc.external_id)?;
                     return Ok(false);
                 }
-                conn.execute("UPDATE ingested_items SET content_hash=?1, title=?2, author=?3, text=?4, extractor_gen=?5, stale=0 WHERE id=?6", rusqlite::params![digest, doc.title, doc.author, doc.text, crate::extract::extractor_version(&doc.external_id), id]).map_err(|e| e.to_string())?;
+                conn.execute("UPDATE ingested_items SET content_hash=?1, title=?2, author=?3, text=?4, extractor_gen=?5, pdf_suspect=?6, stale=0 WHERE id=?7", rusqlite::params![digest, doc.title, doc.author, doc.text, crate::extract::extractor_version(&doc.external_id), suspect, id]).map_err(|e| e.to_string())?;
                 Ok(true)
             } else {
-                conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, extractor_gen, stale, created_at, uid) VALUES (?1,?2,?3,?4,?5,?6,?7, 0, datetime('now'),?8)", rusqlite::params![source_id, doc.external_id, doc.title, doc.text, digest, doc.author, crate::extract::extractor_version(&doc.external_id), crate::db::new_uid()]).map_err(|e| e.to_string())?;
+                conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, extractor_gen, pdf_suspect, stale, created_at, uid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8, 0, datetime('now'),?9)", rusqlite::params![source_id, doc.external_id, doc.title, doc.text, digest, doc.author, crate::extract::extractor_version(&doc.external_id), suspect, crate::db::new_uid()]).map_err(|e| e.to_string())?;
                 Ok(true)
             }
         }).await
@@ -3014,6 +3017,40 @@ mod tests {
         drop(conn);
         let (items, _, _, unchanged, _) = run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         assert_eq!((items, unchanged), (0, 2));
+    }
+
+    /// R50.18: `upsert_doc` stores the PDF-suspect verdict with the text —
+    /// on insert, and again when the text changes (a fixed PDF clears it).
+    /// Shredded text on a non-PDF never scores.
+    #[tokio::test]
+    async fn upsert_doc_stores_the_pdf_suspect_verdict() {
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let (settings, sid) = seed_folder_source(&data_dir, folder_tmp.path());
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let pipe = Pipeline::new_for_test(classifier, embedder, settings, data_dir.clone());
+        let shredded = "Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons";
+        let doc = |ext: &str, text: &str| IngestionDoc {
+            external_id: ext.to_string(),
+            title: ext.to_string(),
+            text: text.to_string(),
+            author: String::new(),
+            updated_at: None,
+            source_ref: ext.to_string(),
+            package: None,
+        };
+        let verdict = |ext: &str| -> i64 {
+            let conn = crate::db::init_db(&crate::db::resolve_db_path(&data_dir)).unwrap();
+            conn.query_row("SELECT pdf_suspect FROM ingested_items WHERE external_id = ?1", [ext], |r| r.get(0)).unwrap()
+        };
+        assert!(pipe.upsert_doc(&data_dir, sid, &doc("r.pdf", shredded), None).await.unwrap());
+        assert!(pipe.upsert_doc(&data_dir, sid, &doc("n.md", shredded), None).await.unwrap());
+        assert_eq!(verdict("r.pdf"), 1, "a shredded PDF is stored suspect");
+        assert_eq!(verdict("n.md"), 0, "non-PDF text never scores");
+        assert!(pipe.upsert_doc(&data_dir, sid, &doc("r.pdf", "Cancellations and notifications for processing."), None).await.unwrap());
+        assert_eq!(verdict("r.pdf"), 0, "a text update re-scores the item");
     }
 
     #[tokio::test]

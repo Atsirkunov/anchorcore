@@ -701,6 +701,15 @@ pub fn pdf_spacing_suspect(text: &str) -> bool {
     pdf_trips_detector(splits, tokens)
 }
 
+/// R50.18: the stored item verdict (`ingested_items.pdf_suspect`) — a PDF
+/// row (by title or external id) whose stored text trips the spacing check.
+/// Computed wherever item text is written (sync `upsert_doc`, backup import
+/// without the field, migration 36 for existing rows); retrieval and the
+/// item flag read the column instead of re-scanning text per request.
+pub fn pdf_suspect_verdict(title: &str, external_id: &str, text: &str) -> bool {
+    (is_pdf_filename(title) || is_pdf_filename(external_id)) && pdf_spacing_suspect(text)
+}
+
 /// Warn only when the repair strictly improved the text — ties are foreign
 /// text or typos tripping the detector, not extractable damage.
 fn log_pdf_note(note: &PdfQualityNote) {

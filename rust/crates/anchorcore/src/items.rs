@@ -168,24 +168,26 @@ fn item_json(id: i64, source_id: i64, title: String, path: String, text: String,
 }
 
 /// R36.10 item-level PDF quality flag: `suspect` when the stored text trips
-/// the spacing detector right now (current state wins — a repair that left
-/// damage still reads damaged), `repaired` when a split-word repair event
-/// matches this file and the text is clean, else null. Derived at read
-/// time — no migration, retroactive to rows synced before this change.
+/// the spacing detector (current state wins — a repair that left damage
+/// still reads damaged), `repaired` when a split-word repair event matches
+/// this file and the text is clean, else null. R50.18: `suspect` is the
+/// verdict stored with the text (`ingested_items.pdf_suspect`, scored at
+/// ingest and by migration 36 for older rows) — never a per-read text scan.
 fn pdf_quality_for(
     conn: &rusqlite::Connection,
     source_id: i64,
     title: &str,
     external_id: &str,
-    text: &str,
+    suspect: bool,
 ) -> Option<String> {
     if !item_is_pdf(title, external_id) {
         return None;
     }
-    if crate::extract::pdf_spacing_suspect(text) {
+    if suspect {
         return Some("suspect".to_string());
     }
-    if repair_hit(&folder_roots(conn), &repair_details_by_source(conn, &[source_id]), source_id, external_id) {
+    let roots = canonical_folder_roots(conn, &[source_id]);
+    if repair_hit(&roots, &repair_details_by_source(conn, &[source_id]), source_id, external_id) {
         return Some("repaired".to_string());
     }
     None
@@ -227,7 +229,8 @@ fn repair_details_by_source(
 /// absolute extraction path, matched exactly against the owning folder root
 /// joined with the external id (slash-normalized, so Windows `\` labels
 /// match; a moved root degrades to no match, never to a wrong file's flag).
-/// `root` must already be canonicalized (see `repair_hit`) — the label is.
+/// `root` must already be canonicalized (see `canonical_folder_roots`) —
+/// the label is.
 fn repair_matches(detail: &str, root: &str, external_id: &str) -> bool {
     let label = match detail.split_once(": split-word suspects ") {
         Some((label, _)) => label,
@@ -236,25 +239,33 @@ fn repair_matches(detail: &str, root: &str, external_id: &str) -> bool {
     slash_norm(label) == slash_norm(&format!("{root}/{external_id}"))
 }
 
+/// `roots` come from `canonical_folder_roots` (one `canonicalize` per
+/// source, not per row).
 fn repair_hit(
     roots: &std::collections::HashMap<i64, String>,
     events: &std::collections::HashMap<i64, Vec<String>>,
     source_id: i64,
     external_id: &str,
 ) -> bool {
-    let root = match roots.get(&source_id) {
-        Some(r) => r,
-        None => return false,
+    let (Some(root), Some(details)) = (roots.get(&source_id), events.get(&source_id)) else {
+        return false;
     };
-    let details = match events.get(&source_id) {
-        Some(d) => d,
-        None => return false,
-    };
-    // The connector canonicalizes its root (`folder.rs`), so event labels
-    // are canonical while the stored config may hold a symlinked form
-    // (`/tmp` → `/private/tmp` on macOS). Canonicalize to compare.
-    let canon = std::fs::canonicalize(root).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| root.clone());
-    details.iter().any(|d| repair_matches(d, &canon, external_id))
+    details.iter().any(|d| repair_matches(d, root, external_id))
+}
+
+/// Folder roots of `source_ids`, canonicalized once each. The connector
+/// canonicalizes its root (`folder.rs`), so event labels are canonical while
+/// the stored config may hold a symlinked form (`/tmp` → `/private/tmp` on
+/// macOS). A root that no longer resolves keeps its stored form.
+fn canonical_folder_roots(conn: &rusqlite::Connection, source_ids: &[i64]) -> std::collections::HashMap<i64, String> {
+    folder_roots(conn)
+        .into_iter()
+        .filter(|(sid, _)| source_ids.contains(sid))
+        .map(|(sid, root)| {
+            let canon = std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root);
+            (sid, canon)
+        })
+        .collect()
 }
 
 pub(crate) fn escape_like(s: &str) -> String {
@@ -472,7 +483,7 @@ fn run_list_query(
         )
         .unwrap_or(0);
     let sql = format!(
-        "SELECT id, source_id, title, external_id, sensitive_override, is_glossary FROM ingested_items {} ORDER BY external_id, id LIMIT ? OFFSET ?",
+        "SELECT id, source_id, title, external_id, sensitive_override, is_glossary, pdf_suspect FROM ingested_items {} ORDER BY external_id, id LIMIT ? OFFSET ?",
         filter
     );
     params.push(rusqlite::types::Value::Integer(limit));
@@ -490,17 +501,17 @@ fn run_list_query(
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<i64>>(4)?.is_some_and(|v| v == 1).then_some(true),
                 r.get::<_, i64>(5)? != 0,
+                r.get::<_, i64>(6)? != 0,
             ))
         })
         .map(|m| m.filter_map(|r| r.ok()).collect())
         .unwrap_or_default();
-    // R36.10: listing rows carry the PDF flag; texts load in one batched
-    // query over the page's PDF rows only (metadata listing stays byte-free
-    // for everything else).
+    // R36.10: listing rows carry the PDF flag (R50.18: from the stored
+    // verdict — the listing never loads item text).
     let flags = pdf_flags_for_page(conn, &tuples);
     let rows = tuples
         .into_iter()
-        .map(|(id, sid, title, path, sensitive_override, is_glossary)| {
+        .map(|(id, sid, title, path, sensitive_override, is_glossary, _)| {
             json!({
                 "id": id,
                 "source_id": sid,
@@ -515,60 +526,41 @@ fn run_list_query(
     (rows, total)
 }
 
-/// Listing-page flags in three batched queries (texts, roots, repair
-/// events) over the page's PDF rows only. Same precedence as the detail
-/// view: current-state `suspect` wins over a historical `repaired`.
-/// Listing row: id, source_id, title, path, sensitive_override, is_glossary.
-type ListRow = (i64, i64, String, String, Option<bool>, bool);
+/// Listing-page flags over the page's PDF rows only: the stored verdict,
+/// then (for clean rows) repair events and folder roots — one query each,
+/// one `canonicalize` per source. Same precedence as the detail view:
+/// current-state `suspect` wins over a historical `repaired`.
+/// Listing row: id, source_id, title, path, sensitive_override, is_glossary,
+/// pdf_suspect.
+type ListRow = (i64, i64, String, String, Option<bool>, bool, bool);
 
 fn pdf_flags_for_page(
     conn: &rusqlite::Connection,
     rows: &[ListRow],
 ) -> std::collections::HashMap<i64, String> {
     let mut out: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    let pdfs: Vec<(i64, i64, String)> = rows
-        .iter()
-        .filter(|(_, _, title, path, _, _)| item_is_pdf(title, path))
-        .map(|(id, sid, _, path, _, _)| (*id, *sid, path.clone()))
-        .collect();
-    if pdfs.is_empty() {
-        return out;
-    }
-    let ids: Vec<i64> = pdfs.iter().map(|(id, _, _)| *id).collect();
-    let texts = pdf_texts_for(conn, &ids);
-    let mut sids: Vec<i64> = pdfs.iter().map(|(_, sid, _)| *sid).collect();
-    sids.sort();
-    sids.dedup();
-    let roots = folder_roots(conn);
-    let events = repair_details_by_source(conn, &sids);
-    for (id, sid, path) in &pdfs {
-        if texts.get(id).is_some_and(|t| crate::extract::pdf_spacing_suspect(t)) {
+    let mut clean: Vec<(i64, i64, &str)> = Vec::new();
+    for (id, sid, title, path, _, _, suspect) in rows {
+        if !item_is_pdf(title, path) {
+            continue;
+        }
+        if *suspect {
             out.insert(*id, "suspect".to_string());
-        } else if repair_hit(&roots, &events, *sid, path) {
-            out.insert(*id, "repaired".to_string());
+        } else {
+            clean.push((*id, *sid, path.as_str()));
         }
     }
-    out
-}
-
-fn pdf_texts_for(conn: &rusqlite::Connection, ids: &[i64]) -> std::collections::HashMap<i64, String> {
-    let mut out: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
-    if ids.is_empty() {
+    if clean.is_empty() {
         return out;
     }
-    let sql = format!(
-        "SELECT id, text FROM ingested_items WHERE id IN ({})",
-        crate::common::placeholders(ids.len())
-    );
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(_) => return out,
-    };
-    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
-    }) {
-        for (id, text) in rows.flatten() {
-            out.insert(id, text);
+    let mut sids: Vec<i64> = clean.iter().map(|(_, sid, _)| *sid).collect();
+    sids.sort();
+    sids.dedup();
+    let roots = canonical_folder_roots(conn, &sids);
+    let events = repair_details_by_source(conn, &sids);
+    for (id, sid, path) in clean {
+        if repair_hit(&roots, &events, sid, path) {
+            out.insert(id, "repaired".to_string());
         }
     }
     out
@@ -594,9 +586,9 @@ pub async fn list_handler(
 }
 
 fn fetch_item(conn: &rusqlite::Connection, item_id: i64) -> Option<Value> {
-    let row: Option<(i64, i64, String, String, String, bool)> = conn
+    let row: Option<(i64, i64, String, String, String, bool, bool)> = conn
         .query_row(
-            "SELECT id, source_id, title, external_id, text, sensitive_override FROM ingested_items WHERE id = ?1",
+            "SELECT id, source_id, title, external_id, text, sensitive_override, pdf_suspect FROM ingested_items WHERE id = ?1",
             [item_id],
             |r| {
                 Ok((
@@ -606,6 +598,7 @@ fn fetch_item(conn: &rusqlite::Connection, item_id: i64) -> Option<Value> {
                     r.get(3)?,
                     r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                     crate::common::gate_marked(r, 5),
+                    r.get::<_, i64>(6)? != 0,
                 ))
             },
         )
@@ -613,8 +606,8 @@ fn fetch_item(conn: &rusqlite::Connection, item_id: i64) -> Option<Value> {
     let is_glossary: bool = conn
         .query_row("SELECT is_glossary FROM ingested_items WHERE id = ?1", [item_id], |r| r.get(0))
         .unwrap_or(false);
-    row.map(|(id, sid, title, path, text, marked)| {
-        let pdf_quality = pdf_quality_for(conn, sid, &title, &path, &text);
+    row.map(|(id, sid, title, path, text, marked, suspect)| {
+        let pdf_quality = pdf_quality_for(conn, sid, &title, &path, suspect);
         let mut v = item_json(id, sid, title, path, text, marked.then_some(true), pdf_quality);
         v["is_glossary"] = json!(is_glossary);
         // R46.9: the item's images (embeds + its own file), bytes via /media.
@@ -837,7 +830,31 @@ mod tests {
         )
         .unwrap();
         let md = conn.last_insert_rowid();
+        // R50.18: the verdict as `upsert_doc` stores it.
+        let mut stmt = conn.prepare("SELECT id, title, external_id, text FROM ingested_items").unwrap();
+        let rows: Vec<(i64, String, String, String)> =
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
+        drop(stmt);
+        for (id, title, ext, text) in rows {
+            let verdict = crate::extract::pdf_suspect_verdict(&title, &ext, &text);
+            conn.execute("UPDATE ingested_items SET pdf_suspect = ?1 WHERE id = ?2", rusqlite::params![verdict, id]).unwrap();
+        }
         (dir, conn, bad, good, md)
+    }
+
+    #[test]
+    fn pdf_quality_reads_the_stored_verdict() {
+        // R50.18: listing and detail read `pdf_suspect`, never the text —
+        // flip the stored verdicts and both surfaces follow.
+        let (_dir, conn, bad, good, _md) = seed_pdf_db();
+        conn.execute("UPDATE ingested_items SET pdf_suspect = (id = ?1) WHERE id IN (?1, ?2)", [good, bad]).unwrap();
+        let quality = |v: &Value| v.get("pdf_quality").and_then(|q| q.as_str()).map(|s| s.to_string());
+        assert_eq!(quality(&fetch_item(&conn, good).unwrap()).as_deref(), Some("suspect"));
+        assert_eq!(quality(&fetch_item(&conn, bad).unwrap()), None);
+        let (items, _) = list_items(&conn, None, None, 100, 0);
+        let listed = |id: i64| items.iter().find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id)).and_then(quality);
+        assert_eq!(listed(good).as_deref(), Some("suspect"));
+        assert_eq!(listed(bad), None);
     }
 
     #[test]

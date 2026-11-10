@@ -585,6 +585,13 @@ fn hits_from_ranks(
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    // R50.18: unfenced leaf keyword runs on this thread (the flat keyword
+    // leg) — tests assert one per `orchestrate_fusion` call.
+    static FLAT_KW_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Single FTS implementation for every scope. Source/section filters are
 /// pushed into the SQL so `LIMIT` applies
 /// to the scoped candidate set, not the global BM25 ranking (F-04: the old
@@ -599,6 +606,10 @@ fn exec_fts_search(
     qa_exclude_disputed: bool,
     scope: KindScope,
 ) -> Vec<Hit> {
+    #[cfg(test)]
+    if section_ids.is_none() && matches!(scope, KindScope::Leaf) {
+        FLAT_KW_RUNS.with(|n| n.set(n.get() + 1));
+    }
     let Some(match_q) = fts_match_query_scoped(conn, query, source_ids) else { return vec![] };
     if let Some(ids) = section_ids {
         if ids.is_empty() && scope.empty_section_is_empty() {
@@ -1051,42 +1062,35 @@ fn extract_top_sections(conn: &Connection, summary_hits: &[Hit]) -> HashSet<i64>
 }
 
 /// R39.8: items whose summaries can't be trusted — the R36.10 `suspect`
-/// branch of the item PDF flag (shredded stored text on a PDF row), batched
-/// into one query over in-scope PDF rows (the `LIKE` pre-filter only bounds
-/// the scan; `is_pdf_filename` + the spacing check decide). Suspect wins
-/// over repair state at read time, so no events lookup is needed.
+/// branch of the item PDF flag (shredded stored text on a PDF row). R50.18:
+/// the verdict is stored at ingest (`ingested_items.pdf_suspect`, scored by
+/// `extract::pdf_suspect_verdict` when the text is written), so this reads
+/// the column through its partial index instead of re-scanning PDF texts
+/// per query. Suspect wins over repair state at read time, so no events
+/// lookup is needed.
 fn suspect_pdf_items(conn: &Connection, source_ids: Option<&HashSet<i64>>) -> HashSet<i64> {
-    let mut sql = String::from(
-        "SELECT i.id, i.title, i.external_id, i.text FROM ingested_items i \
-         WHERE (i.title LIKE '%.pdf' OR i.external_id LIKE '%.pdf')",
-    );
+    let mut sql = String::from("SELECT i.id FROM ingested_items i WHERE i.pdf_suspect = 1");
     let mut params: Vec<rusqlite::types::Value> = vec![];
     append_source_filter(&mut sql, &mut params, source_ids);
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
-        Err(_) => return HashSet::new(),
+        Err(e) => {
+            tracing::warn!("suspect_pdf_items: {e}");
+            return HashSet::new();
+        }
     };
-    let rows: Vec<(i64, String, String, String)> = match stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .and_then(|m| m.collect())
-    {
-        Ok(v) => v,
-        Err(_) => return HashSet::new(),
-    };
-    rows.into_iter()
-        .filter(|(_, title, external_id, text)| {
-            (crate::extract::is_pdf_filename(title) || crate::extract::is_pdf_filename(external_id))
-                && crate::extract::pdf_spacing_suspect(text)
-        })
-        .map(|(id, _, _, _)| id)
-        .collect()
+    let ids = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))
+        .map(|rows| crate::common::logged_rows(rows).collect::<HashSet<i64>>());
+    ids.unwrap_or_else(|e| {
+        tracing::warn!("suspect_pdf_items: {e}");
+        HashSet::new()
+    })
 }
 
 /// R39.8: keep flat-leg hits for suspect items only, appended after the
 /// fenced legs (deduped by chunk — a fenced rank always stands).
-fn append_suspect_hits(fenced: &mut Vec<Hit>, flat: Vec<Hit>, suspects: &HashSet<i64>) {
+fn append_suspect_hits(fenced: &mut Vec<Hit>, flat: &[Hit], suspects: &HashSet<i64>) {
     if flat.is_empty() {
         return;
     }
@@ -1096,31 +1100,40 @@ fn append_suspect_hits(fenced: &mut Vec<Hit>, flat: Vec<Hit>, suspects: &HashSet
             continue;
         }
         if seen.insert(h.chunk_id) {
-            fenced.push(h);
+            fenced.push(h.clone());
         }
     }
 }
 
 /// R39.8: suspect-PDF fence skip — the TOC fence admits sections by summary
 /// match, but a suspect PDF's summaries are poor, so its leaf chunks would
-/// stay hidden. Run the flat leaf keyword leg unfenced and splice the suspect-item
-/// hits into the fenced leg (trailing ranks — precision-first,
-/// recall for the untrustworthy). No-op when nothing is suspect: clean
-/// corpora never run the extra leg.
+/// stay hidden. Splice the suspect-item hits of the unfenced flat leaf
+/// keyword leg into the fenced leg (trailing ranks — precision-first,
+/// recall for the untrustworthy). No-op when nothing is suspect.
+///
+/// R50.18: `flat` is the caller's flat keyword leg when it already ran one
+/// (`orchestrate_fusion` runs it once for the recall floor and passes it
+/// in); `None` runs it here, only when something is suspect.
 fn append_suspect_flat_leg(
     conn: &Connection,
     query: &str,
     source_ids: Option<&HashSet<i64>>,
     top_k: usize,
     qa_exclude_disputed: bool,
+    flat: Option<&[Hit]>,
     leaf_kw: &mut Vec<Hit>,
 ) {
     let suspects = suspect_pdf_items(conn, source_ids);
     if suspects.is_empty() {
         return;
     }
-    let flat = leaf_keyword_search_filtered(conn, query, source_ids, None, top_k, qa_exclude_disputed);
-    append_suspect_hits(leaf_kw, flat, &suspects);
+    match flat {
+        Some(flat) => append_suspect_hits(leaf_kw, flat, &suspects),
+        None => {
+            let flat = keyword_search(conn, query, source_ids, top_k, qa_exclude_disputed);
+            append_suspect_hits(leaf_kw, &flat, &suspects);
+        }
+    }
 }
 
 /// Both TOC stages are keyword legs: summaries pick the sections, leaves are
@@ -1134,6 +1147,20 @@ pub fn toc_search(
     source_ids: Option<&HashSet<i64>>,
     top_k: usize,
     qa_exclude_disputed: bool,
+) -> Vec<Hit> {
+    toc_search_with_flat(conn, query, source_ids, top_k, qa_exclude_disputed, None)
+}
+
+/// `toc_search` with the caller's flat keyword leg (R50.18: the same
+/// `keyword_search(query, source_ids, top_k)` result the recall floor
+/// fuses), so the suspect-PDF fence skip never runs the leg a second time.
+fn toc_search_with_flat(
+    conn: &Connection,
+    query: &str,
+    source_ids: Option<&HashSet<i64>>,
+    top_k: usize,
+    qa_exclude_disputed: bool,
+    flat_kw: Option<&[Hit]>,
 ) -> Vec<Hit> {
     let tag_filter = matching_tag_sections(conn, query);
     let mut summary_hits =
@@ -1150,7 +1177,7 @@ pub fn toc_search(
     }
     let mut hits = leaf_keyword_search_filtered(conn, query, source_ids, Some(&top_secs), top_k, qa_exclude_disputed);
     // R39.8: suspect-PDF fence skip — poor summaries must not hide leaves.
-    append_suspect_flat_leg(conn, query, source_ids, top_k, qa_exclude_disputed, &mut hits);
+    append_suspect_flat_leg(conn, query, source_ids, top_k, qa_exclude_disputed, flat_kw, &mut hits);
     sort_hits(&mut hits);
     // Over-fetch for the downstream live-first cut in `fuse_and_rank`: a
     // tight truncate here would drop live leaves before the partition.
@@ -2395,9 +2422,12 @@ pub fn orchestrate_fusion(
     max_per_source: usize,
     qa_exclude_disputed: bool,
 ) -> Vec<Hit> {
+    // R50.18: the flat keyword leg runs once per query — the TOC path's
+    // suspect-PDF fence skip and recall floor share it with the flat path.
+    let flat_kw = keyword_search(conn, query, scope, top_k, qa_exclude_disputed);
     // R14.5: TOC coarse-to-fine — try toc_search first (prunes to ~200 candidates)
     let toc_opt = {
-        let toc = toc_search(conn, query, query_embedding, scope, top_k, qa_exclude_disputed);
+        let toc = toc_search_with_flat(conn, query, scope, top_k, qa_exclude_disputed, Some(&flat_kw));
         if toc.is_empty() { None } else { Some(toc) }
     };
     let hits = if let Some(toc) = toc_opt {
@@ -2413,7 +2443,7 @@ pub fn orchestrate_fusion(
             let hits = vector_search(conn, emb, scope, top_k, qa_exclude_disputed);
             if hits.is_empty() { None } else { Some(hits) }
         });
-        let floor_kw = keyword_search(conn, query, scope, top_k, qa_exclude_disputed);
+        let floor_kw = flat_kw;
         // R39.2: slot candidates — one clone per TOC-path query; fusion below consumes the original.
         let slot_pool = floor_kw.clone();
         let floor_kw_opt = if floor_kw.is_empty() { None } else { Some(floor_kw) };
@@ -2443,7 +2473,7 @@ pub fn orchestrate_fusion(
             let hits = vector_search(conn, emb, scope, top_k, qa_exclude_disputed);
             if hits.is_empty() { None } else { Some(hits) }
         });
-        let keyword_hits = keyword_search(conn, query, scope, top_k, qa_exclude_disputed);
+        let keyword_hits = flat_kw;
         // F-07: no newest-documents fallback — a no-match query must surface as
         // empty evidence (ask answers mode "none", search returns no hits), not
         // as cited "evidence" that never mentions the question.
@@ -3474,8 +3504,9 @@ status: Some("unverified".into()), content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_r398", "internal");
         conn.execute(
-            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'report.pdf','report.pdf',?2,'h')",
-            rusqlite::params![sid, pdf_text],
+            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, pdf_suspect) VALUES (?1,'report.pdf','report.pdf',?2,'h',?3)",
+            // R50.18: the verdict as `upsert_doc` stores it.
+            rusqlite::params![sid, pdf_text, crate::extract::pdf_suspect_verdict("report.pdf", "report.pdf", pdf_text)],
         )
         .unwrap();
         let pdf = conn.last_insert_rowid();
@@ -3508,29 +3539,54 @@ status: Some("unverified".into()), content_truncated: false,
     }
 
     #[test]
-    fn suspect_pdf_items_flags_only_shredded_pdfs() {
-        // R36.10 parity, batched: shredded PDF flags, clean PDF reads null,
-        // shredded non-PDF never scores.
+    fn suspect_pdf_items_reads_the_stored_verdict() {
+        // R50.18: the suspect set is the stored column, not a text scan —
+        // a shredded PDF whose verdict reads 0 is not suspect, and a row
+        // marked 1 is, whatever its text. Scope still bounds the lookup.
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_r398_flag", "internal");
-        conn.execute(
-            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'bad.pdf','bad.pdf',?2,'h')",
-            rusqlite::params![sid, shredded_pdf_text()],
-        )
-        .unwrap();
-        let bad = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'good.pdf','good.pdf','Cancellations and notifications for processing.','h')",
-            [sid],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'n.md','n.md',?2,'h')",
-            rusqlite::params![sid, shredded_pdf_text()],
-        )
-        .unwrap();
-        assert_eq!(suspect_pdf_items(&conn, None), HashSet::from([bad]));
-        assert!(suspect_pdf_items(&conn, Some(&HashSet::from([sid + 999]))).is_empty(), "source scope must bound the scan");
+        let item = |ext: &str, text: &str, verdict: i64| -> i64 {
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, pdf_suspect) VALUES (?1,?2,?2,?3,'h',?4)",
+                rusqlite::params![sid, ext, text, verdict],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let marked = item("marked.pdf", "Cancellations and notifications for processing.", 1);
+        item("unscored.pdf", &shredded_pdf_text(), 0);
+        item("n.md", &shredded_pdf_text(), 0);
+        assert_eq!(suspect_pdf_items(&conn, None), HashSet::from([marked]));
+        assert!(suspect_pdf_items(&conn, Some(&HashSet::from([sid + 999]))).is_empty(), "source scope must bound the lookup");
+        assert!(suspect_pdf_items(&conn, Some(&HashSet::new())).is_empty(), "an empty scope admits nothing");
+    }
+
+    #[test]
+    fn orchestrate_fusion_runs_the_flat_keyword_leg_once() {
+        // R50.18: the suspect-PDF fence skip reuses the recall floor's flat
+        // keyword leg instead of running it again — one unfenced leaf
+        // keyword run per query on the TOC path (suspects present) and on
+        // the flat path.
+        let (_dir, conn, pdf_leaf, md_leaf) = seed_suspect_toc_db(&shredded_pdf_text());
+        let runs = |query: &str| -> (usize, Vec<i64>) {
+            FLAT_KW_RUNS.with(|n| n.set(0));
+            let hits = orchestrate_fusion(&conn, query, None, None, 8, 0.5, 365.0, 3, true);
+            (FLAT_KW_RUNS.with(|n| n.get()), hits.iter().map(|h| h.chunk_id).collect())
+        };
+        let (n, ids) = runs("quasarion");
+        assert_eq!(n, 1, "TOC path: one flat keyword leg per query");
+        assert!(ids.contains(&pdf_leaf) && ids.contains(&md_leaf), "the shared leg still rescues the suspect leaf: {ids:?}");
+        let (n, _) = runs("refund");
+        assert_eq!(n, 1, "flat path: one flat keyword leg per query");
+        // The public `toc_search` (eval, tests) runs its own leg only when
+        // something is suspect.
+        FLAT_KW_RUNS.with(|n| n.set(0));
+        toc_search(&conn, "quasarion", None, None, 8, true);
+        assert_eq!(FLAT_KW_RUNS.with(|n| n.get()), 1);
+        conn.execute("UPDATE ingested_items SET pdf_suspect = 0", []).unwrap();
+        FLAT_KW_RUNS.with(|n| n.set(0));
+        toc_search(&conn, "quasarion", None, None, 8, true);
+        assert_eq!(FLAT_KW_RUNS.with(|n| n.get()), 0, "clean corpora never run the extra leg");
     }
 
     #[test]

@@ -120,6 +120,12 @@ Code constants (need a rebuild; change only with a failing test in hand):
   `parent_return`.
 - Suspect-PDF fence: fixed by R39.8. `toc_search` splices flat-leg hits for
   `suspect` items after the fenced legs; clean corpora skip the extra legs.
+  R50.18: the verdict is stored per item (`ingested_items.pdf_suspect`,
+  migration 36), scored by `extract::pdf_suspect_verdict` when sync writes
+  the text, so a query reads one indexed column instead of re-scanning every
+  PDF's text; `GET /items` reads the same column. `orchestrate_fusion` runs
+  the flat keyword leg once and hands it to both the fence skip and the
+  recall floor (one flat leg per query).
 - No source-authority signal: fixed by R39.7. `prefer_authority_tiers`
   stable-sorts by (env, tier) after live-first (tiers refine within env
   classes; filename mentions exempt; `ANCHOR_AUTHORITY_TIERS=0` disables):
@@ -235,8 +241,8 @@ Code constants (need a rebuild; change only with a failing test in hand):
   stages (summary pruning and the fenced leaves) are keyword-only until
   R43.10; R50.6 deleted the vec0 query path and the `vec_chunks` copy
   (migration 34), so vectors live only in `chunks.embedding`.
-- Still open: suspect detector duplicated pending reunification (R39.13,
-  P3). The cross-encoder reranker (R39.11) was closed 2026-10-26 — no model
+- The suspect detector lives only in `extract.rs` (R39.13 closed by R50.7).
+  The cross-encoder reranker (R39.11) was closed 2026-10-26 — no model
   scores a chunk; in agent mode the agent reranks.
 
 ## Code pointers
