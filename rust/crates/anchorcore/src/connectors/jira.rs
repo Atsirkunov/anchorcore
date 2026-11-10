@@ -166,35 +166,51 @@ fn collect_projects(data: &Value, projects: &mut Vec<(String, String)>) {
 }
 
 impl JiraConnector {
-    pub async fn list_projects(base_url: &str, email: &str, token: &str) -> Result<Vec<(String,String)>, ConnectorError> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let base = base_url.trim_end_matches('/');
-    let auth = format!("Basic {}", STANDARD.encode(format!("{}:{}", email, token).as_bytes()));
-    let client = super::http_client(30)?;
-    let mut projects = Vec::new();
-    let mut next: Option<String> = None;
-    loop {
-        let mut params = vec![("maxResults", "50".to_string())];
-        if let Some(t) = &next { params.push(("nextPageToken", t.clone())); }
-        let resp = client.get(format!("{}/rest/api/3/project/search", base)).header("Authorization", auth.clone()).query(&params).send().await.map_err(|e| ConnectorError(e.to_string()))?;
-        if resp.status().as_u16()==404 || resp.status().as_u16()==410 { break; }
-        if !resp.status().is_success() { return Err(ConnectorError(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()))); }
-        let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
-        collect_projects(&data, &mut projects);
-        if super::next_jql_token(&data, &mut next) { break; }
+    /// Projects visible to these credentials, as `(key, name)` — the source
+    /// form's project picker (`POST /sources/jira/projects`). Pages through
+    /// `project/search`; falls back to the legacy bare `project` list when the
+    /// search API is missing (404/410) or returns nothing.
+    pub async fn list_projects(base_url: &str, email: &str, token: &str) -> Result<Vec<(String, String)>, ConnectorError> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let base = base_url.trim().trim_end_matches('/');
+        let auth = format!("Basic {}", STANDARD.encode(format!("{}:{}", email, token).as_bytes()));
+        let client = super::http_client(30)?;
+        let mut projects = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let mut params = vec![("maxResults", "50".to_string())];
+            if let Some(t) = &next {
+                params.push(("nextPageToken", t.clone()));
+            }
+            let req = client.get(format!("{}/rest/api/3/project/search", base)).query(&params);
+            let resp = req.header("Authorization", auth.clone()).send().await.map_err(|e| ConnectorError(e.to_string()))?;
+            if matches!(resp.status().as_u16(), 404 | 410) {
+                break;
+            }
+            let data = project_json(resp).await?;
+            collect_projects(&data, &mut projects);
+            if super::next_jql_token(&data, &mut next) {
+                break;
+            }
+        }
+        if projects.is_empty() {
+            let req = client.get(format!("{}/rest/api/3/project", base)).header("Authorization", auth);
+            let data = project_json(req.send().await.map_err(|e| ConnectorError(e.to_string()))?).await?;
+            collect_projects(&data, &mut projects);
+        }
+        Ok(projects)
     }
-    if projects.is_empty() {
-        let resp = client.get(format!("{}/rest/api/3/project", base)).header("Authorization", auth).send().await.map_err(|e| ConnectorError(e.to_string()))?;
-        if !resp.status().is_success() { return Err(ConnectorError(format!("{}: {}", resp.status(), resp.text().await.unwrap_or_default()))); }
-        let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
-        collect_projects(&data, &mut projects);
-    }
-    Ok(projects)
 }
+
+async fn project_json(resp: reqwest::Response) -> Result<Value, ConnectorError> {
+    if !resp.status().is_success() {
+        return Err(ConnectorError(format!("Jira {}: {}", resp.status(), resp.text().await.unwrap_or_default())));
+    }
+    resp.json().await.map_err(|e| ConnectorError(e.to_string()))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -301,5 +317,79 @@ mod tests {
         let mut cursor = String::new();
         parse_issue(&issue, &mut docs, &mut cursor);
         assert!(docs[0].text.contains("Status: Todo"), "{}", docs[0].text);
+    }
+
+    /// Jira project API mock: `project/search` in two pages (or 404 when
+    /// `search` is false, so the legacy bare `project` list answers). Every
+    /// request without Basic `a@b.c:tok` gets 401.
+    pub(crate) struct MockJira {
+        pub base: String,
+        pub hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    fn jira_route(target: &str, search: bool) -> (u16, String) {
+        if target.starts_with("/rest/api/3/project/search") {
+            if !search {
+                return (404, "{}".to_string());
+            }
+            if target.contains("nextPageToken=p2") {
+                return (200, json!({"isLast": true, "values": [{"key": "OPS", "name": "Operations"}]}).to_string());
+            }
+            return (200, json!({"isLast": false, "nextPageToken": "p2", "values": [{"key": "PROJ", "name": "Project"}]}).to_string());
+        }
+        if target.starts_with("/rest/api/3/project") {
+            return (200, json!([{"key": "OLD", "name": "Legacy"}]).to_string());
+        }
+        (404, "{}".to_string())
+    }
+
+    pub(crate) async fn spawn_mock(search: bool) -> MockJira {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = hits.clone();
+        let auth = format!("authorization: basic {}", STANDARD.encode("a@b.c:tok"));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                h.lock().unwrap().push(target.clone());
+                let authed = head.lines().any(|l| l.eq_ignore_ascii_case(&auth));
+                let (status, body) = if authed { jira_route(&target, search) } else { (401, "{\"errorMessages\":[\"bad creds\"]}".to_string()) };
+                let reason = match status { 200 => "OK", 401 => "Unauthorized", _ => "Not Found" };
+                let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        MockJira { base: format!("http://{addr}"), hits, _task: task }
+    }
+
+    #[tokio::test]
+    async fn list_projects_pages_search_api() {
+        let mock = spawn_mock(true).await;
+        let got = JiraConnector::list_projects(&format!("{}/", mock.base), "a@b.c", "tok").await.unwrap();
+        assert_eq!(got, vec![("PROJ".to_string(), "Project".to_string()), ("OPS".to_string(), "Operations".to_string())]);
+        assert_eq!(mock.hits.lock().unwrap().len(), 2, "two search pages, no legacy call");
+    }
+
+    #[tokio::test]
+    async fn list_projects_falls_back_to_legacy_list() {
+        let mock = spawn_mock(false).await;
+        let got = JiraConnector::list_projects(&mock.base, "a@b.c", "tok").await.unwrap();
+        assert_eq!(got, vec![("OLD".to_string(), "Legacy".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn list_projects_reports_bad_credentials() {
+        let mock = spawn_mock(true).await;
+        let err = JiraConnector::list_projects(&mock.base, "a@b.c", "wrong").await.unwrap_err();
+        assert!(err.0.contains("401"), "{}", err.0);
+        assert!(!err.0.contains("wrong"), "error must not echo the token: {}", err.0);
     }
 }
