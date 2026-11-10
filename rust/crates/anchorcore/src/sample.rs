@@ -48,16 +48,23 @@ pub fn materialize(root: &Path) -> std::io::Result<Materialized> {
     Ok(out)
 }
 
+/// Hidden entries (`.DS_Store`, editor swap files) are whatever happened to
+/// sit in the build machine's checkout when `include_dir!` ran — never part
+/// of the corpus, so they are never written.
+fn is_hidden(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+}
+
 fn write_dir(dir: &Dir<'_>, root: &Path, out: &mut Materialized) -> std::io::Result<()> {
     std::fs::create_dir_all(root.join(dir.path()))?;
-    for file in dir.files() {
+    for file in dir.files().filter(|f| !is_hidden(f.path())) {
         if write_new(&root.join(file.path()), file.contents())? {
             out.written += 1;
         } else {
             out.kept += 1;
         }
     }
-    for sub in dir.dirs() {
+    for sub in dir.dirs().filter(|d| !is_hidden(d.path())) {
         write_dir(sub, root, out)?;
     }
     Ok(())
@@ -99,7 +106,32 @@ mod tests {
     use super::*;
 
     fn count_files(dir: &Dir<'_>) -> usize {
-        dir.files().count() + dir.dirs().map(count_files).sum::<usize>()
+        dir.files().filter(|f| !is_hidden(f.path())).count()
+            + dir.dirs().filter(|d| !is_hidden(d.path())).map(count_files).sum::<usize>()
+    }
+
+    #[test]
+    fn hidden_entries_are_never_written() {
+        assert!(is_hidden(Path::new("sample/.DS_Store")));
+        assert!(is_hidden(Path::new(".git")));
+        assert!(!is_hidden(Path::new("decisions/d1.md")));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = sample_path(&tmp.path().to_string_lossy());
+        materialize(&root).unwrap();
+        let hidden: Vec<_> = walk(&root).into_iter().filter(|p| is_hidden(p)).collect();
+        assert!(hidden.is_empty(), "hidden files written: {hidden:?}");
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            }
+            out.push(p);
+        }
+        out
     }
 
     #[test]
