@@ -181,25 +181,10 @@ pub async fn onboarding_handler(State(state): State<AppState>) -> Json<Value> {
         } else {
             "missing"
         };
-        // sample dir resolution like Python _resolve_sample_dir
-        let sample_available = {
-            let p1 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../sample");
-            let p2 = PathBuf::from("sample");
-            let p3 = PathBuf::from(&data_dir).join("../sample");
-            p1.exists() || p2.exists() || p3.exists()
-        };
-        let sample_path = if sample_available {
-            let p1 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../sample");
-            if p1.exists() {
-                Some(p1.to_string_lossy().to_string())
-            } else if PathBuf::from("sample").exists() {
-                Some(PathBuf::from("sample").to_string_lossy().to_string())
-            } else {
-                Some(PathBuf::from(&data_dir).join("../sample").to_string_lossy().to_string())
-            }
-        } else {
-            None
-        };
+        // R50.21: the sample is embedded; `path` is where `POST /system/sample`
+        // writes it (one resolution path, `sample::sample_path`).
+        let sample_available = crate::sample::available();
+        let sample_path = sample_available.then(|| crate::sample::sample_path(&data_dir).to_string_lossy().to_string());
         serde_json::json!({
             "needs_wizard": needs_wizard,
             "sources_count": sources_count,

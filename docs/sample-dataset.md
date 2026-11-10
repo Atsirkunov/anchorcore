@@ -1,6 +1,6 @@
 # Try the sample company
 
-> Download [sample.zip](https://anchorcore.dev/sample.zip) from the website and unzip it anywhere, then point your source at the extracted `sample/` folder. (The zip is built from the repo's `sample/` at every site build; release zips ship the app only.)
+> The app carries this corpus: on first launch the wizard's **Try the sample corpus** writes it to `sample/` inside your data folder (`~/.anchorcore/sample` by default; `/data/sample` in the Team image) and syncs it. The same request again (`POST /system/sample`) only restores files that are missing — files you edited there are never overwritten. You can also download [sample.zip](https://anchorcore.dev/sample.zip) and unzip it anywhere (built from the repo's `sample/` at every site build). Release zips ship the app only; the corpus lives inside the binary.
 
 A fictional payments company ("the payments team"): decisions, meetings, specs,
 and people — designed so you can try every part of the product in a minute.
@@ -14,7 +14,7 @@ In the app → Library tab → **Add source**:
 
 - Connector: **Local folder**
 - Path: the absolute path to the `sample/` directory — click **Browse…** to navigate, or paste it (e.g.
-  `C:\Users\you\anchorcore\sample`)
+  `~/.anchorcore/sample` once the wizard wrote it, or `C:\Users\you\anchorcore\sample`)
 - Name: anything, e.g. "Sample company"
 
 Then click **Sync now** (new and changed files are picked up automatically

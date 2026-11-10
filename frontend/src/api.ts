@@ -316,6 +316,8 @@ export const api = {
   /** R29.1: `refresh` performs the GitHub request; without it this only reads the cache. */
   updateStatus: (refresh = false) => request<UpdateStatus>(`/system/update${refresh ? "?refresh=1" : ""}`),
   onboarding: () => request<OnboardingState>("/system/onboarding"),
+  /** R50.21: write the embedded sample corpus under the data dir (idempotent, keeps edits). */
+  prepareSample: () => request<{ path: string; written: number; kept: number }>("/system/sample", { method: "POST" }),
   getSettings: () => request<AppSettings>("/settings"),
   updateSettings: (payload: Partial<AppSettings>) =>
     request<AppSettings>("/settings", {

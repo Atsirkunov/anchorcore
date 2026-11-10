@@ -55,6 +55,7 @@ pub mod report;
 pub mod retrieval;
 pub mod routes;
 pub mod runtime;
+pub mod sample;
 pub mod scheduler;
 pub mod secrets;
 pub mod sections;

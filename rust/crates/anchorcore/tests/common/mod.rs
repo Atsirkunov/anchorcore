@@ -60,11 +60,33 @@ impl TestServer {
     /// `extra_env` overrides the deterministic defaults (e.g.
     /// `ANCHOR_CLOUD_TRUST=1`, `ANCHOR_QA_EXCLUDE_DISPUTED=0`).
     pub async fn start_with_env(extra_env: &[(&str, &str)]) -> Self {
+        Self::start_from(extra_env, false).await
+    }
+
+    /// R50.21: a release-build-like layout — the binary is copied into an
+    /// empty folder (no `sample/`, no `frontend/` beside it) and runs with
+    /// that folder as its working directory.
+    pub async fn start_relocated() -> Self {
+        Self::start_from(&[], true).await
+    }
+
+    async fn start_from(extra_env: &[(&str, &str)], relocate: bool) -> Self {
         let port = free_port();
         let dir = TempDir::new().expect("data tempdir");
         let work = TempDir::new().expect("work tempdir");
+        let child = if relocate {
+            let bin_dir = work.path().join("app");
+            std::fs::create_dir_all(&bin_dir).expect("app dir");
+            let bin = bin_dir.join(std::path::Path::new(env!("CARGO_BIN_EXE_anchorcore")).file_name().expect("bin name"));
+            std::fs::copy(env!("CARGO_BIN_EXE_anchorcore"), &bin).expect("copy binary");
+            let mut cmd = Self::command(&bin, port, dir.path(), extra_env);
+            cmd.current_dir(&bin_dir);
+            cmd.spawn().expect("spawn relocated anchorcore binary")
+        } else {
+            Self::spawn(port, dir.path(), extra_env)
+        };
         let mut srv = Self {
-            child: Self::spawn(port, dir.path(), extra_env),
+            child,
             port,
             dir,
             work,
@@ -100,7 +122,12 @@ impl TestServer {
     }
 
     fn spawn(port: u16, data_dir: &std::path::Path, extra_env: &[(&str, &str)]) -> Child {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_anchorcore"));
+        let bin = std::path::Path::new(env!("CARGO_BIN_EXE_anchorcore"));
+        Self::command(bin, port, data_dir, extra_env).spawn().expect("spawn anchorcore binary")
+    }
+
+    fn command(bin: &std::path::Path, port: u16, data_dir: &std::path::Path, extra_env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(bin);
         cmd.arg("--port")
             .arg(port.to_string())
             .arg("--data-dir")
@@ -128,7 +155,7 @@ impl TestServer {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        cmd.spawn().expect("spawn anchorcore binary")
+        cmd
     }
 
     /// Stop and start a new process on the same port + data dir (startup

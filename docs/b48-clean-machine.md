@@ -26,9 +26,10 @@ Version: `v1.0.13` (`rust/Cargo.toml` `workspace.package.version`).
 Alternate entry: `https://anchorcore.dev` Download buttons (must resolve to the
 same assets — verify sizes match the Release page).
 
-**Known gap, read first:** the zips contain **no `sample/` corpus** (binaries
-only). Every leg below fetches `sample/` separately from the repo. If that
-annoys you, that's a papercut — file it, don't silently work around it.
+**Sample corpus:** the zips contain no `sample/` folder (binaries only), but
+since R50.21 the binary embeds it — the wizard's **Try the sample corpus**
+(`POST /system/sample`) writes it to `{data_dir}/sample`. The scripted legs
+below still fetch `sample/` from the repo so they don't depend on the wizard.
 
 Sample corpus = 10 files (`sample/people.md`, `sample/sprint12.md`,
 `sample/decisions/d1..d4`, `sample/meetings/m1..m2`, `sample/specs/*.md`).

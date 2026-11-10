@@ -30,6 +30,9 @@ COPY rust/ rust/
 # Dockerfile.dockerignore (context filter); same for any new include
 # OUTSIDE rust/.
 COPY .agents/skills/ .agents/skills/
+# R50.21: the sample corpus is embedded via include_dir! (sample.rs) and
+# written under /data/sample on request — same rule, include outside rust/.
+COPY sample/ sample/
 COPY --from=frontend /src/frontend/dist frontend/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/rust/target \

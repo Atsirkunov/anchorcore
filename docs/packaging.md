@@ -38,7 +38,8 @@ without `NOTARY_PROFILE` is ad-hoc, for the building machine only. Windows and L
    embeddings (the built-in model, one ~550 MB download, or Ollama's `nomic-embed-text` when it runs).
    Local mode then picks an Ollama answer model sized to the machine's RAM (`GET /system/onboarding` →
    `machine`); agent mode picks a channel — MCP Connect or the REST `ask-docs` skill. Then it
-   connects a folder (or the bundled sample).
+   connects a folder (or the bundled sample: embedded in the binary, written to `{data_dir}/sample` by
+   `POST /system/sample` — missing files only, a person's edits are kept; release zips ship no `sample/`).
 4. Sync, then ask — answers come back with citations.
 
 Windowed builds have no console: startup errors and panics go to `~/.anchorcore/anchorcore.log`

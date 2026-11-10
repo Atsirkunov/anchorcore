@@ -76,6 +76,7 @@ pub fn build_router(state: health::AppState) -> Router {
         // system (R6.2 + R11 manual ollama start)
         .route("/system/status", get(system::status_handler))
         .route("/system/onboarding", get(system::onboarding_handler))
+        .route("/system/sample", post(crate::sample::materialize_handler))
         .route("/system/update", get(system::update_handler))
         .route("/system/errors", get(crate::events_api::errors_handler))
         .route("/system/errors/summary", get(crate::events_api::summary_handler))
