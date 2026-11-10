@@ -189,6 +189,23 @@ async function requestBlob(path: string): Promise<Blob> {
   return res.blob();
 }
 
+/** Hand a blob to the browser as a file download, then free the object URL. */
+function saveBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    // revoke once the click has handed the URL to the browser's download path
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+}
+
 /** R45.9: filters → query string, dropping empty values. */
 function recordQuery(f: Record<string, string | number | boolean | undefined>): string {
   const q = new URLSearchParams();
@@ -376,6 +393,14 @@ export const api = {
       body: JSON.stringify({ client }),
     }),
   logDownloadUrl: (name: string) => `/system/logs/${encodeURIComponent(name)}`,
+  /** R50.3 follow-up: a plain `<a download>` can't carry the Bearer token, so
+   *  when signed in the log comes through `send()` as a blob and is saved via
+   *  a short-lived object URL. No timeout: a 10 MB log on a slow link is fine. */
+  downloadLog: async (name: string): Promise<void> => {
+    const res = await send(`/system/logs/${encodeURIComponent(name)}`, {}, null);
+    if (!res.ok) throw new Error(await errorMessage(res));
+    saveBlob(await res.blob(), name);
+  },
   skillUrl: (name: string) => `/system/skills/${encodeURIComponent(name)}`,
   fetchSkill: async (name: string): Promise<string> => {
     const res = await send(`/system/skills/${encodeURIComponent(name)}`);

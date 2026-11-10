@@ -9,6 +9,7 @@ import { useModelPull } from "../../useModelPull";
 import { theme, radius } from "../../theme";
 import type { Job, LogFile, SystemStatus } from "../../types";
 import { ErrorsPanel } from "../system/ErrorsPanel";
+import { LogDownloadLink } from "../../LogDownloadLink";
 
 const POLL_MS = 10000;
 
@@ -223,9 +224,7 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
                 ({(f.size / 1024).toFixed(0)} KB, {new Date(f.modified).toLocaleString()})
               </span>
             </div>
-            <a href={api.logDownloadUrl(f.name)} download style={styles.link}>
-              Download
-            </a>
+            <LogDownloadLink name={f.name} style={styles.link} />
           </li>
         ))}
       </ul>
