@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 /// Context pinned on local-Ollama calls: the 6000-token generation budget
@@ -109,6 +110,29 @@ pub fn build_request(spec: &ChatSpec<'_>) -> ChatRequest {
     }
 }
 
+/// Streaming OpenAI-compatible request (`"stream": true`).
+pub fn openai_stream_request(spec: &ChatSpec<'_>) -> ChatRequest {
+    let mut req = openai_request(spec);
+    req.payload["stream"] = json!(true);
+    req
+}
+
+/// Streaming native Ollama `/api/chat` (`"stream": true`, `num_ctx` pinned).
+pub fn ollama_stream_request(spec: &ChatSpec<'_>, ctx: u64) -> ChatRequest {
+    let mut req = ollama_request(spec, ctx);
+    req.payload["stream"] = json!(true);
+    req
+}
+
+/// Pick the streaming request shape for `spec`.
+pub fn build_stream_request(spec: &ChatSpec<'_>) -> ChatRequest {
+    if is_local_ollama(spec.base, spec.ollama_base) {
+        ollama_stream_request(spec, num_ctx())
+    } else {
+        openai_stream_request(spec)
+    }
+}
+
 /// Message text from either reply shape.
 pub fn reply_content(body: &Value, native: bool) -> Option<&str> {
     let pointer = if native { "/message/content" } else { "/choices/0/message/content" };
@@ -157,6 +181,118 @@ pub async fn chat(spec: &ChatSpec<'_>) -> Result<String, ChatError> {
     }
     let Sent::Reply(body) = sent else { return Err(ChatError::Unreachable) };
     reply_content(&body, req.native).map(str::to_string).ok_or(ChatError::Empty)
+}
+
+fn parse_ndjson_line(line: &str) -> (Option<String>, bool) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    let Ok(body) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, false);
+    };
+    let text = body
+        .pointer("/message/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let done = body.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+    (text, done)
+}
+
+fn parse_sse_line(line: &str) -> (Option<String>, bool) {
+    let trimmed = line.trim();
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return (None, false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return (None, true);
+    }
+    let Ok(body) = serde_json::from_str::<Value>(data) else {
+        return (None, false);
+    };
+    let text = body
+        .pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (text, false)
+}
+
+async fn emit_stream_line(
+    line: &str,
+    native: bool,
+    out: &mut String,
+    tx: &tokio::sync::mpsc::Sender<String>,
+) -> Result<bool, ()> {
+    let (delta, done) = if native { parse_ndjson_line(line) } else { parse_sse_line(line) };
+    if let Some(text) = delta {
+        out.push_str(&text);
+        if tx.send(text).await.is_err() {
+            return Err(());
+        }
+    }
+    Ok(done)
+}
+
+async fn drain_stream_lines(
+    buf: &mut Vec<u8>,
+    native: bool,
+    out: &mut String,
+    tx: &tokio::sync::mpsc::Sender<String>,
+) -> Result<bool, ()> {
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line_bytes);
+        if emit_stream_line(&line, native, out, tx).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn open_stream(client: &reqwest::Client, spec: &ChatSpec<'_>) -> Result<(reqwest::Response, bool), ChatError> {
+    let mut req = build_stream_request(spec);
+    let mut resp = post(client, &req, spec.api_key).await.map_err(|_| ChatError::Unreachable)?;
+    if endpoint_missing(&req, resp.status()) {
+        req = openai_stream_request(spec);
+        resp = post(client, &req, spec.api_key).await.map_err(|_| ChatError::Unreachable)?;
+    }
+    if !resp.status().is_success() {
+        return Err(ChatError::Unreachable);
+    }
+    Ok((resp, req.native))
+}
+
+/// R51.18: stream token deltas for local-mode answers. Supports loopback
+/// Ollama native NDJSON (`/api/chat`, falling back to OpenAI SSE on 404/405)
+/// and OpenAI-compatible SSE (`/v1/chat/completions`). Returns the full
+/// accumulated answer text on completion.
+pub async fn chat_stream(spec: &ChatSpec<'_>, tx: tokio::sync::mpsc::Sender<String>) -> Result<String, ChatError> {
+    let client = reqwest::Client::builder().timeout(spec.timeout).build().map_err(|_| ChatError::Unreachable)?;
+    let (resp, native) = open_stream(&client, spec).await?;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut full = String::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            if full.is_empty() {
+                return Err(ChatError::Unreachable);
+            }
+            break;
+        };
+        buf.extend_from_slice(&bytes);
+        match drain_stream_lines(&mut buf, native, &mut full, &tx).await {
+            Ok(true) | Err(()) => break,
+            Ok(false) => {}
+        }
+    }
+    if !buf.is_empty() {
+        let tail = String::from_utf8_lossy(&buf);
+        let _ = emit_stream_line(&tail, native, &mut full, &tx).await;
+    }
+    if full.is_empty() { Err(ChatError::Empty) } else { Ok(full) }
 }
 
 /// Settings "test answer model" ping: same request shape (and the same
@@ -286,6 +422,74 @@ mod tests {
         let ollama = format!("http://127.0.0.1:{port}");
         assert_eq!(chat(&spec(&base, Some(&ollama))).await, Ok("compat".to_string()));
         let seen = handle.await.unwrap();
+        assert!(seen[1].starts_with("POST /v1/chat/completions "), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_ollama_ndjson_emits_deltas_in_order() {
+        let ndjson = concat!(
+            r#"{"message":{"role":"assistant","content":"Hello "},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":"world [S1]"},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":""},"done":true}"#, "\n",
+        );
+        let (port, handle) = mock(vec![(200, ndjson)]).await;
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let ollama = format!("http://127.0.0.1:{port}");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let full = chat_stream(&spec(&base, Some(&ollama)), tx).await.unwrap();
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Hello ", "world [S1]"]);
+        assert_eq!(full, "Hello world [S1]");
+        let seen = handle.await.unwrap();
+        assert!(seen[0].starts_with("POST /api/chat "), "{seen:?}");
+        assert!(seen[0].contains("\"stream\":true"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_openai_sse_emits_deltas_and_stops_at_done() {
+        let sse = concat!(
+            "data: ", r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, "\n\n",
+            "data: ", r#"{"choices":[{"delta":{"content":"First "}}]}"#, "\n\n",
+            "data: ", r#"{"choices":[{"delta":{"content":"second"}}]}"#, "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (port, handle) = mock(vec![(200, sse)]).await;
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let full = chat_stream(&spec(&base, None), tx).await.unwrap();
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["First ", "second"]);
+        assert_eq!(full, "First second");
+        let seen = handle.await.unwrap();
+        assert!(seen[0].starts_with("POST /v1/chat/completions "), "{seen:?}");
+        assert!(seen[0].contains("\"stream\":true"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn stream_native_404_falls_back_to_openai_sse() {
+        let sse = concat!(
+            "data: ", r#"{"choices":[{"delta":{"content":"fallback"}}]}"#, "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (port, handle) = mock(vec![(404, "{}"), (200, sse)]).await;
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let ollama = format!("http://127.0.0.1:{port}");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let full = chat_stream(&spec(&base, Some(&ollama)), tx).await.unwrap();
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["fallback"]);
+        assert_eq!(full, "fallback");
+        let seen = handle.await.unwrap();
+        assert!(seen[0].starts_with("POST /api/chat "), "{seen:?}");
         assert!(seen[1].starts_with("POST /v1/chat/completions "), "{seen:?}");
     }
 }

@@ -79,6 +79,49 @@ pub fn pack_single(vector: &[f32]) -> Vec<u8> {
     out
 }
 
+/// R51.12: pack `vector` as little-endian f32 bytes normalized to unit L2 norm
+/// so `chunk_vectors` scans can use an unrolled dot product without per-row sqrt.
+pub fn pack_normalized(vector: &[f32]) -> Vec<u8> {
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let mut out = Vec::with_capacity(vector.len() * 4);
+    if norm > 0.0 && norm.is_finite() {
+        let inv = 1.0 / norm;
+        for v in vector {
+            out.extend_from_slice(&(v * inv).to_le_bytes());
+        }
+    } else {
+        for v in vector {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// R51.12: normalize a packed little-endian f32 blob to unit L2 norm.
+/// Returns the input bytes unchanged if already unit-length, empty, zero-norm,
+/// or not a multiple of 4 bytes.
+pub fn normalize_f32_le_blob(blob: &[u8]) -> Vec<u8> {
+    if blob.is_empty() || blob.len() % 4 != 0 {
+        return blob.to_vec();
+    }
+    let mut norm_sq = 0.0f32;
+    for b in blob.chunks_exact(4) {
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm == 0.0 || !norm.is_finite() || (norm - 1.0).abs() < 1e-6 {
+        return blob.to_vec();
+    }
+    let inv = 1.0 / norm;
+    let mut out = Vec::with_capacity(blob.len());
+    for b in blob.chunks_exact(4) {
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        out.extend_from_slice(&(v * inv).to_le_bytes());
+    }
+    out
+}
+
 pub fn unpack_f32(data: &[u8], dims: usize) -> Option<Vec<f32>> {
     if data.len() < dims * 4 {
         return None;
@@ -477,7 +520,8 @@ impl Embedder {
                     return Err(format!("empty embedding for chunk {cid}"));
                 }
                 let fp = self.fingerprint(blob.len() / 4);
-                stmt.execute(rusqlite::params![blob, fp, cid]).map_err(|e| e.to_string())?;
+                let norm_blob = normalize_f32_le_blob(blob);
+                stmt.execute(rusqlite::params![norm_blob, fp, cid]).map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())
@@ -807,17 +851,24 @@ mod tests {
             .unwrap();
         assert!(e1.is_none() && fp1.is_none(), "first chunk must roll back when trigger aborts second chunk");
 
-        // Happy path: both chunks receive embedding + embed_fp in one transaction.
+        // Happy path: both chunks receive embedding + embed_fp in one transaction,
+        // and `chunk_vectors` is populated with unit-normalized vectors.
         conn.execute("DROP TRIGGER fail_c2", []).unwrap();
-        let v1 = pack_single(&[1.0, 0.0]);
+        let v1 = pack_single(&[3.0, 4.0]);
         let v2 = pack_single(&[0.0, 1.0]);
-        embedder.write_embeddings(&mut conn, &[(c1, v1.clone()), (c2, v2.clone())]).unwrap();
-        for (cid, expected) in [(c1, v1), (c2, v2)] {
+        let expected_v1 = pack_single(&[0.6, 0.8]);
+        embedder.write_embeddings(&mut conn, &[(c1, v1), (c2, v2.clone())]).unwrap();
+        for (cid, expected) in [(c1, expected_v1), (c2, v2)] {
             let (blob, fp): (Vec<u8>, String) = conn
                 .query_row("SELECT embedding, embed_fp FROM chunks WHERE id=?1", [cid], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap();
             assert_eq!(blob, expected);
             assert_eq!(fp, embedder.fingerprint(2));
+            let (cv_blob, cv_fp): (Vec<u8>, String) = conn
+                .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id=?1", [cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(cv_blob, expected);
+            assert_eq!(cv_fp, embedder.fingerprint(2));
         }
     }
 

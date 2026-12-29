@@ -1703,6 +1703,12 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         let id = ctx.conn.last_insert_rowid();
+        if let Some(ref blob) = embedding {
+            let norm = crate::embedder::normalize_f32_le_blob(blob);
+            ctx.conn
+                .execute("UPDATE chunk_vectors SET embedding = ?1 WHERE chunk_id = ?2", rusqlite::params![norm, id])
+                .map_err(|e| e.to_string())?;
+        }
         ctx.remember("chunks", &uid, id);
         return Ok(());
     }
@@ -1715,11 +1721,15 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some(blob) = embedding {
         // R45.5: a replaced vector must never keep the old row's provenance.
+        let norm = crate::embedder::normalize_f32_le_blob(&blob);
         ctx.conn
             .execute(
                 "UPDATE chunks SET embedding=?1, embed_fp=?3 WHERE id=?2",
                 rusqlite::params![blob, id, opt_str_field(rec, "embed_fp")],
             )
+            .map_err(|e| e.to_string())?;
+        ctx.conn
+            .execute("UPDATE chunk_vectors SET embedding = ?1 WHERE chunk_id = ?2", rusqlite::params![norm, id])
             .map_err(|e| e.to_string())?;
     }
     ctx.remember("chunks", &uid, id);
@@ -1952,15 +1962,28 @@ fn apply_embedding(ctx: &mut ImportCtx, rec: &Value, table: &'static str, column
     let Some(blob) = embedding_field(ctx, rec, "embedding_b64", kind) else {
         return Ok(());
     };
-    let sql = format!("UPDATE {} SET {} = ?1 WHERE id = ?2", table, column);
-    ctx.conn
-        .execute(&sql, rusqlite::params![blob, existing])
-        .map_err(|e| e.to_string())?;
     if table == "chunks" {
         // R45.5: provenance rides along; an older archive has none, so the
         // vector stays unstamped (keyword-only until the backfill re-embeds).
+        // R51.12: pre-normalize `chunk_vectors.embedding` while keeping raw
+        // `chunks.embedding` intact for byte-exact backup round-trips.
+        let norm = crate::embedder::normalize_f32_le_blob(&blob);
         ctx.conn
-            .execute("UPDATE chunks SET embed_fp = ?1 WHERE id = ?2", rusqlite::params![opt_str_field(rec, "embed_fp"), existing])
+            .execute(
+                "UPDATE chunks SET embedding = ?1, embed_fp = ?2 WHERE id = ?3",
+                rusqlite::params![blob, opt_str_field(rec, "embed_fp"), existing],
+            )
+            .map_err(|e| e.to_string())?;
+        ctx.conn
+            .execute(
+                "UPDATE chunk_vectors SET embedding = ?1 WHERE chunk_id = ?2",
+                rusqlite::params![norm, existing],
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        let sql = format!("UPDATE {} SET {} = ?1 WHERE id = ?2", table, column);
+        ctx.conn
+            .execute(&sql, rusqlite::params![blob, existing])
             .map_err(|e| e.to_string())?;
     }
     Ok(())

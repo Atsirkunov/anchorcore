@@ -583,13 +583,30 @@ async fn prepare_ask_queries(settings: &SettingsService, req: &AskRequest, data_
     (question, retrieval_q)
 }
 
-pub async fn ask(
+enum PreparedAsk {
+    Immediate(AskResponse),
+    Generate {
+        question: String,
+        context: String,
+        history: Vec<AskTurn>,
+        citations: Vec<Citation>,
+        retrieval: String,
+    },
+}
+
+/// R51.18: one SSE event emitted by `POST /qa/stream`.
+pub struct StreamFrame {
+    pub event: &'static str,
+    pub data: String,
+}
+
+async fn prepare_ask(
     settings: &SettingsService,
     embedder: &Arc<Embedder>,
     req: AskRequest,
     data_dir: &str,
     ui_caller: bool,
-) -> Result<AskResponse, ApiError> {
+) -> Result<PreparedAsk, ApiError> {
     // R45.2: agent mode runs no chat model — not even the follow-up
     // rewrite (the agent already sends standalone questions).
     // R45.13: local mode may widen the *retrieval* query with acronym
@@ -626,40 +643,119 @@ pub async fn ask(
     // R50.10: a miss is not a degradation — `mode` + `retrieval` already
     // say what happened, so nothing goes to `system_events`.
     if hits.is_empty() {
-        return Ok(AskResponse {
+        return Ok(PreparedAsk::Immediate(AskResponse {
             answer: "No relevant knowledge found yet. Ingest sources first.".to_string(),
             citations: vec![],
             refusal: None,
             mode: "none".to_string(),
             retrieval: retrieval.to_string(),
             warning: degraded_warning("none", None),
-        });
+        }));
     }
 
     let (gen_hits, resp_hits) = match gate_ask_hits(&data_dir_string, hits, gate_generation, gate_response, public_only, retrieval).await {
         Ok(pair) => pair,
-        Err(refusal) => return Ok(refusal),
+        Err(refusal) => return Ok(PreparedAsk::Immediate(refusal)),
     };
 
     if agent_mode {
-        return Ok(agent_compose_response(&resp_hits, &data_dir_string, &question, retrieval));
+        return Ok(PreparedAsk::Immediate(agent_compose_response(&resp_hits, &data_dir_string, &question, retrieval)));
     }
 
     if gate_generation && gen_hits.is_empty() {
-        return Ok(empty_gen_refusal(&resp_hits, &data_dir_string, &question, public_only, gate_response, req.include_content.unwrap_or(false), retrieval));
+        return Ok(PreparedAsk::Immediate(empty_gen_refusal(
+            &resp_hits,
+            &data_dir_string,
+            &question,
+            public_only,
+            gate_response,
+            req.include_content.unwrap_or(false),
+            retrieval,
+        )));
     }
 
-    // Build context and generate (no DB borrow across await) — R10.6 UTF-8 safe (was byte slice).
-    // R36.3: parent hits center the window on the match mark (a head cut
-    // could drop the match); unmarked hits keep the byte-identical head.
+    // Build context and citations (no DB borrow across await) — R10.6 UTF-8 safe.
+    // R36.3: parent hits center the window on the match mark; unmarked hits keep head.
     // R43.7: whole-section assembly under a token budget (rank order kept).
     let context = build_answer_context(&gen_hits);
-    let (answer, composed) = generate_answer(settings, &question, &context, &history_for_gen).await;
     let want_content = req.include_content.unwrap_or(false);
     let citations = build_citations(&resp_hits, &data_dir_string, want_content, citations_limit(), &question);
-    let mode = if composed { "composed" } else { "context_only" };
-    let warning = degraded_warning(mode, None);
-    Ok(AskResponse { answer, citations, refusal: None, mode: mode.to_string(), retrieval: retrieval.to_string(), warning })
+    Ok(PreparedAsk::Generate { question, context, history: history_for_gen, citations, retrieval: retrieval.to_string() })
+}
+
+pub async fn ask(
+    settings: &SettingsService,
+    embedder: &Arc<Embedder>,
+    req: AskRequest,
+    data_dir: &str,
+    ui_caller: bool,
+) -> Result<AskResponse, ApiError> {
+    match prepare_ask(settings, embedder, req, data_dir, ui_caller).await? {
+        PreparedAsk::Immediate(resp) => Ok(resp),
+        PreparedAsk::Generate { question, context, history, citations, retrieval } => {
+            let (answer, composed) = generate_answer(settings, &question, &context, &history).await;
+            let mode = if composed { "composed" } else { "context_only" };
+            let warning = degraded_warning(mode, None);
+            Ok(AskResponse { answer, citations, refusal: None, mode: mode.to_string(), retrieval, warning })
+        }
+    }
+}
+
+/// R51.18: two-phase SSE stream for `POST /qa/stream`.
+/// Phase 1 emits `meta` immediately after retrieval + gating.
+/// Immediate outcomes (`none`, `agent_compose`, refusals) emit `done` right away
+/// with zero LLM call; local generation streams `delta` events then `done`.
+pub async fn ask_stream_frames(
+    settings: Arc<SettingsService>,
+    embedder: &Arc<Embedder>,
+    req: AskRequest,
+    data_dir: &str,
+    ui_caller: bool,
+    report_question: String,
+    report_scope: String,
+) -> Result<tokio::sync::mpsc::Receiver<StreamFrame>, ApiError> {
+    match prepare_ask(&settings, embedder, req, data_dir, ui_caller).await? {
+        PreparedAsk::Immediate(resp) => {
+            crate::report::record_ask(&report_question, report_scope, &resp);
+            let meta = serde_json::json!({
+                "citations": &resp.citations,
+                "retrieval": &resp.retrieval,
+                "mode": &resp.mode,
+                "refusal": &resp.refusal,
+                "warning": &resp.warning,
+            })
+            .to_string();
+            let done = serde_json::to_string(&resp).unwrap_or_default();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let _ = tx.try_send(StreamFrame { event: "meta", data: meta });
+            let _ = tx.try_send(StreamFrame { event: "done", data: done });
+            Ok(rx)
+        }
+        PreparedAsk::Generate { question, context, history, citations, retrieval } => {
+            let meta = serde_json::json!({
+                "citations": &citations,
+                "retrieval": &retrieval,
+                "mode": "streaming",
+                "refusal": serde_json::Value::Null,
+                "warning": serde_json::Value::Null,
+            })
+            .to_string();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let _ = tx.try_send(StreamFrame { event: "meta", data: meta });
+            tokio::spawn(stream_generation(
+                settings,
+                question,
+                context,
+                history,
+                citations,
+                retrieval,
+                report_question,
+                report_scope,
+                tx,
+            ));
+            Ok(rx)
+        }
+    }
 }
 
 /// R50.10: run a retrieval on the blocking pool. A failed DB read or a
@@ -1509,47 +1605,132 @@ async fn rewrite_followup(settings: &SettingsService, question: &str, history: &
     heuristic_rewrite(question, history)
 }
 
+enum FallbackReason {
+    NoKey,
+    Empty,
+    Unreachable,
+}
+
+fn fallback_answer(question: &str, context: &str, reason: FallbackReason) -> String {
+    let preview: String = context.chars().take(1500).collect();
+    match reason {
+        FallbackReason::NoKey => format!("Answer for: {question}\n\n[No model key configured. Matching context:]\n\n{preview}"),
+        FallbackReason::Empty => format!("Answer for: {question}\n\n{preview}"),
+        FallbackReason::Unreachable => format!("Answer for: {question}\n\n[Answer model unreachable; showing context]\n\n{preview}"),
+    }
+}
+
+fn answer_messages(question: &str, context: &str, history: &[AskTurn]) -> serde_json::Value {
+    let user_content = if history.is_empty() {
+        format!("Question: {question}\n\nContext:\n{context}")
+    } else {
+        // R11.7: Python parity — only last 6 turns (like backend/app/answer_engine.py:_generate history[-6:])
+        let start = history.len().saturating_sub(6);
+        let transcript = history[start..].iter().map(turn_text).collect::<Vec<_>>().join("\n");
+        format!("Conversation so far:\n{transcript}\n\nQuestion: {question}\n\nContext:\n{context}")
+    };
+    serde_json::json!([
+        {"role": "system", "content": "You are AnchorCore, answer using only context with citations [S1] etc."},
+        {"role": "user", "content": user_content}
+    ])
+}
+
 /// B58: returns (answer text, composed) — `composed` is true only when an
 /// answer model actually wrote the text. Every other path returns matching
 /// context with `false`, so callers can report `mode` truthfully.
 async fn generate_answer(settings: &SettingsService, question: &str, context: &str, history: &[AskTurn]) -> (String, bool) {
     let base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let key = settings.get("answer_api_key", None).unwrap_or_default();
-    let is_local = crate::common::provider_is_local(&base);
-    if !is_local && key.is_empty() {
-        return (format!("Answer for: {}\n\n[No model key configured. Matching context:]\n\n{}", question, context.chars().take(1500).collect::<String>()), false);
+    if !crate::common::provider_is_local(&base) && key.is_empty() {
+        return (fallback_answer(question, context, FallbackReason::NoKey), false);
     }
     let model = settings.get("answer_model", None).unwrap_or_else(|| "gpt-4o-mini".to_string());
-    let user_content = if history.is_empty() {
-        format!("Question: {}\n\nContext:\n{}", question, context)
-    } else {
-        // R11.7: Python parity — only last 6 turns (like backend/app/answer_engine.py:_generate history[-6:])
-        let start = history.len().saturating_sub(6);
-        let transcript = history[start..].iter().map(turn_text).collect::<Vec<_>>().join("\n");
-        format!("Conversation so far:\n{}\n\nQuestion: {}\n\nContext:\n{}", transcript, question, context)
-    };
     let ollama_base = settings.get("ollama_base_url", None);
     // R30.6: a local Ollama gets native `/api/chat` with `num_ctx` pinned.
     let spec = crate::llm_chat::ChatSpec {
         base: &base,
         api_key: &key,
         model: &model,
-        messages: serde_json::json!([
-            {"role": "system", "content": "You are AnchorCore, answer using only context with citations [S1] etc."},
-            {"role": "user", "content": user_content}
-        ]),
+        messages: answer_messages(question, context, history),
         temperature: Some(0.2),
         max_tokens: None,
         timeout: answer_timeout(settings),
         ollama_base: ollama_base.as_deref(),
     };
-    let preview = || context.chars().take(1500).collect::<String>();
     match crate::llm_chat::chat(&spec).await {
         Ok(content) => (content, true),
-        Err(crate::llm_chat::ChatError::Empty) => (format!("Answer for: {}\n\n{}", question, preview()), false),
-        Err(crate::llm_chat::ChatError::Unreachable) => {
-            (format!("Answer for: {}\n\n[Answer model unreachable; showing context]\n\n{}", question, preview()), false)
+        Err(crate::llm_chat::ChatError::Empty) => (fallback_answer(question, context, FallbackReason::Empty), false),
+        Err(crate::llm_chat::ChatError::Unreachable) => (fallback_answer(question, context, FallbackReason::Unreachable), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_generation(
+    settings: Arc<SettingsService>,
+    question: String,
+    context: String,
+    history: Vec<AskTurn>,
+    citations: Vec<Citation>,
+    retrieval: String,
+    report_question: String,
+    report_scope: String,
+    tx: tokio::sync::mpsc::Sender<StreamFrame>,
+) {
+    let base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let key = settings.get("answer_api_key", None).unwrap_or_default();
+    let (answer, composed) = if !crate::common::provider_is_local(&base) && key.is_empty() {
+        (fallback_answer(&question, &context, FallbackReason::NoKey), false)
+    } else {
+        stream_from_model(&settings, &base, &key, &question, &context, &history, &tx).await
+    };
+    let mode = if composed { "composed" } else { "context_only" };
+    let warning = degraded_warning(mode, None);
+    let done = serde_json::json!({ "answer": &answer, "mode": mode, "warning": &warning }).to_string();
+    let _ = tx.send(StreamFrame { event: "done", data: done }).await;
+    crate::report::record_ask(
+        &report_question,
+        report_scope,
+        &AskResponse { answer, citations, refusal: None, mode: mode.to_string(), retrieval, warning },
+    );
+}
+
+async fn stream_from_model(
+    settings: &SettingsService,
+    base: &str,
+    key: &str,
+    question: &str,
+    context: &str,
+    history: &[AskTurn],
+    tx: &tokio::sync::mpsc::Sender<StreamFrame>,
+) -> (String, bool) {
+    let model = settings.get("answer_model", None).unwrap_or_else(|| "gpt-4o-mini".to_string());
+    let ollama_base = settings.get("ollama_base_url", None);
+    let spec = crate::llm_chat::ChatSpec {
+        base,
+        api_key: key,
+        model: &model,
+        messages: answer_messages(question, context, history),
+        temperature: Some(0.2),
+        max_tokens: None,
+        timeout: answer_timeout(settings),
+        ollama_base: ollama_base.as_deref(),
+    };
+    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<String>(32);
+    let tx_deltas = tx.clone();
+    let forward = tokio::spawn(async move {
+        while let Some(text) = delta_rx.recv().await {
+            let data = serde_json::json!({ "text": text }).to_string();
+            if tx_deltas.send(StreamFrame { event: "delta", data }).await.is_err() {
+                break;
+            }
         }
+    });
+    let outcome = crate::llm_chat::chat_stream(&spec, delta_tx).await;
+    let _ = forward.await;
+    match outcome {
+        Ok(content) => (content, true),
+        Err(crate::llm_chat::ChatError::Empty) => (fallback_answer(question, context, FallbackReason::Empty), false),
+        Err(crate::llm_chat::ChatError::Unreachable) => (fallback_answer(question, context, FallbackReason::Unreachable), false),
     }
 }
 
@@ -3547,5 +3728,66 @@ mod tests {
             "no excluded status may surface: {:?}",
             hits.iter().map(|h| (h.chunk_id, h.status.clone())).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn ask_stream_emits_meta_before_deltas_before_done() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (dir, conn, settings) = seed_gate_db();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = concat!(
+                "data: ", r#"{"choices":[{"delta":{"content":"Sunshine "}}]}"#, "\n\n",
+                "data: ", r#"{"choices":[{"delta":{"content":"report [S1]"}}]}"#, "\n\n",
+                "data: [DONE]\n\n",
+            );
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+        });
+        settings.set("llm_mode", "local", &conn).unwrap();
+        settings.set("answer_base_url", &format!("http://127.0.0.1:{port}/v1"), &conn).unwrap();
+        settings.set("answer_model", "test-model", &conn).unwrap();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        let req = AskRequest { question: "sunshine report".to_string(), history: None, project_id: None, public_only: None, include_content: None };
+        let mut rx = ask_stream_frames(settings.clone(), &embedder, req, &dir.path().to_string_lossy(), true, "sunshine report".to_string(), "all".to_string()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(f) = rx.recv().await {
+            events.push((f.event, serde_json::from_str::<serde_json::Value>(&f.data).unwrap()));
+        }
+        server.await.unwrap();
+        let names: Vec<&str> = events.iter().map(|(e, _)| *e).collect();
+        assert_eq!(names, vec!["meta", "delta", "delta", "done"]);
+        assert!(!events[0].1["citations"].as_array().unwrap().is_empty());
+        assert_eq!(events[1].1["text"], "Sunshine ");
+        assert_eq!(events[2].1["text"], "report [S1]");
+        assert_eq!(events[3].1["answer"], "Sunshine report [S1]");
+        assert_eq!(events[3].1["mode"], "composed");
+        assert!(events[3].1["warning"].is_null());
+    }
+
+    #[tokio::test]
+    async fn ask_stream_agent_mode_emits_meta_and_done_without_llm_call() {
+        let (dir, conn, settings) = seed_gate_db();
+        settings.set("llm_mode", "agent", &conn).unwrap();
+        // Closed port — any LLM call would fail; agent mode must make zero calls.
+        settings.set("answer_base_url", "http://127.0.0.1:9/v1", &conn).unwrap();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        let req = AskRequest { question: "sunshine report".to_string(), history: None, project_id: None, public_only: None, include_content: None };
+        let mut rx = ask_stream_frames(settings.clone(), &embedder, req, &dir.path().to_string_lossy(), true, "sunshine report".to_string(), "all".to_string()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(f) = rx.recv().await {
+            events.push((f.event, serde_json::from_str::<serde_json::Value>(&f.data).unwrap()));
+        }
+        let names: Vec<&str> = events.iter().map(|(e, _)| *e).collect();
+        assert_eq!(names, vec!["meta", "done"]);
+        assert_eq!(events[0].1["mode"], "agent_compose");
+        assert_eq!(events[1].1["mode"], "agent_compose");
+        assert_eq!(events[1].1["answer"], AGENT_COMPOSE_INSTRUCTION);
+        assert!(events[1].1["warning"].is_null());
     }
 }

@@ -275,7 +275,7 @@ export function SettingsForm({ section }: { section: FormSection }) {
             onChange={(e) => form && setForm({ ...form, llm_mode: e.target.value as LlmMode })}
           >
             <option value="agent">My AI agent (MCP or the ask-docs skill)</option>
-            <option value="local">A local model on this computer</option>
+            <option value="local">A local model on this computer (or my own OpenAI-compatible API)</option>
           </select>
           <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 4, lineHeight: 1.5 }}>
             Your AI agent: AnchorCore runs no answer model. A question returns the best-matching passages with
@@ -284,6 +284,15 @@ export function SettingsForm({ section }: { section: FormSection }) {
           </div>
         </div>
 
+        {form.llm_mode === "agent" ? (
+        <div style={styles.section}>
+          <div style={styles.sectionTitle}>Agent mode active</div>
+          <div style={{ fontSize: 14, color: theme.textDim, lineHeight: 1.5 }}>
+            In Agent mode, your connected AI agent writes the answers from cited passages — no server answer model is called.
+            Switch “Who writes the answers?” above to a local model (or your own OpenAI-compatible API) to configure a server model here.
+          </div>
+        </div>
+        ) : (
         <div style={styles.section}>
           <div style={styles.sectionTitle}>Answer model (Q&A)</div>
           {providerSelect(answerProvider, setAnswerProvider, "Local Ollama (free, private)", "Cloud OpenAI-compatible")}
@@ -346,6 +355,7 @@ export function SettingsForm({ section }: { section: FormSection }) {
             </div>
           )}
         </div>
+        )}
         </>
         )}
 

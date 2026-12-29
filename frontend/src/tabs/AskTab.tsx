@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, errMsg, RequestAbortedError } from "../api";
 import { theme, radius } from "../theme";
-import type { AskResponse, AskTurn, Project } from "../types";
+import type { AskTurn, Project } from "../types";
 import { AnswerView, type AnswerTurn } from "./AnswerView";
 import { onlySampleSources, startersFromRecords } from "../starters";
 import { librarySizeLine, pickStarters } from "./ask/askStarters";
@@ -11,6 +11,28 @@ import { librarySizeLine, pickStarters } from "./ask/askStarters";
 // (`AskResponse.warning`, Some unless mode == "composed"). Carried per turn
 // so degraded output can never render without the banner.
 type Turn = AskTurn & { warning?: string | null };
+
+const ASK_TURNS_STORAGE_KEY = "anchor-ask-turns";
+
+function loadSavedTurns(): Turn[] {
+  try {
+    const raw = sessionStorage.getItem(ASK_TURNS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Turn[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTurns(turns: Turn[]): void {
+  try {
+    if (turns.length === 0) sessionStorage.removeItem(ASK_TURNS_STORAGE_KEY);
+    else sessionStorage.setItem(ASK_TURNS_STORAGE_KEY, JSON.stringify(turns));
+  } catch {
+    // storage blocked or full: keep turns in memory only
+  }
+}
 
 /** Question/answer pairs, newest first — the question reads above its answer. */
 function pairs(turns: Turn[]): AnswerTurn[] {
@@ -36,11 +58,15 @@ export function AskTab({
   onGoSources?: () => void;
   onTour?: () => void;
 }) {
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [turns, setTurns] = useState<Turn[]>(() => loadSavedTurns());
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [publicOnly, setPublicOnly] = useState(false);
+
+  useEffect(() => {
+    if (!busy) saveTurns(turns);
+  }, [turns, busy]);
   const { data: sources } = useQuery({
     queryKey: ["sources"],
     queryFn: () => api.listSources(),
@@ -68,16 +94,69 @@ export function AskTab({
     const history = turns.slice(-6); // bound context; rewrite uses last 6 turns
     const controller = new AbortController();
     abortRef.current = controller;
+    let appended = false;
+    let finished = false;
     try {
-      const response = await api.ask(text, history, projectId, controller.signal, publicOnly);
-      const warning = (response as AskResponse).warning ?? null;
-      setTurns((prev) => [
-        ...prev,
-        { role: "user", content: text },
-        { role: "assistant", content: response.answer, citations: response.citations, mode: response.mode, retrieval: response.retrieval, warning },
-      ]);
-      setQuestion("");
+      await api.askStream(text, history, projectId, controller.signal, publicOnly, {
+        onMeta: (meta) => {
+          appended = true;
+          setQuestion("");
+          setTurns((prev) => [
+            ...prev,
+            { role: "user", content: text },
+            {
+              role: "assistant",
+              content: "",
+              citations: meta.citations,
+              mode: meta.mode,
+              retrieval: meta.retrieval,
+              warning: meta.warning ?? null,
+            },
+          ]);
+        },
+        onDelta: (delta) => {
+          setTurns((prev) => {
+            if (prev.length === 0) return prev;
+            const next = [...prev];
+            const last = next[next.length - 1];
+            next[next.length - 1] = { ...last, content: last.content + delta };
+            return next;
+          });
+        },
+        onDone: (done) => {
+          finished = true;
+          setQuestion("");
+          setTurns((prev) => {
+            const existing = appended ? prev[prev.length - 1] : undefined;
+            const updated: Turn = {
+              role: "assistant",
+              content: done.answer,
+              citations: done.citations ?? existing?.citations ?? [],
+              mode: done.mode,
+              retrieval: done.retrieval ?? existing?.retrieval,
+              warning: done.warning ?? null,
+            };
+            if (!appended) {
+              appended = true;
+              return [...prev, { role: "user", content: text }, updated];
+            }
+            const next = [...prev];
+            next[next.length - 1] = updated;
+            return next;
+          });
+        },
+      });
     } catch (e) {
+      if (appended && !finished) {
+        setTurns((prev) => {
+          if (prev.length < 2) return prev;
+          const last = prev[prev.length - 1];
+          if (!last.content) return prev.slice(0, -2);
+          const next = [...prev];
+          next[next.length - 1] = { ...last, mode: last.mode === "streaming" ? "composed" : last.mode };
+          return next;
+        });
+      }
       // R48.7: only a real cancel says so; a timeout explains itself.
       setError(e instanceof RequestAbortedError ? "Question cancelled." : errMsg(e));
     } finally {
@@ -93,6 +172,7 @@ export function AskTab({
   function clearContext() {
     setTurns([]);
     setError(null);
+    saveTurns([]);
   }
 
   return (

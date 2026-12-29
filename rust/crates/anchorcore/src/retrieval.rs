@@ -970,21 +970,57 @@ fn vector_search_scan_filtered(
     if source_ids.is_some_and(|s| s.is_empty()) || section_ids.is_some_and(|s| s.is_empty()) {
         return vec![];
     }
-    let ranked = scan_vector_scores(conn, query_emb, source_ids, section_ids);
-    hydrate_ranked(conn, &ranked, source_ids, section_ids, top_k * CANDIDATE_MULT, qa_exclude_disputed)
+    let limit = top_k * CANDIDATE_MULT;
+    let ranked = scan_vector_scores(conn, query_emb, source_ids, section_ids, limit);
+    hydrate_ranked(conn, &ranked, source_ids, section_ids, limit, qa_exclude_disputed)
 }
 
-/// Phase 1: `(chunk_id, cosine)` for every in-scope leaf vector above the
-/// 0.2 floor, best first (stable: ties keep scan order).
-fn scan_vector_scores(
+/// Heap entry for bounded top-N selection in `scan_vector_scores`.
+/// Ordering places the *worst* entry (lowest score; on tie, largest `chunk_id`)
+/// at the root of a max-`BinaryHeap` so `peek_mut()` evicts it in O(log K) and
+/// `into_vec()` + `sort_unstable()` yields best-first deterministic order.
+#[derive(Clone, Copy)]
+struct ScoredChunk {
+    score: f32,
+    chunk_id: i64,
+}
+
+impl PartialEq for ScoredChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.chunk_id == other.chunk_id
+    }
+}
+
+impl Eq for ScoredChunk {}
+
+impl Ord for ScoredChunk {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.score.total_cmp(&self.score).then_with(|| self.chunk_id.cmp(&other.chunk_id))
+    }
+}
+
+impl PartialOrd for ScoredChunk {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// R51.12: build the narrow `chunk_vectors` scan query. On the unscoped fast
+/// path (no source/section/sensitive/kind/path/symbol filters), scans ONLY
+/// `chunk_vectors` with zero join to `chunks` or overflow pages.
+fn build_vector_scan_sql(
     conn: &Connection,
-    query_emb: &[f32],
     source_ids: Option<&HashSet<i64>>,
     section_ids: Option<&HashSet<i64>>,
-) -> Vec<(i64, f32)> {
+) -> (String, Vec<rusqlite::types::Value>) {
     let filters = active_search_filters();
-    let mut sql = String::from("SELECT c.id, c.embedding FROM chunks c");
-    if source_ids.is_some() || exclude_sensitive_items() || filters.path_prefix.is_some() {
+    let needs_item_join = source_ids.is_some() || exclude_sensitive_items() || filters.path_prefix.is_some();
+    let needs_chunk_join = needs_item_join || section_ids.is_some() || filters.kinds.is_some() || filters.symbol.is_some();
+    let mut sql = String::from("SELECT cv.chunk_id, cv.embedding FROM chunk_vectors cv");
+    if needs_chunk_join {
+        sql.push_str(" JOIN chunks c ON c.id = cv.chunk_id");
+    }
+    if needs_item_join {
         // Same effective-item join as every leg (entity chunks resolve via e.item_id).
         sql.push_str(
             " LEFT JOIN entities e ON e.id = c.entity_id \
@@ -994,9 +1030,11 @@ fn scan_vector_scores(
     if filters.symbol.is_some() {
         sql.push_str(" LEFT JOIN sections s ON s.id = c.section_id");
     }
-    sql.push_str(" WHERE c.embedding IS NOT NULL");
+    sql.push_str(" WHERE 1=1");
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    append_leaf_kind_filter(&mut sql, &mut params, filters.kinds.as_deref());
+    if filters.kinds.is_some() {
+        append_leaf_kind_filter(&mut sql, &mut params, filters.kinds.as_deref());
+    }
     append_source_filter(&mut sql, &mut params, source_ids);
     if exclude_sensitive_items() {
         sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
@@ -1004,43 +1042,82 @@ fn scan_vector_scores(
     append_path_prefix_filter(conn, &mut sql, &mut params, filters.path_prefix.as_deref());
     append_symbol_filter(&mut sql, &mut params, filters.symbol.as_deref());
     append_section_filter(&mut sql, &mut params, section_ids);
-    append_vector_family_filter(conn, &mut sql, &mut params);
-    let Ok(mut stmt) = conn.prepare(&sql) else { return vec![] };
-    let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else { return vec![] };
-    let q_norm = query_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let mut scored = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(id) = row.get::<_, i64>(0) else { continue };
-        let Some(blob) = row.get_ref(1).ok().and_then(|v| v.as_blob().ok()) else { continue };
-        if let Some(score) = cosine_le_blob(query_emb, q_norm, blob).filter(|s| *s > 0.2) {
-            scored.push((id, score));
-        }
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    scored
+    append_vector_family_filter(conn, "cv", &mut sql, &mut params);
+    (sql, params)
 }
 
-/// `cosine(query, unpack_f32(blob))` without the per-row allocation and with
-/// the query norm hoisted — same operation order, so bit-identical scores.
-/// `None` when the blob's width differs from the query (the unpack miss).
-fn cosine_le_blob(query: &[f32], q_norm: f32, blob: &[u8]) -> Option<f32> {
-    if blob.len() != query.len() * 4 {
+/// Phase 1 (R51.12 / R43.10): scan narrow `chunk_vectors` with 4-way unrolled
+/// pre-normalized dot product and bounded `BinaryHeap`, returning at most
+/// `heap_cap` candidates above the 0.2 floor, best first (ties: lower chunk_id).
+fn scan_vector_scores(
+    conn: &Connection,
+    query_emb: &[f32],
+    source_ids: Option<&HashSet<i64>>,
+    section_ids: Option<&HashSet<i64>>,
+    limit: usize,
+) -> Vec<(i64, f32)> {
+    if limit == 0 || query_emb.is_empty() {
+        return vec![];
+    }
+    let q_norm = query_emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if q_norm == 0.0 || !q_norm.is_finite() {
+        return vec![];
+    }
+    let inv_q = 1.0 / q_norm;
+    let q_unit: Vec<f32> = query_emb.iter().map(|x| x * inv_q).collect();
+    let (sql, params) = build_vector_scan_sql(conn, source_ids, section_ids);
+    let Ok(mut stmt) = conn.prepare(&sql) else { return vec![] };
+    let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else { return vec![] };
+    // Headroom over `limit` so `hydrate_ranked` can still fill `limit` hits if
+    // some top-ranked entity chunks are filtered out by `status_ok`.
+    let heap_cap = limit.saturating_mul(2).max(limit.saturating_add(64));
+    let mut heap: std::collections::BinaryHeap<ScoredChunk> = std::collections::BinaryHeap::with_capacity(heap_cap + 1);
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(chunk_id) = row.get::<_, i64>(0) else { continue };
+        let Some(blob) = row.get_ref(1).ok().and_then(|v| v.as_blob().ok()) else { continue };
+        let Some(score) = dot_unrolled_f32_le(&q_unit, blob).filter(|s| *s > 0.2) else { continue };
+        let cand = ScoredChunk { score, chunk_id };
+        if heap.len() < heap_cap {
+            heap.push(cand);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if cand < *worst {
+                *worst = cand;
+            }
+        }
+    }
+    let mut out = heap.into_vec();
+    out.sort_unstable();
+    out.into_iter().map(|c| (c.chunk_id, c.score)).collect()
+}
+
+/// R51.12: 4-way unrolled dot product of a pre-normalized query vector against
+/// a pre-normalized little-endian f32 blob from `chunk_vectors.embedding`.
+/// `None` when the blob's width differs from the query.
+#[inline]
+fn dot_unrolled_f32_le(q_unit: &[f32], blob: &[u8]) -> Option<f32> {
+    if blob.len() != q_unit.len() * 4 {
         return None;
     }
-    if query.is_empty() {
-        return Some(0.0);
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let q_chunks = q_unit.chunks_exact(4);
+    let b_chunks = blob.chunks_exact(16);
+    let q_rem = q_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (q, b) in q_chunks.zip(b_chunks) {
+        let v0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let v1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let v2 = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let v3 = f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        s0 += q[0] * v0;
+        s1 += q[1] * v1;
+        s2 += q[2] * v2;
+        s3 += q[3] * v3;
     }
-    let (mut dot, mut nb) = (0.0f32, 0.0f32);
-    for (q, b) in query.iter().zip(blob.chunks_exact(4)) {
-        let y = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        dot += q * y;
-        nb += y * y;
+    let mut tail = 0.0f32;
+    for (q, b) in q_rem.iter().zip(b_rem.chunks_exact(4)) {
+        tail += q * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     }
-    let nb = nb.sqrt();
-    if q_norm == 0.0 || nb == 0.0 {
-        return Some(0.0);
-    }
-    Some(dot / (q_norm * nb))
+    Some(((s0 + s1) + (s2 + s3) + tail).clamp(-1.0, 1.0))
 }
 
 /// Phase 2: hydrate the ranking in `limit`-sized batches until `limit`
@@ -1139,13 +1216,13 @@ fn load_hits_filtered(
 /// family (`embed_fp::comparable_fingerprints`) — mixed vector spaces are
 /// never compared. Out-of-family and unstamped vectors drop out (keyword-only)
 /// until the backfill re-embeds them. No active fingerprint = no filter.
-fn append_vector_family_filter(conn: &Connection, sql: &mut String, params: &mut Vec<rusqlite::types::Value>) {
+fn append_vector_family_filter(conn: &Connection, alias: &str, sql: &mut String, params: &mut Vec<rusqlite::types::Value>) {
     let Some(fps) = crate::embed_fp::comparable_fingerprints(conn) else { return };
     if fps.is_empty() {
         sql.push_str(" AND 0");
         return;
     }
-    sql.push_str(&format!(" AND c.embed_fp IN ({})", placeholders(fps.len())));
+    sql.push_str(&format!(" AND {alias}.embed_fp IN ({})", placeholders(fps.len())));
     params.extend(fps.into_iter().map(rusqlite::types::Value::Text));
 }
 
@@ -5261,7 +5338,7 @@ status: None, content_truncated: false,
         let ent = conn.last_insert_rowid();
         let dim: usize = std::env::var("ANCHOR_EMBED_DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(768);
         let emb = vec![0.25f32; dim];
-        let blob: Vec<u8> = emb.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let blob = crate::embedder::pack_normalized(&emb);
         conn.execute("UPDATE chunks SET embedding = ?1 WHERE id = ?2", rusqlite::params![blob, doc]).unwrap();
         conn.execute("UPDATE chunks SET embedding = ?1 WHERE id = ?2", rusqlite::params![blob, ent]).unwrap();
         let hits = vector_search_filtered(&conn, &emb, None, None, 8, true);
@@ -5682,7 +5759,7 @@ status: None, content_truncated: false,
              WHERE c.embedding IS NOT NULL AND c.kind IN ('document','caption')",
         );
         let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        append_vector_family_filter(conn, &mut sql, &mut params);
+        append_vector_family_filter(conn, "c", &mut sql, &mut params);
         let mut stmt = match conn.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -5759,7 +5836,7 @@ status: None, content_truncated: false,
                 if i % 97 == 0 {
                     v.iter_mut().zip(near).for_each(|(x, q)| *x = *x * 0.5 + q);
                 }
-                let blob = crate::embedder::pack_single(&v);
+                let blob = crate::embedder::pack_normalized(&v);
                 stmt.execute(rusqlite::params![items[i % items.len()], format!("{body} #{i}"), blob]).unwrap();
             }
         }
@@ -5798,12 +5875,34 @@ status: None, content_truncated: false,
         assert!(scoped_ms < budget_ms, "scoped 50k scan {scoped_ms:.0} ms over the {budget_ms} ms budget");
     }
 
-    type HitKey = (i64, u64, Option<i64>, Option<i64>, Option<i64>, String, Option<String>);
+    type HitKey = (i64, Option<i64>, Option<i64>, Option<i64>, String, Option<String>);
 
     fn hit_key(hits: &[Hit]) -> Vec<HitKey> {
         hits.iter()
-            .map(|h| (h.chunk_id, h.score.to_bits(), h.item_id, h.source_id, h.section_id, h.content.clone(), h.status.clone()))
+            .map(|h| (h.chunk_id, h.item_id, h.source_id, h.section_id, h.content.clone(), h.status.clone()))
             .collect()
+    }
+
+    fn assert_hits_match(slim: &[Hit], legacy: &[Hit], ctx: &str) {
+        assert_eq!(slim.len(), legacy.len(), "{ctx}: hit count mismatch");
+        for (a, b) in slim.iter().zip(legacy.iter()) {
+            assert!(
+                (a.score - b.score).abs() < 1e-5,
+                "{ctx}: score drift at rank: slim=({}, {}) legacy=({}, {})",
+                a.chunk_id,
+                a.score,
+                b.chunk_id,
+                b.score
+            );
+        }
+        // Within 1e-5 floating-point tie bands (unrolled 4-way dot vs sequential
+        // cosine can differ by ~1 ULP), exact tie order may permute; compare
+        // identity sets sorted by chunk_id as well as rank-wise scores above.
+        let mut s_keys = hit_key(slim);
+        let mut l_keys = hit_key(legacy);
+        s_keys.sort();
+        l_keys.sort();
+        assert_eq!(s_keys, l_keys, "{ctx}: hit set mismatch");
     }
 
     /// A mixed corpus for the slim/legacy equivalence check: three sources,
@@ -5825,7 +5924,7 @@ status: None, content_truncated: false,
             if i % 4 != 0 {
                 v.iter_mut().zip(q).for_each(|(x, qv)| *x = *x * 0.8 + qv);
             }
-            let blob = if i % 53 == 0 { crate::embedder::pack_single(&v[..384]) } else { crate::embedder::pack_single(&v) };
+            let blob = if i % 53 == 0 { crate::embedder::pack_normalized(&v[..384]) } else { crate::embedder::pack_normalized(&v) };
             let kind = match i % 17 { 0 => "section_summary", 5 => "caption", _ => "document" };
             let fp: Option<&str> = match i % 11 { 0 => Some("ollama:mxbai-embed-large:768"), 1 => None, _ => Some("builtin:nomic-embed-text-v1.5:768") };
             let (item, entity) = if i % 7 == 0 {
@@ -5860,7 +5959,7 @@ status: None, content_truncated: false,
                         for excl in [true, false] {
                             let slim = vector_search_scan_filtered(conn, &q, src, sec, top_k, excl);
                             let legacy = legacy_vector_scan(conn, &q, src, sec, top_k, excl);
-                            assert_eq!(hit_key(&slim), hit_key(&legacy), "{label} src={src:?} sec={sec:?} k={top_k} excl={excl}");
+                            assert_hits_match(&slim, &legacy, &format!("{label} src={src:?} sec={sec:?} k={top_k} excl={excl}"));
                         }
                     }
                 }

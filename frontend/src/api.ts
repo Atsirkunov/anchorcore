@@ -1,4 +1,4 @@
-import type { AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
+import type { AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Citation, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
 import type { SkillInstallResult } from "./skillHandle";
 
 export class RequestAbortedError extends Error {
@@ -221,6 +221,53 @@ function saveBlob(blob: Blob, filename: string): void {
   }
 }
 
+export type AskStreamMeta = {
+  citations: Citation[];
+  retrieval: string;
+  mode: string;
+  refusal: string | null;
+  warning: string | null;
+};
+
+export type AskStreamDone = {
+  answer: string;
+  mode: string;
+  warning: string | null;
+  citations?: Citation[];
+  retrieval?: string;
+  refusal?: string | null;
+};
+
+export type AskStreamHandlers = {
+  onMeta?: (meta: AskStreamMeta) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (done: AskStreamDone) => void;
+};
+
+function dispatchSseFrame(rawFrame: string, handlers: AskStreamHandlers): void {
+  let eventName = "message";
+  const dataLines: string[] = [];
+  for (const line of rawFrame.split("\n")) {
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length === 0) return;
+  const payload = dataLines.join("\n");
+  if (eventName === "meta") {
+    handlers.onMeta?.(JSON.parse(payload) as AskStreamMeta);
+  } else if (eventName === "delta") {
+    const parsed = JSON.parse(payload) as { text?: string };
+    if (typeof parsed.text === "string" && parsed.text.length > 0) {
+      handlers.onDelta?.(parsed.text);
+    }
+  } else if (eventName === "done") {
+    handlers.onDone?.(JSON.parse(payload) as AskStreamDone);
+  }
+}
+
 /** R45.9: filters → query string, dropping empty values. */
 function recordQuery(f: Record<string, string | number | boolean | undefined>): string {
   const q = new URLSearchParams();
@@ -348,6 +395,58 @@ export const api = {
         public_only: publicOnly,
       }),
     }, ASK_TIMEOUT_MS),
+
+  /** R51.18: two-phase SSE streaming ask (`POST /qa/stream`). Routes through
+   *  `send()` so UI headers, CSRF, Bearer auth and 401 handling apply. */
+  askStream: async (
+    question: string,
+    history: AskTurn[] = [],
+    projectId?: number,
+    signal?: AbortSignal,
+    publicOnly = false,
+    handlers: AskStreamHandlers = {},
+  ): Promise<void> => {
+    const res = await send(
+      "/qa/stream",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        signal,
+        body: JSON.stringify({
+          question,
+          history: history.map((t) => ({ role: t.role, content: t.content })),
+          project_id: projectId ?? null,
+          public_only: publicOnly,
+        }),
+      },
+      ASK_TIMEOUT_MS,
+    );
+    if (!res.ok) throw new Error(await errorMessage(res));
+    const reader = res.body?.getReader();
+    if (!reader) return;
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let sep: number;
+        while ((sep = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          if (frame.trim()) dispatchSseFrame(frame, handlers);
+        }
+      }
+      buffer += decoder.decode().replace(/\r\n/g, "\n");
+      if (buffer.trim()) dispatchSseFrame(buffer, handlers);
+    } catch (e) {
+      if (signal?.aborted) throw new RequestAbortedError();
+      throw e;
+    } finally {
+      reader.releaseLock();
+    }
+  },
 
   systemStatus: () => request<SystemStatus>("/system/status"),
   /** R47.0: redacted bundle for the last query ("it's wrong" flow). */

@@ -620,7 +620,7 @@ mod tests {
         let fps: Vec<String> = conn.prepare("SELECT embed_fp FROM chunks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
         assert_eq!(fps, vec!["ollama:nomic-embed-text:2".to_string(), "builtin:nomic-embed-text-v1.5:2".to_string()]);
         let vec0: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE id=?1", [ids[0]], |r| r.get(0)).unwrap();
-        assert_eq!(vec0, pack_single(&[0.5, 0.25]), "stale vector must be replaced by the mock's");
+        assert_eq!(vec0, crate::embedder::pack_normalized(&[0.5, 0.25]), "stale vector must be replaced by the mock's");
         assert_eq!(pending_embedding_count(&dir.path().to_string_lossy(), "nomic-embed-text-v1.5"), 0);
     }
 

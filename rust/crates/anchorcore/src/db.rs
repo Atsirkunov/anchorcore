@@ -490,6 +490,63 @@ fn backfill_pdf_suspect(tx: &rusqlite::Transaction) -> rusqlite_migration::HookR
     Ok(())
 }
 
+/// R51.12 hook for migration 40: ensure `chunks.kind` exists on fresh DBs,
+/// install the `chunk_vectors` sync triggers, and backfill existing leaf
+/// `chunks` rows with non-null embeddings, pre-normalizing each vector to unit
+/// L2 norm in bounded batches so the hot vector scan can use an unrolled dot
+/// product without touching `chunks.content` overflow pages.
+fn backfill_chunk_vectors(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResult {
+    if !column_exists(tx, "chunks", "kind") {
+        tx.execute("ALTER TABLE chunks ADD COLUMN kind VARCHAR(20) NOT NULL DEFAULT 'document'", [])?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS chunk_vectors_ai
+         AFTER INSERT ON chunks
+         WHEN NEW.embedding IS NOT NULL AND NEW.kind IN ('document', 'caption')
+         BEGIN
+             INSERT OR REPLACE INTO chunk_vectors(chunk_id, embed_fp, embedding)
+             VALUES (NEW.id, COALESCE(NEW.embed_fp, ''), NEW.embedding);
+         END;
+         CREATE TRIGGER IF NOT EXISTS chunk_vectors_au
+         AFTER UPDATE OF embedding, embed_fp, kind ON chunks
+         BEGIN
+             DELETE FROM chunk_vectors WHERE chunk_id = OLD.id;
+             INSERT INTO chunk_vectors(chunk_id, embed_fp, embedding)
+             SELECT NEW.id, COALESCE(NEW.embed_fp, ''), NEW.embedding
+             WHERE NEW.embedding IS NOT NULL AND NEW.kind IN ('document', 'caption');
+         END;",
+    )?;
+    let mut select = tx.prepare(
+        "SELECT id, COALESCE(embed_fp, ''), embedding FROM chunks \
+         WHERE id > ?1 AND embedding IS NOT NULL AND kind IN ('document', 'caption') \
+         ORDER BY id LIMIT 1000",
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO chunk_vectors (chunk_id, embed_fp, embedding) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut last_id: i64 = 0;
+    loop {
+        let mut batch: Vec<(i64, String, Vec<u8>)> = Vec::new();
+        {
+            let mut rows = select.query([last_id])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let fp: String = r.get(1)?;
+                let blob: Vec<u8> = r.get(2)?;
+                batch.push((id, fp, crate::embedder::normalize_f32_le_blob(&blob)));
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        last_id = batch.last().map(|(id, _, _)| *id).unwrap_or(last_id);
+        for (id, fp, blob) in batch {
+            ins.execute(rusqlite::params![id, fp, blob])?;
+        }
+    }
+    Ok(())
+}
+
 /// A migration hook (runs inside the migration's transaction).
 type Hook = fn(&rusqlite::Transaction) -> rusqlite_migration::HookResult;
 
@@ -573,6 +630,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/38_doc_updated_at.sql"), None, "adding document timestamps"),
     // R51.11: partial index for GET /health pending_embeddings count
     (include_str!("../migrations/39_pending_embeddings_idx.sql"), None, "indexing pending embeddings"),
+    // R51.12 / R43.10: narrow chunk_vectors table for fast pre-normalized vector scans
+    (include_str!("../migrations/40_chunk_vectors.sql"), Some(backfill_chunk_vectors), "building the vector scan table"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -1117,6 +1176,11 @@ mod tests {
             // so migration 20 has real work to do (same rule).
             conn.execute("DROP TABLE vocabulary", [])
                 .unwrap_or_else(|e| panic!("drop vocabulary: {e}"));
+            // A real v10 DB also predates R51.12 — drop chunk_vectors + triggers
+            // before dropping chunks.embed_fp (DROP COLUMN re-validates triggers).
+            conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_ai", []).unwrap();
+            conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_au", []).unwrap();
+            conn.execute("DROP TABLE IF EXISTS chunk_vectors", []).unwrap();
             // A real v10 DB also predates R45.5 — drop the provenance column,
             // index and state table so migration 22 has real work to do, and
             // seed one legacy vector (2 floats) for its one-shot backfill.
@@ -1211,7 +1275,9 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 39);
+        assert_eq!(v, 40);
+        let cv_count: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();
+        assert!(cv_count >= 1, "migration 40 must backfill embedded leaf chunks into chunk_vectors");
         assert_duplicate_items_resolved(&conn);
         assert_pdfs_scored(&conn);
         // R51.8 (migration 38): nullable doc_updated_at column on ingested_items.
@@ -1413,7 +1479,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 39);
+        assert_eq!(v, 40);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
@@ -1528,5 +1594,65 @@ mod tests {
             plan.contains("ix_chunks_embedding_null"),
             "expected ix_chunks_embedding_null in query plan: {plan}"
         );
+    }
+
+    #[test]
+    fn migration_40_chunk_vectors_backfill_and_cascade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cv40.db");
+        init_db(&path).unwrap();
+        let mut conn = open_db(&path).unwrap();
+        // Roll back to v39 to exercise Migration 40's table creation + backfill hook.
+        conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_ai", []).unwrap();
+        conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_au", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS chunk_vectors", []).unwrap();
+        conn.pragma_update(None, "user_version", 39).unwrap();
+
+        conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
+        let sid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        let iid = conn.last_insert_rowid();
+        let raw_3_4 = crate::embedder::pack_single(&[3.0, 4.0]);
+        let unit_3_4 = crate::embedder::pack_single(&[0.6, 0.8]);
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, content, embedding, embed_fp) VALUES (?1,'document','doc',?2,'ollama:nomic-embed-text:2')",
+            rusqlite::params![iid, raw_3_4],
+        )
+        .unwrap();
+        let doc_cid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, content, embedding, embed_fp) VALUES (?1,'caption','cap',?2,NULL)",
+            rusqlite::params![iid, unit_3_4],
+        )
+        .unwrap();
+        let cap_cid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, content, embedding, embed_fp) VALUES (?1,'section_summary','sum',?2,'ollama:nomic-embed-text:2')",
+            rusqlite::params![iid, unit_3_4],
+        )
+        .unwrap();
+
+        migrate_all(&mut conn);
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 40);
+
+        // Leaf chunks backfilled & normalized; summary chunk excluded.
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 2, "only document and caption chunks are backfilled");
+        let (doc_blob, doc_fp): (Vec<u8>, String) = conn
+            .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [doc_cid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(doc_blob, unit_3_4, "backfill must normalize vectors to unit L2 norm");
+        assert_eq!(doc_fp, "ollama:nomic-embed-text:2");
+        let cap_fp: String = conn
+            .query_row("SELECT embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cap_fp, "", "NULL embed_fp maps to empty string");
+
+        // Clearing embedding removes row via trigger; deleting item/source cascades.
+        conn.execute("UPDATE chunks SET embedding = NULL WHERE id = ?1", [cap_cid]).unwrap();
+        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r.get(0)).unwrap(), 0);
+        conn.execute("DELETE FROM sources WHERE id = ?1", [sid]).unwrap();
+        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap(), 0, "ON DELETE CASCADE must remove chunk_vectors rows");
     }
 }

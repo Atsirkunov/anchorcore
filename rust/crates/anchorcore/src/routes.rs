@@ -64,8 +64,9 @@ pub fn build_router(state: health::AppState) -> Router {
         // tags (R14.4)
         .route("/tags", get(tags::list_handler))
         .route("/tags/:id/chunks", get(tags::chunks_handler))
-        // qa (R2.2 + R4.5 search)
+        // qa (R2.2 + R4.5 search + R51.18 streaming)
         .route("/qa", post(qa_handler))
+        .route("/qa/stream", post(qa_stream_handler))
         .route("/qa/public", post(qa_public_handler))
         .route("/qa/search", post(search_handler))
         // settings (R6.1)
@@ -137,6 +138,24 @@ async fn qa_handler(
     let resp = answer::ask(&state.settings, &state.embedder, req, &state.data_dir, ui_caller).await?;
     report::record_ask(&question, scope, &resp);
     Ok(axum::Json(resp))
+}
+
+async fn qa_stream_handler(
+    axum::extract::State(state): axum::extract::State<health::AppState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<answer::AskRequest>,
+) -> Result<
+    axum::response::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>,
+    crate::common::ApiError,
+> {
+    let question = req.question.clone();
+    let scope = report::scope_label(req.project_id, req.public_only.unwrap_or(false));
+    let ui_caller = crate::read_gate::caller_is_ui(&headers);
+    let rx = answer::ask_stream_frames(state.settings.clone(), &state.embedder, req, &state.data_dir, ui_caller, question, scope).await?;
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|f| (Ok(axum::response::sse::Event::default().event(f.event).data(f.data)), rx))
+    });
+    Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }
 
 async fn qa_public_handler(
