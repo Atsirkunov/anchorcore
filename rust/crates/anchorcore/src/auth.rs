@@ -2,7 +2,7 @@
 //! ANCHOR_AUTH_SECRET empty → auth disabled (local). Otherwise signup/login/me.
 
 use axum::{
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -13,7 +13,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -383,11 +383,32 @@ fn is_public_path(path: &str, method: &axum::http::Method) -> bool {
     false
 }
 
+const API_TOKEN_PREFIX: &str = "ac_tok_";
+const INVITE_CODE_PREFIX: &str = "ac_inv_";
+const DEFAULT_INVITE_HOURS: i64 = 72;
+const MAX_INVITE_HOURS: i64 = 8_760;
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
 /// The signed-in account, set on the request by the auth middleware.
 #[derive(Clone, Debug)]
 pub struct AuthUser {
     pub id: i64,
     pub email: String,
+    pub role: String,
+    pub via_api_token: bool,
+    pub token_project_id: Option<i64>,
+    pub token_public_only: bool,
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -401,64 +422,172 @@ fn unauthorized(detail: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"detail": detail}))).into_response()
 }
 
-/// Accounts are never deleted, so a confirmed id is remembered for a minute
-/// instead of opening the database on every request (R50.4).
+fn forbidden(detail: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"detail": detail}))).into_response()
+}
+
+fn is_mutating(method: &axum::http::Method) -> bool {
+    !matches!(
+        *method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    )
+}
+
+/// R43.18: routes restricted to `role == "admin"` when auth is enabled.
+fn is_admin_route(path: &str, method: &axum::http::Method) -> bool {
+    if path == "/auth/invites" || path.starts_with("/auth/invites/") {
+        return true;
+    }
+    if !is_mutating(method) {
+        return false;
+    }
+    path == "/sources"
+        || path.starts_with("/sources/")
+        || path == "/settings"
+        || path.starts_with("/settings/")
+        || path.starts_with("/backup/")
+        || path == "/projects"
+        || path.starts_with("/projects/")
+        || path == "/system/sample"
+        || path.starts_with("/system/embed-model/")
+}
+
+/// R51.15: API tokens are strictly read-only — GET/HEAD/OPTIONS plus the
+/// read-only POST query surfaces (`/mcp`, `/qa*`).
+fn is_api_token_allowed(path: &str, method: &axum::http::Method) -> bool {
+    if !is_mutating(method) {
+        return true;
+    }
+    *method == axum::http::Method::POST
+        && matches!(path, "/mcp" | "/qa" | "/qa/public" | "/qa/stream" | "/qa/search")
+}
+
+/// Accounts are never deleted, so a confirmed (id, role) is remembered for a
+/// minute instead of opening the database on every request (R50.4).
 const USER_CACHE_TTL: Duration = Duration::from_secs(60);
 const USER_CACHE_CAP: usize = 1024;
-static KNOWN_USERS: OnceLock<Mutex<HashMap<(String, i64), Instant>>> = OnceLock::new();
+static KNOWN_USERS: OnceLock<Mutex<HashMap<(String, i64), (String, Instant)>>> = OnceLock::new();
 
-fn known_users() -> MutexGuard<'static, HashMap<(String, i64), Instant>> {
+fn known_users() -> MutexGuard<'static, HashMap<(String, i64), (String, Instant)>> {
     KNOWN_USERS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Fails closed: a database that can't be read means "no such user".
-async fn user_exists(data_dir: &str, uid: i64) -> bool {
+async fn user_role(data_dir: &str, uid: i64) -> Option<String> {
     let key = (data_dir.to_string(), uid);
-    if known_users().get(&key).is_some_and(|seen| seen.elapsed() < USER_CACHE_TTL) {
-        return true;
+    if let Some((role, seen)) = known_users().get(&key) {
+        if seen.elapsed() < USER_CACHE_TTL {
+            return Some(role.clone());
+        }
     }
     let dir = data_dir.to_string();
     let found = tokio::task::spawn_blocking(move || {
         let conn = crate::common::try_open_data_db(&dir).ok()?;
-        conn.query_row("SELECT 1 FROM users WHERE id=?1", [uid], |_| Ok(())).ok()
+        conn.query_row("SELECT role FROM users WHERE id=?1", [uid], |r| r.get::<_, String>(0)).ok()
     })
     .await
     .ok()
-    .flatten()
-    .is_some();
-    if found {
+    .flatten();
+    if let Some(ref role) = found {
         let mut cache = known_users();
         if cache.len() >= USER_CACHE_CAP {
             cache.clear();
         }
-        cache.insert(key, Instant::now());
+        cache.insert(key, (role.clone(), Instant::now()));
     }
     found
+}
+
+/// R51.15: authenticate a revocable scoped read-only API token (`ac_tok_...`).
+/// Fails closed on DB error or revoked/unknown hash.
+async fn authenticate_api_token(data_dir: &str, token: &str) -> Result<AuthUser, &'static str> {
+    let hash = sha256_hex(token);
+    let dir = data_dir.to_string();
+    let row = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&dir).ok()?;
+        let found = conn
+            .query_row(
+                "SELECT t.id, COALESCE(t.created_by, 0), COALESCE(u.email, ''), t.project_id, t.public_only \
+                 FROM api_tokens t LEFT JOIN users u ON u.id = t.created_by \
+                 WHERE t.token_hash = ?1 AND t.revoked_at IS NULL",
+                [&hash],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                    ))
+                },
+            )
+            .ok()?;
+        crate::common::best_effort(
+            "auth::touch_api_token",
+            conn.execute("UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?1", [found.0]),
+        );
+        Some(found)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((_tid, uid, email, project_id, public_only)) = row else {
+        return Err("Invalid or revoked API token");
+    };
+    Ok(AuthUser {
+        id: uid,
+        email,
+        role: "member".to_string(),
+        via_api_token: true,
+        token_project_id: project_id,
+        token_public_only: public_only,
+    })
 }
 
 /// One token check for the middleware and `/auth/me`.
 async fn authenticate(data_dir: &str, headers: &HeaderMap) -> Result<AuthUser, &'static str> {
     let token = bearer_token(headers).ok_or("Not authenticated")?;
+    if token.starts_with(API_TOKEN_PREFIX) {
+        return authenticate_api_token(data_dir, token).await;
+    }
     let data = decode_token(token).map_err(|_| "Invalid or expired token")?;
     let id = data.get("sub").and_then(|v| v.as_i64()).filter(|id| *id > 0).ok_or("Invalid or expired token")?;
     let email = data.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if !user_exists(data_dir, id).await {
+    let Some(role) = user_role(data_dir, id).await else {
         return Err("User not found");
-    }
-    Ok(AuthUser { id, email })
+    };
+    Ok(AuthUser {
+        id,
+        email,
+        role,
+        via_api_token: false,
+        token_project_id: None,
+        token_public_only: false,
+    })
 }
 
 pub async fn require_auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     if !auth_enabled() || is_public_path(request.uri().path(), request.method()) {
         return next.run(request).await;
     }
-    match authenticate(&state.data_dir, request.headers()).await {
-        Ok(user) => {
-            request.extensions_mut().insert(user);
-            next.run(request).await
+    let user = match authenticate(&state.data_dir, request.headers()).await {
+        Ok(u) => u,
+        Err(detail) => return unauthorized(detail),
+    };
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    if user.via_api_token {
+        if !is_api_token_allowed(&path, &method) {
+            return forbidden("API tokens are read-only");
         }
-        Err(detail) => unauthorized(detail),
+        request.headers_mut().remove(crate::read_gate::UI_CLIENT_HEADER);
+        request.headers_mut().remove(crate::read_gate::UI_TOKEN_HEADER);
     }
+    if is_admin_route(&path, &method) && user.role != "admin" {
+        return forbidden("admin role required");
+    }
+    request.extensions_mut().insert(user);
+    next.run(request).await
 }
 
 // --- Handlers ---
@@ -470,6 +599,8 @@ pub async fn status_handler() -> Json<Value> {
 pub struct AuthIn {
     pub email: String,
     pub password: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
 }
 
 type AuthErr = (StatusCode, Json<Value>);
@@ -478,26 +609,69 @@ fn join_err(e: tokio::task::JoinError) -> AuthErr {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()})))
 }
 
-/// R50.2: signup creates the first account only. Once `users` has a row,
-/// every later signup is 403 (login is unchanged). The check and the insert
-/// share one `BEGIN IMMEDIATE` write transaction, so two racing first
-/// signups can't both win; any early return rolls back on drop.
-fn insert_first_user(conn: &mut rusqlite::Connection, email: &str, hash: &str) -> Result<i64, AuthErr> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(crate::common::db_err)?;
-    let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0)).map_err(crate::common::db_err)?;
-    if taken {
+fn invite_expired(expires_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+        .unwrap_or(true)
+}
+
+fn claim_invite(tx: &rusqlite::Transaction<'_>, invite_code: Option<&str>) -> Result<(i64, String), AuthErr> {
+    let Some(code) = invite_code.map(str::trim).filter(|c| !c.is_empty()) else {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"detail": "Signup is closed: this instance already has an account. Sign in instead."})),
         ));
+    };
+    let code_hash = sha256_hex(code);
+    let inv = tx.query_row(
+        "SELECT id, role, expires_at, used_at FROM invites WHERE code_hash = ?1",
+        [&code_hash],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
+    );
+    match inv {
+        Ok((iid, role, expires_at, used_at)) if used_at.is_none() && !invite_expired(&expires_at) => Ok((iid, role)),
+        Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {
+            Err((StatusCode::FORBIDDEN, Json(json!({"detail": "Invalid or expired invite code"}))))
+        }
+        Err(e) => Err(crate::common::db_err(e)),
     }
-    tx.execute("INSERT INTO users (email, password_hash) VALUES (?1, ?2)", rusqlite::params![email, hash])
+}
+
+/// R50.2 / R43.18: first signup creates the admin account; every later signup
+/// requires a valid, unexpired, unused `invite_code` and receives the invite's
+/// role, marking `invites.used_at` atomically in the same `BEGIN IMMEDIATE` tx.
+fn insert_user(
+    conn: &mut rusqlite::Connection,
+    email: &str,
+    hash: &str,
+    invite_code: Option<&str>,
+) -> Result<(i64, String), AuthErr> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(crate::common::db_err)?;
+    let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0)).map_err(crate::common::db_err)?;
+    if !taken {
+        tx.execute("INSERT INTO users (email, password_hash, role) VALUES (?1, ?2, 'admin')", rusqlite::params![email, hash])
+            .map_err(crate::common::db_err)?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(crate::common::db_err)?;
+        return Ok((id, "admin".to_string()));
+    }
+    let (invite_id, role) = claim_invite(&tx, invite_code)?;
+    let email_taken: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1)", [email], |r| r.get(0))
+        .map_err(crate::common::db_err)?;
+    if email_taken {
+        return Err((StatusCode::CONFLICT, Json(json!({"detail": "Email already registered"}))));
+    }
+    tx.execute("INSERT INTO users (email, password_hash, role) VALUES (?1, ?2, ?3)", rusqlite::params![email, hash, &role])
         .map_err(crate::common::db_err)?;
     let id = tx.last_insert_rowid();
+    let now = chrono::Utc::now().to_rfc3339();
+    tx.execute("UPDATE invites SET used_at = ?1 WHERE id = ?2", rusqlite::params![now, invite_id])
+        .map_err(crate::common::db_err)?;
     tx.commit().map_err(crate::common::db_err)?;
-    Ok(id)
+    Ok((id, role))
 }
 
 /// Shared front half of signup/login: auth on, client not locked out, email valid.
@@ -514,9 +688,9 @@ fn admit(peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap, email_raw: 
     Ok((client, email))
 }
 
-fn token_response(user_id: i64, email: &str) -> Result<Value, AuthErr> {
+fn token_response(user_id: i64, email: &str, role: &str) -> Result<Value, AuthErr> {
     let token = create_token(user_id, email).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))))?;
-    Ok(json!({"access_token": token, "token_type": "bearer", "user": {"id": user_id, "email": email}}))
+    Ok(json!({"access_token": token, "token_type": "bearer", "user": {"id": user_id, "email": email, "role": role}}))
 }
 
 pub async fn signup_handler(
@@ -535,27 +709,28 @@ pub async fn signup_handler(
     let data_dir = state.data_dir.clone();
     let email_clone = email.clone();
     let password = payload.password;
-    let user_id = tokio::task::spawn_blocking(move || {
+    let invite_code = payload.invite_code;
+    let (user_id, role) = tokio::task::spawn_blocking(move || {
         let hash = hash_password(&password);
         let mut conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
-        insert_first_user(&mut conn, &email_clone, &hash)
+        insert_user(&mut conn, &email_clone, &hash, invite_code.as_deref())
     })
     .await
     .map_err(join_err)??;
     limiter().success(&client, &email);
-    Ok((StatusCode::CREATED, Json(token_response(user_id, &email)?)))
+    Ok((StatusCode::CREATED, Json(token_response(user_id, &email, &role)?)))
 }
 
-/// The account id when `email` + `password` match; KDF runs here, off the
-/// runtime. Unknown emails run a dummy Argon2id verify to avoid timing
+/// The account `(id, role)` when `email` + `password` match; KDF runs here, off
+/// the runtime. Unknown emails run a dummy Argon2id verify to avoid timing
 /// enumeration; legacy PBKDF2 hashes upgrade transparently to Argon2id.
-fn check_credentials(data_dir: &str, email: &str, password: &str) -> Result<Option<i64>, AuthErr> {
+fn check_credentials(data_dir: &str, email: &str, password: &str) -> Result<Option<(i64, String)>, AuthErr> {
     let conn = crate::common::try_open_data_db(data_dir).map_err(crate::common::db_err)?;
-    let row = conn.query_row("SELECT id, password_hash FROM users WHERE email=?1", [email], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    let row = conn.query_row("SELECT id, password_hash, role FROM users WHERE email=?1", [email], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     });
     match row {
-        Ok((uid, hash)) => {
+        Ok((uid, hash, role)) => {
             if !verify_password(password, &hash) {
                 return Ok(None);
             }
@@ -569,7 +744,7 @@ fn check_credentials(data_dir: &str, email: &str, password: &str) -> Result<Opti
                     ),
                 );
             }
-            Ok(Some(uid))
+            Ok(Some((uid, role)))
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
             let _ = verify_password(password, dummy_hash());
@@ -596,12 +771,12 @@ pub async fn login_handler(
     let matched = tokio::task::spawn_blocking(move || check_credentials(&data_dir, &email_clone, &password))
         .await
         .map_err(join_err)??;
-    let Some(uid) = matched else {
+    let Some((uid, role)) = matched else {
         limiter().fail(&client, &email, Instant::now());
         return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "Invalid credentials"}))));
     };
     limiter().success(&client, &email);
-    Ok(Json(token_response(uid, &email)?))
+    Ok(Json(token_response(uid, &email, &role)?))
 }
 
 pub async fn me_handler(
@@ -616,7 +791,270 @@ pub async fn me_handler(
         Some(Extension(u)) => u,
         None => authenticate(&state.data_dir, &headers).await.map_err(unauthorized)?,
     };
-    Ok(Json(json!({"id": user.id, "email": user.email})))
+    Ok(Json(json!({"id": user.id, "email": user.email, "role": user.role})))
+}
+
+async fn current_user(state: &AppState, user: Option<Extension<AuthUser>>, headers: &HeaderMap) -> Result<AuthUser, AuthErr> {
+    if !auth_enabled() {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Auth disabled"}))));
+    }
+    match user {
+        Some(Extension(u)) => Ok(u),
+        None => authenticate(&state.data_dir, headers)
+            .await
+            .map_err(|d| (StatusCode::UNAUTHORIZED, Json(json!({"detail": d})))),
+    }
+}
+
+// --- Invites (R43.18, admin-only) ---
+
+#[derive(Deserialize, Default)]
+pub struct CreateInviteIn {
+    pub role: Option<String>,
+    pub expires_hours: Option<i64>,
+}
+
+pub async fn create_invite_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateInviteIn>,
+) -> Result<(StatusCode, Json<Value>), AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    if user.role != "admin" {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"detail": "admin role required"}))));
+    }
+    let role = payload.role.unwrap_or_else(|| "member".to_string());
+    if role != "member" && role != "admin" {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "role must be 'member' or 'admin'"}))));
+    }
+    let hours = payload.expires_hours.unwrap_or(DEFAULT_INVITE_HOURS).clamp(1, MAX_INVITE_HOURS);
+    let code = format!("{INVITE_CODE_PREFIX}{}", random_hex(24));
+    let code_hash = sha256_hex(&code);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
+    let data_dir = state.data_dir.clone();
+    let role_db = role.clone();
+    let exp_db = expires_at.clone();
+    let uid = user.id;
+    let id = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        conn.execute(
+            "INSERT INTO invites (code_hash, role, created_by, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![code_hash, role_db, uid, exp_db],
+        )
+        .map_err(crate::common::db_err)?;
+        Ok::<_, AuthErr>(conn.last_insert_rowid())
+    })
+    .await
+    .map_err(join_err)??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "code": code, "role": role, "expires_at": expires_at})),
+    ))
+}
+
+pub async fn list_invites_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    if user.role != "admin" {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"detail": "admin role required"}))));
+    }
+    let data_dir = state.data_dir.clone();
+    let invites = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT id, role, created_by, expires_at, used_at, created_at FROM invites ORDER BY id DESC")
+            .map_err(crate::common::db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "created_by": r.get::<_, Option<i64>>(2)?,
+                    "expires_at": r.get::<_, String>(3)?,
+                    "used_at": r.get::<_, Option<String>>(4)?,
+                    "created_at": r.get::<_, Option<String>>(5)?,
+                }))
+            })
+            .map_err(crate::common::db_err)?;
+        Ok::<_, AuthErr>(rows.filter_map(|r| r.ok()).collect::<Vec<Value>>())
+    })
+    .await
+    .map_err(join_err)??;
+    Ok(Json(json!({"invites": invites})))
+}
+
+pub async fn delete_invite_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    if user.role != "admin" {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"detail": "admin role required"}))));
+    }
+    let data_dir = state.data_dir.clone();
+    let deleted = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        conn.execute("DELETE FROM invites WHERE id = ?1", [id]).map_err(crate::common::db_err)
+    })
+    .await
+    .map_err(join_err)??;
+    if deleted == 0 {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Invite not found"}))));
+    }
+    Ok(Json(json!({"deleted": true, "id": id})))
+}
+
+// --- Revocable scoped read-only API tokens (R51.15) ---
+
+#[derive(Deserialize)]
+pub struct CreateTokenIn {
+    pub name: String,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub public_only: bool,
+}
+
+pub async fn create_token_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateTokenIn>,
+) -> Result<(StatusCode, Json<Value>), AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.len() > 120 {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "Token name must be 1..=120 chars"}))));
+    }
+    let token = format!("{API_TOKEN_PREFIX}{}", random_hex(32));
+    let prefix: String = token.chars().take(12).collect();
+    let hash = sha256_hex(&token);
+    let project_id = payload.project_id;
+    let public_only = payload.public_only;
+    let data_dir = state.data_dir.clone();
+    let name_db = name.clone();
+    let prefix_db = prefix.clone();
+    let uid = user.id;
+    let (id, created_at) = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        if let Some(pid) = project_id {
+            let exists: bool = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)", [pid], |r| r.get(0))
+                .map_err(crate::common::db_err)?;
+            if !exists {
+                return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Project not found"}))));
+            }
+        }
+        let created_at = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO api_tokens (name, token_prefix, token_hash, created_by, project_id, public_only, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![name_db, prefix_db, hash, uid, project_id, i64::from(public_only), &created_at],
+        )
+        .map_err(crate::common::db_err)?;
+        Ok::<_, AuthErr>((conn.last_insert_rowid(), created_at))
+    })
+    .await
+    .map_err(join_err)??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": name,
+            "token": token,
+            "token_prefix": prefix,
+            "project_id": project_id,
+            "public_only": public_only,
+            "created_at": created_at,
+        })),
+    ))
+}
+
+fn map_token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "token_prefix": r.get::<_, String>(2)?,
+        "created_by": r.get::<_, Option<i64>>(3)?,
+        "project_id": r.get::<_, Option<i64>>(4)?,
+        "public_only": r.get::<_, i64>(5)? != 0,
+        "revoked_at": r.get::<_, Option<String>>(6)?,
+        "last_used_at": r.get::<_, Option<String>>(7)?,
+        "created_at": r.get::<_, Option<String>>(8)?,
+    }))
+}
+
+fn query_tokens(data_dir: &str, is_admin: bool, uid: i64) -> Result<Vec<Value>, AuthErr> {
+    let conn = crate::common::try_open_data_db(data_dir).map_err(crate::common::db_err)?;
+    if is_admin {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, token_prefix, created_by, project_id, public_only, revoked_at, last_used_at, created_at \
+                 FROM api_tokens ORDER BY id DESC",
+            )
+            .map_err(crate::common::db_err)?;
+        let rows = stmt.query_map([], map_token_row).map_err(crate::common::db_err)?;
+        return Ok(rows.filter_map(|r| r.ok()).collect());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, token_prefix, created_by, project_id, public_only, revoked_at, last_used_at, created_at \
+             FROM api_tokens WHERE created_by = ?1 ORDER BY id DESC",
+        )
+        .map_err(crate::common::db_err)?;
+    let rows = stmt.query_map([uid], map_token_row).map_err(crate::common::db_err)?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+pub async fn list_tokens_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    let data_dir = state.data_dir.clone();
+    let is_admin = user.role == "admin";
+    let uid = user.id;
+    let tokens = tokio::task::spawn_blocking(move || query_tokens(&data_dir, is_admin, uid))
+        .await
+        .map_err(join_err)??;
+    Ok(Json(json!({"tokens": tokens})))
+}
+
+pub async fn delete_token_handler(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, AuthErr> {
+    let user = current_user(&state, user, &headers).await?;
+    let data_dir = state.data_dir.clone();
+    let is_admin = user.role == "admin";
+    let uid = user.id;
+    let updated = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        if is_admin {
+            conn.execute("UPDATE api_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?1", [id])
+        } else {
+            conn.execute(
+                "UPDATE api_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?1 AND created_by = ?2",
+                rusqlite::params![id, uid],
+            )
+        }
+        .map_err(crate::common::db_err)
+    })
+    .await
+    .map_err(join_err)??;
+    if updated == 0 {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "API token not found"}))));
+    }
+    Ok(Json(json!({"revoked": true, "id": id})))
 }
 
 #[cfg(test)]
@@ -978,6 +1416,9 @@ mod tests {
             ("GET", "/system/skills/install-targets"),
             ("POST", "/system/skills/foo/install"),
             ("GET", "/auth/me"),
+            ("GET", "/auth/invites"), ("POST", "/auth/invites"), ("DELETE", "/auth/invites/1"),
+            ("GET", "/auth/tokens"), ("POST", "/auth/tokens"), ("DELETE", "/auth/tokens/1"),
+            ("POST", "/mcp"),
             ("POST", "/backup/export"),
             ("POST", "/backup/import"),
             // Unknown paths: the old hole (any non-API GET was public).

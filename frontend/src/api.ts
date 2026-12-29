@@ -1,4 +1,4 @@
-import type { AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Citation, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
+import type { ApiToken, AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Citation, CreatedApiToken, CreatedTeamInvite, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TeamInvite, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
 import type { SkillInstallResult } from "./skillHandle";
 
 export class RequestAbortedError extends Error {
@@ -113,7 +113,7 @@ function handleUnauthorized(path: string, res: Response): void {
   unauthorizedListeners.forEach((listener) => listener());
 }
 
-export type AuthUser = { id: number; email: string };
+export type AuthUser = { id: number; email: string; role?: string };
 type AuthSession = { access_token: string; token_type: string; user: AuthUser };
 
 /** `{enabled}`: open without a token, so it decides whether to show sign-in. */
@@ -281,6 +281,27 @@ function recordQuery(f: Record<string, string | number | boolean | undefined>): 
 
 export const api = {
   health: () => request<Health>("/health"),
+
+  // R51.15 / R43.18: Team auth — status, revocable API tokens & invites.
+  authStatus,
+  listApiTokens: () => request<ApiToken[]>("/auth/tokens"),
+  createApiToken: (payload: { name: string; project_id?: number | null; public_only?: boolean }) =>
+    request<CreatedApiToken>("/auth/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  revokeApiToken: (id: number) =>
+    request<{ revoked: boolean }>(`/auth/tokens/${id}`, { method: "DELETE" }),
+  listInvites: () => request<TeamInvite[]>("/auth/invites"),
+  createInvite: (payload?: { role?: "member" | "admin"; expires_hours?: number }) =>
+    request<CreatedTeamInvite>("/auth/invites", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    }),
+  deleteInvite: (id: number) =>
+    request<{ deleted: boolean }>(`/auth/invites/${id}`, { method: "DELETE" }),
 
   // R45.9: decision log + action tracker (same contract as the MCP tools).
   listDecisions: (f: DecisionFilters = {}) =>

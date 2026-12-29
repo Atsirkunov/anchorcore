@@ -632,6 +632,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/39_pending_embeddings_idx.sql"), None, "indexing pending embeddings"),
     // R51.12 / R43.10: narrow chunk_vectors table for fast pre-normalized vector scans
     (include_str!("../migrations/40_chunk_vectors.sql"), Some(backfill_chunk_vectors), "building the vector scan table"),
+    // R43.18 / R51.15: user roles, invites, and revocable scoped read-only API tokens
+    (include_str!("../migrations/41_team_tokens_and_roles.sql"), None, "adding roles, invites, and API tokens"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -1250,6 +1252,11 @@ mod tests {
             for idx in ["ix_assets_section_id", "ix_vocabulary_item_id", "ix_system_events_source_id"] {
                 conn.execute(&format!("DROP INDEX IF EXISTS {idx}"), []).unwrap();
             }
+            // A real v10 DB also predates R43.18 / R51.15 — drop roles, invites, and api_tokens
+            // before removing vec_chunks (DROP COLUMN re-validates triggers).
+            conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
+            conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
+            conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
             // A real v10 DB also predates R46.7 — drop the asset tables (their
             // triggers go with them) so migration 26 has real work to do.
             conn.execute("DROP TABLE assets", []).unwrap();
@@ -1275,7 +1282,10 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 40);
+        assert_eq!(v, 41);
+        assert!(column_exists(&conn, "users", "role"), "migration 41 adds users.role");
+        assert!(table_exists(&conn, "invites"), "migration 41 creates invites");
+        assert!(table_exists(&conn, "api_tokens"), "migration 41 creates api_tokens");
         let cv_count: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();
         assert!(cv_count >= 1, "migration 40 must backfill embedded leaf chunks into chunk_vectors");
         assert_duplicate_items_resolved(&conn);
@@ -1472,14 +1482,17 @@ mod tests {
         conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'v', x'0000803f')", [item]).unwrap();
         let copies: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap();
         assert_eq!(copies, 1, "setup: the trigger copied the vector");
-        // A real v33 DB predates migration 36's and 38's columns too.
+        // A real v33 DB predates migration 36's, 38's, and 41's schema too.
         conn.execute("DROP INDEX ix_ingested_items_pdf_suspect", []).unwrap();
         conn.execute("ALTER TABLE ingested_items DROP COLUMN pdf_suspect", []).unwrap();
         conn.execute("ALTER TABLE ingested_items DROP COLUMN doc_updated_at", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 40);
+        assert_eq!(v, 41);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
@@ -1606,6 +1619,9 @@ mod tests {
         conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_ai", []).unwrap();
         conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_au", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS chunk_vectors", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
         conn.pragma_update(None, "user_version", 39).unwrap();
 
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
@@ -1634,7 +1650,7 @@ mod tests {
 
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 40);
+        assert_eq!(v, 41);
 
         // Leaf chunks backfilled & normalized; summary chunk excluded.
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();

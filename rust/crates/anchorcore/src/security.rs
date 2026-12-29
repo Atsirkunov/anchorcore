@@ -107,6 +107,10 @@ pub fn set_listen_port(port: u16) {
     let _ = LISTEN_PORT.set(port);
 }
 
+pub fn listen_port() -> Option<u16> {
+    LISTEN_PORT.get().copied()
+}
+
 fn allow_list() -> &'static AllowList {
     ALLOW_LIST.get_or_init(|| {
         AllowList::from_env_value(
@@ -174,8 +178,8 @@ pub async fn csrf_middleware(
     }
 
     let path = request.uri().path().to_string();
-    // Exempt health, csrf endpoint, and auth status/login/signup (though those are not mutating except signup/login which should still require CSRF? but they are public auth endpoints, allow without CSRF to enable signup)
-    if path == "/health" || path == "/csrf" || path == "/auth/signup" || path == "/auth/login" || path == "/auth/status" {
+    // Exempt health, csrf endpoint, read-only MCP HTTP endpoint, and auth status/login/signup
+    if path == "/health" || path == "/csrf" || path == "/mcp" || path == "/auth/signup" || path == "/auth/login" || path == "/auth/status" {
         return Ok(next.run(request).await);
     }
 

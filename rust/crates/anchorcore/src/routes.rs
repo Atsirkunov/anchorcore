@@ -11,7 +11,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::{
     answer, assets_api, auth, backup, entities, frontend, fsbrowse, glossary, health, items, jobs,
-    mcp_setup, ollama, projects, records_api, report, sections, security, settings,
+    mcp, mcp_setup, ollama, projects, records_api, report, sections, security, settings,
     skills_setup, sources, system, tags,
 };
 
@@ -99,11 +99,17 @@ pub fn build_router(state: health::AppState) -> Router {
         .route("/system/skills/:name", get(system::skills_handler))
         .route("/system/skills/install-targets", get(skills_setup::install_targets_handler))
         .route("/system/skills/:name/install", post(skills_setup::install_handler))
-        // auth (R6.3 B40)
+        // auth (R6.3 B40, R43.18 roles & invites, R51.15 API tokens)
         .route("/auth/status", get(auth::status_handler))
         .route("/auth/signup", post(auth::signup_handler))
         .route("/auth/login", post(auth::login_handler))
         .route("/auth/me", get(auth::me_handler))
+        .route("/auth/invites", get(auth::list_invites_handler).post(auth::create_invite_handler))
+        .route("/auth/invites/:id", delete(auth::delete_invite_handler))
+        .route("/auth/tokens", get(auth::list_tokens_handler).post(auth::create_token_handler))
+        .route("/auth/tokens/:id", delete(auth::delete_token_handler))
+        // Streamable HTTP MCP (B14.2 / R51.15)
+        .route("/mcp", post(mcp::http_handler))
         // R7.1: CSRF token endpoint (public, used by SPA to fetch per-session token)
         .route("/csrf", get(security::csrf_handler))
         // backup export (R25.2)
@@ -127,11 +133,37 @@ pub fn build_router(state: health::AppState) -> Router {
         .with_state(state)
 }
 
+fn apply_ask_token_scope(req: &mut answer::AskRequest, user: Option<&auth::AuthUser>) {
+    let Some(u) = user.filter(|u| u.via_api_token) else {
+        return;
+    };
+    if let Some(pid) = u.token_project_id {
+        req.project_id = Some(pid);
+    }
+    if u.token_public_only {
+        req.public_only = Some(true);
+    }
+}
+
+fn apply_search_token_scope(req: &mut answer::SearchRequest, user: Option<&auth::AuthUser>) {
+    let Some(u) = user.filter(|u| u.via_api_token) else {
+        return;
+    };
+    if let Some(pid) = u.token_project_id {
+        req.project_id = Some(pid);
+    }
+    if u.token_public_only {
+        req.public_only = Some(true);
+    }
+}
+
 async fn qa_handler(
     axum::extract::State(state): axum::extract::State<health::AppState>,
     headers: axum::http::HeaderMap,
-    axum::Json(req): axum::Json<answer::AskRequest>,
+    user: Option<axum::Extension<auth::AuthUser>>,
+    axum::Json(mut req): axum::Json<answer::AskRequest>,
 ) -> Result<axum::Json<answer::AskResponse>, crate::common::ApiError> {
+    apply_ask_token_scope(&mut req, user.as_ref().map(|e| &e.0));
     let question = req.question.clone();
     let scope = report::scope_label(req.project_id, req.public_only.unwrap_or(false));
     let ui_caller = crate::read_gate::caller_is_ui(&headers);
@@ -143,11 +175,13 @@ async fn qa_handler(
 async fn qa_stream_handler(
     axum::extract::State(state): axum::extract::State<health::AppState>,
     headers: axum::http::HeaderMap,
-    axum::Json(req): axum::Json<answer::AskRequest>,
+    user: Option<axum::Extension<auth::AuthUser>>,
+    axum::Json(mut req): axum::Json<answer::AskRequest>,
 ) -> Result<
     axum::response::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>,
     crate::common::ApiError,
 > {
+    apply_ask_token_scope(&mut req, user.as_ref().map(|e| &e.0));
     let question = req.question.clone();
     let scope = report::scope_label(req.project_id, req.public_only.unwrap_or(false));
     let ui_caller = crate::read_gate::caller_is_ui(&headers);
@@ -161,8 +195,10 @@ async fn qa_stream_handler(
 async fn qa_public_handler(
     axum::extract::State(state): axum::extract::State<health::AppState>,
     headers: axum::http::HeaderMap,
+    user: Option<axum::Extension<auth::AuthUser>>,
     axum::Json(mut req): axum::Json<answer::AskRequest>,
 ) -> Result<axum::Json<answer::AskResponse>, crate::common::ApiError> {
+    apply_ask_token_scope(&mut req, user.as_ref().map(|e| &e.0));
     req.public_only = Some(true);
     let question = req.question.clone();
     let scope = report::scope_label(req.project_id, true);
@@ -175,8 +211,10 @@ async fn qa_public_handler(
 async fn search_handler(
     axum::extract::State(state): axum::extract::State<health::AppState>,
     headers: axum::http::HeaderMap,
-    axum::Json(req): axum::Json<answer::SearchRequest>,
+    user: Option<axum::Extension<auth::AuthUser>>,
+    axum::Json(mut req): axum::Json<answer::SearchRequest>,
 ) -> Result<axum::Json<answer::SearchResponse>, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    apply_search_token_scope(&mut req, user.as_ref().map(|e| &e.0));
     // R36.15: a malformed path_prefix is a 400 naming the expected form
     // (same check as `GET /items`), never a silently empty hit list.
     items::validate_path_prefix(req.path_prefix.as_deref())

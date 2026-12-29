@@ -619,3 +619,36 @@ export type OnboardingMachine = {
   recommended_answer_model: string;
   answer_models: AnswerModelOption[];
 };
+
+/** R51.15: long-lived, revocable read-only API token for remote MCP / REST agents. */
+export type ApiToken = {
+  id: number;
+  name: string;
+  token_prefix: string;
+  project_id: number | null;
+  public_only: boolean;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+};
+
+/** R51.15: returned once on creation — `token` is never shown again. */
+export type CreatedApiToken = ApiToken & {
+  token: string;
+};
+
+/** R43.18 / R51.15: single-use Team invite code. */
+export type TeamInvite = {
+  id: number;
+  role: string;
+  expires_at: string;
+  used_at: string | null;
+  created_at: string;
+};
+
+export type CreatedTeamInvite = {
+  id: number;
+  code: string;
+  role: string;
+  expires_at: string;
+};

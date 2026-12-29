@@ -200,11 +200,91 @@ async fn http_call(method: &str, path: &str, body: Option<Value>) -> Result<Valu
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
+enum CallCtx {
+    /// Stdio proxy mode: talks to the running app over HTTP.
+    Stdio,
+    /// Streamable HTTP `/mcp` mode: dispatches to the server's own local
+    /// loopback URL without UI headers, preserving the caller's auth.
+    LocalHttp {
+        state: crate::health::AppState,
+        auth_header: Option<String>,
+    },
+}
+
+fn local_loopback_base(data_dir: &str) -> String {
+    if let Some(port) = crate::security::listen_port() {
+        return format!("http://127.0.0.1:{port}");
+    }
+    if let Some(info) = crate::runtime::read(std::path::Path::new(data_dir)) {
+        return info.base_url();
+    }
+    DEFAULT_URL.to_string()
+}
+
+async fn local_http_call(
+    state: &crate::health::AppState,
+    auth_header: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let base = local_loopback_base(&state.data_dir);
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let client = http_client();
+    let mut req = match method {
+        "GET" => client.get(&url),
+        "POST" => client.post(&url),
+        _ => return Err(format!("unsupported method {method}")),
+    };
+    if method == "POST" && (path == "/qa" || path == "/qa/public") {
+        req = req.timeout(std::time::Duration::from_secs(ask_timeout_secs()));
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    if let Some(auth) = auth_header {
+        req = req.header("Authorization", auth);
+    }
+    if method == "POST" {
+        req = req.header("X-CSRF-Token", state.csrf_token.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| unreachable_message(&base, &e.to_string()))?;
+    if resp.status() == 404 {
+        return Err("not found".to_string());
+    }
+    if resp.status() == 503 {
+        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+        return Err(startup_message(&base, body).await);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("backend {method} {path} failed ({status}): {}", &text[..text.len().min(500)]));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+async fn call_backend(ctx: &CallCtx, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    match ctx {
+        CallCtx::Stdio => http_call(method, path, body).await,
+        CallCtx::LocalHttp { state, auth_header } => {
+            local_http_call(state, auth_header.as_deref(), method, path, body).await
+        }
+    }
+}
+
 // --- tool implementations (mirrors backend/app/mcp/tools.py) ---
 
-fn audit_mcp(tool: &str, detail: &str) {
+fn audit_mcp(ctx: &CallCtx, tool: &str, detail: &str) {
     // best-effort audit to system_events (component=mcp) — like Python backend's system_events for MCP
-    let db_path = crate::db::resolve_db_path(&mcp_data_dir().to_string_lossy());
+    let data_dir = match ctx {
+        CallCtx::Stdio => mcp_data_dir().to_string_lossy().into_owned(),
+        CallCtx::LocalHttp { state, .. } => state.data_dir.clone(),
+    };
+    let db_path = crate::db::resolve_db_path(&data_dir);
     if let Ok(conn) = crate::db::open_db(&db_path) {
         crate::common::best_effort("audit_mcp", conn.execute("INSERT INTO system_events (component, level, message, detail) VALUES ('mcp','info',?1,?2)",
             rusqlite::params![format!("mcp tool {}", tool), detail.chars().take(800).collect::<String>()]));
@@ -274,7 +354,7 @@ fn search_hit_json(h: &Value) -> Value {
     })
 }
 
-async fn tool_ask(question: &str, project_id: Option<i64>, public_only: bool, include_content: bool) -> Result<Value, String> {
+async fn tool_ask(ctx: &CallCtx, question: &str, project_id: Option<i64>, public_only: bool, include_content: bool) -> Result<Value, String> {
     if question.trim().is_empty() {
         return Err("question must be a non-empty string".to_string());
     }
@@ -289,8 +369,8 @@ async fn tool_ask(question: &str, project_id: Option<i64>, public_only: bool, in
         payload["include_content"] = json!(true);
     }
     let path = if public_only { "/qa/public" } else { "/qa" };
-    let result = http_call("POST", path, Some(payload)).await?;
-    audit_mcp("ask", &format!("q={} public_only={} hits={}", question.chars().take(80).collect::<String>(), public_only, result.get("citations").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
+    let result = call_backend(ctx, "POST", path, Some(payload)).await?;
+    audit_mcp(ctx, "ask", &format!("q={} public_only={} hits={}", question.chars().take(80).collect::<String>(), public_only, result.get("citations").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
     let answer = result.get("answer").and_then(|v| v.as_str()).unwrap_or("").chars().take(4000).collect::<String>();
     let refusal = result.get("refusal").and_then(|v| v.as_str()).map(|s| s.to_string());
     // B58: pass degradation flags through ("unknown" against an older backend).
@@ -366,7 +446,7 @@ fn build_search_payload(query: &str, k: usize, project_id: Option<i64>, public_o
     payload
 }
 
-async fn tool_search(query: &str, k: usize, project_id: Option<i64>, public_only: bool, filters: SearchFilterArgs<'_>, mode: Option<&str>) -> Result<Value, String> {
+async fn tool_search(ctx: &CallCtx, query: &str, k: usize, project_id: Option<i64>, public_only: bool, filters: SearchFilterArgs<'_>, mode: Option<&str>) -> Result<Value, String> {
     if query.trim().is_empty() {
         return Err("query must be a non-empty string".to_string());
     }
@@ -374,8 +454,8 @@ async fn tool_search(query: &str, k: usize, project_id: Option<i64>, public_only
         return Err("k must be between 1 and 50".to_string());
     }
     let payload = build_search_payload(query, k, project_id, public_only, &filters, mode);
-    let result = http_call("POST", "/qa/search", Some(payload)).await?;
-    audit_mcp("search", &format!("q={} k={} public_only={} hits={}", query.chars().take(80).collect::<String>(), k, public_only, result.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
+    let result = call_backend(ctx, "POST", "/qa/search", Some(payload)).await?;
+    audit_mcp(ctx, "search", &format!("q={} k={} public_only={} hits={}", query.chars().take(80).collect::<String>(), k, public_only, result.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
     let hits: Vec<Value> = result.get("hits").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|h| search_hit_json(&h)).collect();
     let refusal = result.get("refusal").and_then(|v| v.as_str()).map(|s| s.to_string());
     let blocked = result.get("blocked").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -385,13 +465,13 @@ async fn tool_search(query: &str, k: usize, project_id: Option<i64>, public_only
 
 /// R46.10: one image through the REST agent form (`/media/:uid?format=json`)
 /// — same gate and size cap as a direct REST caller.
-async fn tool_get_asset(asset_id: &str) -> Result<Value, String> {
+async fn tool_get_asset(ctx: &CallCtx, asset_id: &str) -> Result<Value, String> {
     let id = asset_id.trim();
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("asset_id must be the hex asset_id from a search hit's images".to_string());
     }
-    let v = http_call("GET", &format!("/media/{id}?format=json"), None).await?;
-    audit_mcp("get_asset", &format!("asset={id} size={}", v.get("size").and_then(|s| s.as_u64()).unwrap_or(0)));
+    let v = call_backend(ctx, "GET", &format!("/media/{id}?format=json"), None).await?;
+    audit_mcp(ctx, "get_asset", &format!("asset={id} size={}", v.get("size").and_then(|s| s.as_u64()).unwrap_or(0)));
     Ok(v)
 }
 
@@ -415,12 +495,12 @@ fn asset_content(v: &Value) -> Value {
     json!([{"type": "image", "data": data, "mimeType": mime}, meta_text])
 }
 
-async fn tool_get_entity(entity_id: i64) -> Result<Value, String> {
+async fn tool_get_entity(ctx: &CallCtx, entity_id: i64) -> Result<Value, String> {
     // R35.5: entity reads are gated like every other byte surface — a
     // Sensitive item under an untrusted provider fails with gated_provider
     // (the 403 reaches the agent as a tool error). Sensitivity still rides
     // along as the parent item's effective Sensitive state.
-    let v = http_call("GET", &format!("/entities/{}", entity_id), None).await.map_err(|e| if e=="not found" { format!("entity {entity_id} not found") } else { e })?;
+    let v = call_backend(ctx, "GET", &format!("/entities/{}", entity_id), None).await.map_err(|e| if e=="not found" { format!("entity {entity_id} not found") } else { e })?;
     Ok(json!({
         "id": v.get("id"),
         "item_id": v.get("item_id"),
@@ -441,12 +521,12 @@ async fn tool_get_entity(entity_id: i64) -> Result<Value, String> {
     }))
 }
 
-async fn tool_get_source(source_id: i64) -> Result<Value, String> {
-    http_call("GET", &format!("/sources/{}", source_id), None).await.map_err(|e| if e=="not found" { format!("source {source_id} not found") } else { e })
+async fn tool_get_source(ctx: &CallCtx, source_id: i64) -> Result<Value, String> {
+    call_backend(ctx, "GET", &format!("/sources/{}", source_id), None).await.map_err(|e| if e=="not found" { format!("source {source_id} not found") } else { e })
 }
 
-async fn tool_list_sources() -> Result<Value, String> {
-    let v = http_call("GET", "/sources", None).await?;
+async fn tool_list_sources(ctx: &CallCtx) -> Result<Value, String> {
+    let v = call_backend(ctx, "GET", "/sources", None).await?;
     let arr = v.as_array().cloned().unwrap_or_default();
     let sources: Vec<Value> = arr.into_iter().map(|s| json!({
         "id": s.get("id"),
@@ -475,8 +555,8 @@ async fn startup_message(base: &str, body: Value) -> String {
 
 /// R41.7: while the app upgrades its database, `memory_status` answers with
 /// the step instead of failing.
-async fn tool_memory_status() -> Result<Value, String> {
-    match http_call("GET", "/system/status", None).await {
+async fn tool_memory_status(ctx: &CallCtx) -> Result<Value, String> {
+    match call_backend(ctx, "GET", "/system/status", None).await {
         Err(msg) if msg.starts_with("AnchorCore is upgrading") || msg.starts_with("AnchorCore could not upgrade") => {
             let status = if msg.starts_with("AnchorCore is upgrading") { "starting" } else { "failed" };
             Ok(json!({"status": status, "message": msg}))
@@ -522,12 +602,12 @@ fn record_query_path(base: &str, args: &Value, keys: &[&str]) -> String {
 const DECISION_KEYS: &[&str] = &["q", "status", "source_ids", "project_id", "public_only", "limit", "offset"];
 const ACTION_KEYS: &[&str] = &["q", "owner", "state", "overdue", "source_ids", "project_id", "public_only", "limit", "offset"];
 
-async fn tool_decisions(args: &Value) -> Result<Value, String> {
-    http_call("GET", &record_query_path("/decisions", args, DECISION_KEYS), None).await
+async fn tool_decisions(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+    call_backend(ctx, "GET", &record_query_path("/decisions", args, DECISION_KEYS), None).await
 }
 
-async fn tool_actions(args: &Value) -> Result<Value, String> {
-    http_call("GET", &record_query_path("/actions", args, ACTION_KEYS), None).await
+async fn tool_actions(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+    call_backend(ctx, "GET", &record_query_path("/actions", args, ACTION_KEYS), None).await
 }
 
 // --- R36.15: item + outline reads (REST first: each tool forwards only the
@@ -554,8 +634,8 @@ fn not_found_as(what: String) -> impl Fn(String) -> String {
     move |e| if e == "not found" { format!("{what} not found") } else { e }
 }
 
-async fn tool_list_items(args: &Value) -> Result<Value, String> {
-    http_call("GET", &record_query_path("/items", args, LIST_ITEMS_KEYS), None).await
+async fn tool_list_items(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+    call_backend(ctx, "GET", &record_query_path("/items", args, LIST_ITEMS_KEYS), None).await
 }
 
 /// Item read for MCP: `text` (the REST alias) is dropped so the bytes travel
@@ -574,26 +654,26 @@ fn item_for_mcp(mut v: Value) -> Value {
     v
 }
 
-async fn tool_get_item(args: &Value) -> Result<Value, String> {
+async fn tool_get_item(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
     let id = positive_id(args, "item_id")?;
     let path = record_query_path(&format!("/items/{id}"), args, GET_ITEM_KEYS);
-    let v = http_call("GET", &path, None).await.map_err(not_found_as(format!("item {id}")))?;
-    audit_mcp("get_item", &format!("item={id} lines={}", args.get("lines").and_then(|l| l.as_str()).unwrap_or("-")));
+    let v = call_backend(ctx, "GET", &path, None).await.map_err(not_found_as(format!("item {id}")))?;
+    audit_mcp(ctx, "get_item", &format!("item={id} lines={}", args.get("lines").and_then(|l| l.as_str()).unwrap_or("-")));
     Ok(item_for_mcp(v))
 }
 
 /// Owner call 2026-10-19: nodes fold into the outline tool — `node_id`
 /// reads one node (`GET /nodes/:id`, with `include` links/text), otherwise
 /// the item's tree (`GET /items/:id/outline`).
-async fn tool_get_outline(args: &Value) -> Result<Value, String> {
+async fn tool_get_outline(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
     if args.get("node_id").is_some() {
         let nid = positive_id(args, "node_id")?;
         let path = record_query_path(&format!("/nodes/{nid}"), args, NODE_KEYS);
-        return http_call("GET", &path, None).await.map_err(not_found_as(format!("node {nid}")));
+        return call_backend(ctx, "GET", &path, None).await.map_err(not_found_as(format!("node {nid}")));
     }
     let id = positive_id(args, "item_id").map_err(|_| "item_id (or node_id) must be a positive integer".to_string())?;
     let path = record_query_path(&format!("/items/{id}/outline"), args, OUTLINE_KEYS);
-    http_call("GET", &path, None).await.map_err(not_found_as(format!("item {id}")))
+    call_backend(ctx, "GET", &path, None).await.map_err(not_found_as(format!("item {id}")))
 }
 
 fn read_tool_defs() -> Vec<Value> {
@@ -801,7 +881,72 @@ Decisions (\"what did we decide about X, is it still current?\") → decisions; 
 everything else → search, then get_item or get_outline to read the passage before you cite it. \
 Cite path and lines or section for each claim; if nothing indexed matches, say so rather than answering from general knowledge.";
 
-async fn handle_request(req: Request) -> Option<Response> {
+/// R51.15: force the API token's `project_id` / `public_only` scope onto MCP
+/// tool arguments so a scoped token can never widen its scope.
+fn apply_token_scope(args: &mut Value, user: Option<&crate::auth::AuthUser>) {
+    let Some(u) = user.filter(|u| u.via_api_token) else {
+        return;
+    };
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(pid) = u.token_project_id {
+        obj.insert("project_id".to_string(), json!(pid));
+        obj.remove("source_ids");
+    }
+    if u.token_public_only {
+        obj.insert("public_only".to_string(), json!(true));
+    }
+}
+
+async fn dispatch_tool(ctx: &CallCtx, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "ask" => {
+            let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            let pid = args.get("project_id").and_then(|v| v.as_i64());
+            let pub_only = args.get("public_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let want_content = args.get("include_content").and_then(|v| v.as_bool()).unwrap_or(false);
+            tool_ask(ctx, q, pid, pub_only, want_content).await
+        }
+        "search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let k = args.get("k").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let pid = args.get("project_id").and_then(|v| v.as_i64());
+            let pub_only = args.get("public_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let filters = SearchFilterArgs {
+                env: args.get("env").and_then(|v| v.as_str()),
+                kind: args.get("kind").and_then(|v| v.as_str()),
+                path_prefix: args.get("path_prefix").and_then(|v| v.as_str()),
+                symbol: args.get("symbol").and_then(|v| v.as_str()),
+            };
+            let mode = args.get("mode").and_then(|v| v.as_str());
+            tool_search(ctx, q, k, pid, pub_only, filters, mode).await
+        }
+        "get_entity" => {
+            let eid = args.get("entity_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            tool_get_entity(ctx, eid).await
+        }
+        "get_asset" => tool_get_asset(ctx, args.get("asset_id").and_then(|v| v.as_str()).unwrap_or("")).await,
+        "get_source" => {
+            let sid = args.get("source_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            tool_get_source(ctx, sid).await
+        }
+        "list_sources" => tool_list_sources(ctx).await,
+        "memory_status" => tool_memory_status(ctx).await,
+        "decisions" => tool_decisions(ctx, args).await,
+        "actions" => tool_actions(ctx, args).await,
+        "list_items" => tool_list_items(ctx, args).await,
+        "get_item" => tool_get_item(ctx, args).await,
+        "get_outline" => tool_get_outline(ctx, args).await,
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+async fn handle_request_with(
+    ctx: &CallCtx,
+    req: Request,
+    user: Option<&crate::auth::AuthUser>,
+) -> Option<Response> {
     let id = req.id.clone().unwrap_or(Value::Null);
     let is_notification = req.id.is_none();
     match req.method.as_str() {
@@ -823,47 +968,12 @@ async fn handle_request(req: Request) -> Option<Response> {
         "tools/call" => {
             let params = req.params.unwrap_or(json!({}));
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let res: Result<Value, String> = match name {
-                "ask" => {
-                    let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
-                    let pid = args.get("project_id").and_then(|v| v.as_i64());
-                    let pub_only = args.get("public_only").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let want_content = args.get("include_content").and_then(|v| v.as_bool()).unwrap_or(false);
-                    tool_ask(q, pid, pub_only, want_content).await
-                }
-                "search" => {
-                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let k = args.get("k").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-                    let pid = args.get("project_id").and_then(|v| v.as_i64());
-                    let pub_only = args.get("public_only").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let filters = SearchFilterArgs {
-                        env: args.get("env").and_then(|v| v.as_str()),
-                        kind: args.get("kind").and_then(|v| v.as_str()),
-                        path_prefix: args.get("path_prefix").and_then(|v| v.as_str()),
-                        symbol: args.get("symbol").and_then(|v| v.as_str()),
-                    };
-                    let mode = args.get("mode").and_then(|v| v.as_str());
-                    tool_search(q, k, pid, pub_only, filters, mode).await
-                }
-                "get_entity" => {
-                    let eid = args.get("entity_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    tool_get_entity(eid).await
-                }
-                "get_asset" => tool_get_asset(args.get("asset_id").and_then(|v| v.as_str()).unwrap_or("")).await,
-                "get_source" => {
-                    let sid = args.get("source_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    tool_get_source(sid).await
-                }
-                "list_sources" => tool_list_sources().await,
-                "memory_status" => tool_memory_status().await,
-                "decisions" => tool_decisions(&args).await,
-                "actions" => tool_actions(&args).await,
-                "list_items" => tool_list_items(&args).await,
-                "get_item" => tool_get_item(&args).await,
-                "get_outline" => tool_get_outline(&args).await,
-                _ => Err(format!("unknown tool {name}")),
+            let mut args = match params.get("arguments") {
+                Some(v) if v.is_object() => v.clone(),
+                _ => json!({}),
             };
+            apply_token_scope(&mut args, user);
+            let res = dispatch_tool(ctx, name, &args).await;
             match res {
                 Ok(val) => {
                     let content = if name == "get_asset" {
@@ -887,6 +997,39 @@ async fn handle_request(req: Request) -> Option<Response> {
                 Some(Response { jsonrpc: "2.0".to_string(), id, result: None, error: Some(json!({"code": -32601, "message": format!("Method not found: {}", req.method)})) })
             }
         }
+    }
+}
+
+async fn handle_request(req: Request) -> Option<Response> {
+    handle_request_with(&CallCtx::Stdio, req, None).await
+}
+
+/// B14.2 / R51.15: Streamable HTTP MCP endpoint (`POST /mcp`).
+/// Accepts a JSON-RPC 2.0 request, returns JSON-RPC 2.0 response as
+/// `application/json`, or `202 Accepted` for notifications with no `id`.
+pub async fn http_handler(
+    axum::extract::State(state): axum::extract::State<crate::health::AppState>,
+    headers: axum::http::HeaderMap,
+    user: Option<axum::Extension<crate::auth::AuthUser>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let req: Request = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}});
+            return (StatusCode::BAD_REQUEST, axum::Json(err)).into_response();
+        }
+    };
+    let auth_header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ctx = CallCtx::LocalHttp { state, auth_header };
+    match handle_request_with(&ctx, req, user.as_ref().map(|e| &e.0)).await {
+        Some(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
@@ -1151,7 +1294,7 @@ mod tests {
         let mock = spawn_ask_mock_with(false, body).await;
         let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", &mock.base);
-        let v = tool_ask("q", None, false, false).await;
+        let v = tool_ask(&CallCtx::Stdio, "q", None, false, false).await;
         if let Some(u) = saved_url {
             std::env::set_var("ANCHOR_BACKEND_URL", u);
         } else {
@@ -1250,7 +1393,7 @@ mod tests {
         let mock = spawn_path_echo_mock().await;
         let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", &mock.base);
-        let v = tool_actions(&serde_json::json!({"owner": "Alex", "state": "open"})).await;
+        let v = tool_actions(&CallCtx::Stdio, &serde_json::json!({"owner": "Alex", "state": "open"})).await;
         if let Some(u) = saved_url {
             std::env::set_var("ANCHOR_BACKEND_URL", u);
         } else {
@@ -1284,7 +1427,7 @@ mod tests {
         let mock = spawn_fixed_mock(status, body.to_string()).await;
         let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", &mock.base);
-        let v = tool_get_asset(id).await;
+        let v = tool_get_asset(&CallCtx::Stdio, id).await;
         match saved_url {
             Some(u) => std::env::set_var("ANCHOR_BACKEND_URL", u),
             None => std::env::remove_var("ANCHOR_BACKEND_URL"),
@@ -1381,9 +1524,9 @@ mod tests {
         let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", base);
         let v = match tool {
-            "tool_list_items" => tool_list_items(&args).await,
-            "tool_get_item" => tool_get_item(&args).await,
-            _ => tool_get_outline(&args).await,
+            "tool_list_items" => tool_list_items(&CallCtx::Stdio, &args).await,
+            "tool_get_item" => tool_get_item(&CallCtx::Stdio, &args).await,
+            _ => tool_get_outline(&CallCtx::Stdio, &args).await,
         };
         match saved_url {
             Some(u) => std::env::set_var("ANCHOR_BACKEND_URL", u),
@@ -1462,8 +1605,8 @@ mod tests {
         let mock = spawn_fixed_mock("503 Service Unavailable", body.to_string()).await;
         let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", &mock.base);
-        let status = tool_memory_status().await;
-        let sources = tool_list_sources().await;
+        let status = tool_memory_status(&CallCtx::Stdio).await;
+        let sources = tool_list_sources(&CallCtx::Stdio).await;
         match saved_url {
             Some(u) => std::env::set_var("ANCHOR_BACKEND_URL", u),
             None => std::env::remove_var("ANCHOR_BACKEND_URL"),

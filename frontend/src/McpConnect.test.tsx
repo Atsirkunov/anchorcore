@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
-import { McpConnectCard } from "./McpConnect";
+import { isRemoteDeployment, McpConnectCard } from "./McpConnect";
 import type { McpClient, McpInfo } from "./types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -138,5 +138,52 @@ describe("McpConnectCard", () => {
     });
     expect(disconnect).toHaveBeenCalledWith("claude-code");
     expect(host.textContent).toContain("config locked");
+  });
+
+  it("detects remote vs loopback hostnames (R51.15)", () => {
+    expect(isRemoteDeployment("localhost")).toBe(false);
+    expect(isRemoteDeployment("127.0.0.1")).toBe(false);
+    expect(isRemoteDeployment("::1")).toBe(false);
+    expect(isRemoteDeployment("[::1]")).toBe(false);
+    expect(isRemoteDeployment("docs.acme.internal")).toBe(true);
+    expect(isRemoteDeployment("10.0.0.12")).toBe(true);
+  });
+
+  it("renders Streamable HTTP laptop connect panel on remote hostnames without probing local clients (R51.15)", async () => {
+    const locDesc = Object.getOwnPropertyDescriptor(window, "location")!;
+    Object.defineProperty(window, "location", {
+      value: { origin: "https://docs.acme.internal", hostname: "docs.acme.internal" },
+      configurable: true,
+    });
+    const sysSpy = vi.spyOn(api, "systemMcp").mockResolvedValue(MCP);
+    const clientsSpy = vi.spyOn(api, "mcpClients").mockResolvedValue({ clients: CLIENTS });
+    const skillSpy = vi.spyOn(api, "fetchSkill").mockResolvedValue("# ask-docs skill");
+    const createObjUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+    const revokeObjUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      const host = await renderCard();
+      expect(sysSpy).toHaveBeenCalled();
+      expect(clientsSpy).not.toHaveBeenCalled();
+      expect(host.textContent).toContain("Connect from your laptop (Streamable HTTP MCP)");
+      expect(host.textContent).toContain("https://docs.acme.internal/mcp");
+      expect(host.textContent).toContain(
+        'claude mcp add --transport http anchorcore https://docs.acme.internal/mcp --header "Authorization: Bearer <YOUR_API_TOKEN>"'
+      );
+      const pre = host.querySelector("pre");
+      const parsed = JSON.parse(pre?.textContent ?? "{}");
+      expect(parsed.mcpServers.anchorcore.url).toBe("https://docs.acme.internal/mcp");
+      expect(parsed.mcpServers.anchorcore.headers.Authorization).toBe("Bearer <YOUR_API_TOKEN>");
+
+      const dlBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("ask-docs"))!;
+      await act(async () => {
+        dlBtn.click();
+      });
+      await act(async () => {});
+      expect(skillSpy).toHaveBeenCalledWith("ask-docs");
+      expect(createObjUrl).toHaveBeenCalled();
+      expect(revokeObjUrl).toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "location", locDesc);
+    }
   });
 });

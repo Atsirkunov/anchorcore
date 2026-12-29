@@ -4,9 +4,10 @@
 > to AnchorCore's memory — locally or against a shared instance — and
 > consume it with full provenance.
 > Status: **shipped** — `anchorcore mcp` (same binary, stdio, 12 read-only
-> tools, `public_only` gate, ask/search audit). Every tool has a REST
-> equivalent (the `ask-docs` skill), so no feature is MCP-only. HTTP
-> transport and write-back are planned (B14.2/B14.3).
+> tools, `public_only` gate, ask/search audit) AND Streamable HTTP `POST /mcp`
+> (B14.2 / R51.15, same 12 read-only tools, revocable scoped API tokens).
+> Every tool has a REST equivalent (the `ask-docs` skill), so no feature is
+> MCP-only. Write-back is planned (B14.3).
 
 ---
 
@@ -203,30 +204,37 @@ Details: stdio JSON-RPC (`initialize`/`tools/list`/`tools/call`); every `ask`/`s
 call is logged to `system_events` (`component='mcp'`, visible under
 `GET /system/errors?component=mcp`).
 
-### 3.2 Centralized — streamable HTTP (planned, B14.2)
+### 3.2 Centralized — streamable HTTP (shipped, B14.2 / R51.15)
 
-MCP **streamable HTTP transport mounted on the same Axum app**, e.g.
-`POST https://your-host/mcp`:
+MCP **streamable HTTP transport mounted on the same Axum app** at
+`POST /mcp`:
 
 ```bash
-claude mcp add anchorcore --transport http https://your-host/mcp
+claude mcp add anchorcore --transport http https://your-host/mcp \
+  --header "Authorization: Bearer ac_tok_..."
 ```
 
 - One process serves UI + REST API + MCP — no extra runtime.
-- Bearer-token auth (see §4) — opt-in; disabled on localhost by default.
-- This is the hook for the v2 team story: shared memory that every agent in
-  the org reads from.
+- Accepts JSON-RPC 2.0 requests (`initialize`, `tools/list`, `tools/call`, `ping`)
+  and returns `application/json` (or `202 Accepted` for notifications with no `id`).
+- Works in Personal mode (auth off, no CSRF header needed) and Team mode
+  (auth on with a Bearer API token `ac_tok_...` or JWT).
+- **Scoped read-only API tokens (`POST /auth/tokens`):** prefix `ac_tok_<64 hex>`,
+  stored as SHA-256 hash only, revocable via `DELETE /auth/tokens/:id`. Tokens
+  are strictly read-only (`GET`/`HEAD`/`OPTIONS` plus `/mcp`, `/qa`, `/qa/public`,
+  `/qa/stream`, `/qa/search`), strip any UI headers so they never bypass the
+  Sensitive gate, and enforce their optional `project_id` / `public_only` scope
+  on every tool call so a caller can never widen its scope.
 
 ## 4. Auth & Auditing
 
 | Concern | Approach |
 |---|---|
-| Transport (HTTP, planned) | Bearer token in `Authorization` header (MCP HTTP spec) |
-| Config | `ANCHOR_MCP_TOKEN` (secret; read from env, never in DB/logs) |
+| Transport (HTTP) | Bearer token in `Authorization` header (`ac_tok_...` API token or JWT) |
+| API tokens | Created via `POST /auth/tokens` (optional `project_id`, `public_only`), revoked via `DELETE /auth/tokens/:id`; only SHA-256 hash stored |
 | Localhost | stdio needs no token; binds 127.0.0.1 |
-| Permission tiers (v2) | read-only key vs write-back key; per-team scoping |
+| Permission tiers | Read-only API tokens (shipped); write-back tokens planned (v2) |
 | Audit | Every `ask`/`search` call writes a `system_events` row (`component='mcp'`: tool, query sketch, hit counts) — "who asked what" is always answerable |
-| Rate limiting | Simple per-token sliding window (v2; cheap, do it when tokens exist) |
 
 ## 5. Write-back (v2, planned)
 
