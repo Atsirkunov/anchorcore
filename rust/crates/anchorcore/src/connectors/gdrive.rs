@@ -1,17 +1,40 @@
 use super::{ConnectorError, IngestionDoc};
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::Mutex;
 
 const DEFAULT_BASE: &str = "https://www.googleapis.com/drive/v3";
+const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const LIST_FIELDS: &str = "nextPageToken, files(id, name, mimeType, modifiedTime, size, parents, trashed)";
 /// R43.13/R51.16: cap a single Drive download so one huge file cannot OOM sync.
 const MAX_DRIVE_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
 /// Cap aggregate raw Office/PDF package bytes retained in RAM per sync batch.
 const MAX_BATCH_PACKAGE_BYTES: usize = 200 * 1024 * 1024;
+/// Cap upstream error body snippets in ConnectorError messages.
+const MAX_ERROR_BODY_BYTES: usize = 300;
+
+struct OAuthClient {
+    client_id: String,
+    client_secret: String,
+    token_url: String,
+}
+
+struct TokenState {
+    access_token: String,
+    refresh_token: String,
+}
+
+struct TokenPersist {
+    store: crate::secrets::SecretStore,
+    source_id: i64,
+}
 
 pub struct GDriveConnector {
     folder_id: String,
-    token: String,
+    tokens: Mutex<TokenState>,
+    token_key: &'static str,
+    oauth: Option<OAuthClient>,
+    persist: Option<TokenPersist>,
     drive_id: String,
     /// Drive API root (`base_url` config; tests point it at a mock).
     base: String,
@@ -46,22 +69,63 @@ fn build_drive_query(folder_id: &str, since_cursor: &str) -> String {
     q
 }
 
+fn config_str(config: &Value, key: &str) -> String {
+    config.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+}
+
+fn encode_form(pairs: &[(&str, &str)]) -> String {
+    let mut u = reqwest::Url::parse("http://localhost").unwrap();
+    {
+        let mut qp = u.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(k, v);
+        }
+    }
+    u.query().unwrap_or("").to_string()
+}
+
 impl GDriveConnector {
     pub fn new(config: &serde_json::Value) -> Result<Self, ConnectorError> {
-        let folder_id = config.get("folder_id").and_then(|v| v.as_str())
-            .or_else(|| config.get("folder").and_then(|v| v.as_str()))
-            .unwrap_or("").trim().to_string();
-        let token = config.get("token").and_then(|v| v.as_str())
-            .or_else(|| config.get("access_token").and_then(|v| v.as_str()))
-            .unwrap_or("").trim().to_string();
-        let drive_id = config.get("drive_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        if folder_id.is_empty() { return Err(ConnectorError("gdrive connector requires folder_id".to_string())); }
-        if token.is_empty() { return Err(ConnectorError("gdrive connector requires token".to_string())); }
-        let base = config.get("base_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_BASE).trim_end_matches('/').to_string();
+        let folder_id = {
+            let f = config_str(config, "folder_id");
+            if f.is_empty() { config_str(config, "folder") } else { f }
+        };
+        if folder_id.is_empty() {
+            return Err(ConnectorError("gdrive connector requires folder_id".to_string()));
+        }
+        let raw_token = config_str(config, "token");
+        let raw_access = config_str(config, "access_token");
+        let (access_token, token_key) = if !raw_token.is_empty() {
+            (raw_token, "token")
+        } else if !raw_access.is_empty() {
+            (raw_access, "access_token")
+        } else {
+            (String::new(), "access_token")
+        };
+        let refresh_token = config_str(config, "refresh_token");
+        let client_id = config_str(config, "client_id");
+        let client_secret = config_str(config, "client_secret");
+        let oauth = if !refresh_token.is_empty() && !client_id.is_empty() && !client_secret.is_empty() {
+            Some(OAuthClient { client_id, client_secret, token_url: DEFAULT_TOKEN_URL.to_string() })
+        } else {
+            None
+        };
+        if access_token.is_empty() && oauth.is_none() {
+            return Err(ConnectorError(
+                "gdrive connector requires token (or refresh_token + client_id + client_secret)".to_string(),
+            ));
+        }
+        let drive_id = config_str(config, "drive_id");
+        let base_raw = config_str(config, "base_url");
+        let base = if base_raw.is_empty() { DEFAULT_BASE } else { &base_raw }
+            .trim_end_matches('/')
+            .to_string();
         Ok(Self {
             folder_id,
-            token,
+            tokens: Mutex::new(TokenState { access_token, refresh_token }),
+            token_key,
+            oauth,
+            persist: None,
             drive_id,
             base,
             max_download_bytes: MAX_DRIVE_DOWNLOAD_BYTES,
@@ -69,7 +133,136 @@ impl GDriveConnector {
         })
     }
 
-    fn headers(&self) -> String { format!("Bearer {}", self.token) }
+    /// Attach a `SecretStore` + `source_id` so OAuth token refreshes persist
+    /// the new access token (and any rotated refresh token) across syncs.
+    pub fn with_secret_store(mut self, store: crate::secrets::SecretStore, source_id: i64) -> Self {
+        self.persist = Some(TokenPersist { store, source_id });
+        self
+    }
+
+    /// Convenience wrapper around [`Self::with_secret_store`] for callers that
+    /// have `data_dir` and `source_id`.
+    pub fn with_data_dir(self, data_dir: &str, source_id: i64) -> Self {
+        let store = crate::secrets::SecretStore::new(std::path::PathBuf::from(data_dir).join("secrets.enc"));
+        self.with_secret_store(store, source_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_url(mut self, url: impl Into<String>) -> Self {
+        if let Some(oauth) = self.oauth.as_mut() {
+            oauth.token_url = url.into();
+        }
+        self
+    }
+
+    fn current_token(&self) -> String {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).access_token.clone()
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}", self.current_token())
+    }
+
+    fn persist_tokens(&self, access_token: &str, refresh_token: Option<&str>) {
+        let Some(persist) = &self.persist else { return };
+        let key = crate::secrets::source_secret_key(persist.source_id, self.token_key);
+        persist.store.set(&key, access_token);
+        if let Some(rt) = refresh_token {
+            let rkey = crate::secrets::source_secret_key(persist.source_id, "refresh_token");
+            persist.store.set(&rkey, rt);
+        }
+    }
+
+    async fn ensure_token(&self, client: &Client) -> Result<(), ConnectorError> {
+        if self.current_token().is_empty() {
+            self.refresh_access_token(client).await?;
+        }
+        Ok(())
+    }
+
+    /// R43.14: exchange `refresh_token` for a fresh OAuth2 access token, update
+    /// in-memory state, and persist to `SecretStore` when attached.
+    async fn refresh_access_token(&self, client: &Client) -> Result<(), ConnectorError> {
+        let Some(oauth) = &self.oauth else {
+            return Err(ConnectorError("Drive auth failed (401) — token expired".to_string()));
+        };
+        let refresh_token = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).refresh_token.clone();
+        if refresh_token.is_empty() {
+            return Err(ConnectorError("Drive auth failed (401) — missing refresh_token".to_string()));
+        }
+        let form = encode_form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &oauth.client_id),
+            ("client_secret", &oauth.client_secret),
+            ("refresh_token", &refresh_token),
+        ]);
+        let resp = client
+            .post(&oauth.token_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(form)
+            .send()
+            .await
+            .map_err(|e| ConnectorError(format!("Drive token refresh failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet = crate::common::truncate(&body, MAX_ERROR_BODY_BYTES);
+            return Err(ConnectorError(format!("Drive token refresh failed ({status}): {snippet}")));
+        }
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| ConnectorError(format!("Drive token refresh invalid JSON: {e}")))?;
+        let new_token = data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ConnectorError("Drive token refresh response missing access_token".to_string()))?;
+        let new_refresh = data
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        {
+            let mut guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            guard.access_token = new_token.to_string();
+            if let Some(ref rt) = new_refresh {
+                guard.refresh_token = rt.clone();
+            }
+        }
+        self.persist_tokens(new_token, new_refresh.as_deref());
+        tracing::info!("gdrive OAuth access token refreshed");
+        Ok(())
+    }
+
+    async fn do_get(
+        &self,
+        client: &Client,
+        url: &str,
+        params: Option<&[(&str, String)]>,
+    ) -> Result<reqwest::Response, ConnectorError> {
+        let mut req = client.get(url).header("Authorization", self.auth_header());
+        if let Some(p) = params {
+            req = req.query(p);
+        }
+        req.send().await.map_err(|e| ConnectorError(e.to_string()))
+    }
+
+    async fn send_authed_get(
+        &self,
+        client: &Client,
+        url: &str,
+        params: Option<&[(&str, String)]>,
+    ) -> Result<reqwest::Response, ConnectorError> {
+        let resp = self.do_get(client, url, params).await?;
+        if resp.status().as_u16() == 401 && self.oauth.is_some() {
+            self.refresh_access_token(client).await?;
+            return self.do_get(client, url, params).await;
+        }
+        Ok(resp)
+    }
 
     fn retain_package(&self, name: &str, text: &str, bytes: Vec<u8>, package_bytes: &mut usize) -> Option<std::sync::Arc<Vec<u8>>> {
         if !text.contains(crate::assets::EMBEDDED_SCHEME) {
@@ -144,6 +337,7 @@ impl GDriveConnector {
     /// download/decode so a sync never hard-deletes them.
     pub async fn fetch_with_skipped(&self, since_cursor: &str) -> Result<(Vec<IngestionDoc>, Vec<String>, String), ConnectorError> {
         let client = super::http_client(60)?;
+        self.ensure_token(&client).await?;
         let mut batch = SyncBatch {
             docs: Vec::new(),
             skipped: Vec::new(),
@@ -153,6 +347,7 @@ impl GDriveConnector {
         let mut page_token: Option<String> = None;
         let q = build_drive_query(&self.folder_id, since_cursor);
         let all_drives = if self.drive_id.is_empty() { "false" } else { "true" };
+        let list_url = format!("{}/files", self.base);
 
         loop {
             let mut params = vec![
@@ -164,12 +359,16 @@ impl GDriveConnector {
                 ("supportsAllDrives", all_drives.to_string()),
             ];
             if let Some(t) = &page_token { params.push(("pageToken", t.clone())); }
-            let resp = client.get(format!("{}/files", self.base))
-                .header("Authorization", self.headers())
-                .query(&params)
-                .send().await.map_err(|e| ConnectorError(e.to_string()))?;
-            if resp.status().as_u16()==401 { return Err(ConnectorError("Drive auth failed (401) — token expired".to_string())); }
-            if !resp.status().is_success() { return Err(ConnectorError(format!("Drive {}: {}", resp.status(), resp.text().await.unwrap_or_default()))); }
+            let resp = self.send_authed_get(&client, &list_url, Some(&params)).await?;
+            if resp.status().as_u16() == 401 {
+                return Err(ConnectorError("Drive auth failed (401) — token expired".to_string()));
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let snippet = crate::common::truncate(&body, MAX_ERROR_BODY_BYTES);
+                return Err(ConnectorError(format!("Drive {status}: {snippet}")));
+            }
             let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
             for f in data.get("files").and_then(|v| v.as_array()).unwrap_or(&vec![]) {
                 self.parse_file(&client, f, &mut batch).await;
@@ -190,8 +389,13 @@ impl GDriveConnector {
             Some(m) => format!("{}/files/{}/export?mimeType={}", self.base, file_id, m),
             None => format!("{}/files/{}?alt=media", self.base, file_id),
         };
-        let mut resp = client.get(&url).header("Authorization", self.headers()).send().await.map_err(|e| ConnectorError(e.to_string()))?;
-        if !resp.status().is_success() { return Err(ConnectorError(format!("download {}: {}", resp.status(), resp.text().await.unwrap_or_default()))); }
+        let mut resp = self.send_authed_get(client, &url, None).await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet = crate::common::truncate(&body, MAX_ERROR_BODY_BYTES);
+            return Err(ConnectorError(format!("download {status}: {snippet}")));
+        }
         if let Some(len) = resp.content_length() {
             if len > self.max_download_bytes {
                 return Err(ConnectorError(format!("download too large ({len} bytes, limit {})", self.max_download_bytes)));
@@ -423,5 +627,175 @@ pub(crate) mod tests {
         assert_eq!(docs.len(), 2);
         assert!(docs[0].package.is_some(), "first package fits within cap");
         assert!(docs[1].package.is_none(), "second package exceeds batch cap");
+    }
+
+    async fn read_http_request(s: &mut tokio::net::TcpStream) -> (String, String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = s.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 { break; }
+            raw.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_len { break; }
+            }
+        }
+        let end = header_end.unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+        let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        let auth = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        (target, auth, body)
+    }
+
+    async fn spawn_oauth_mock(expected_token: &'static str, new_refresh: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let h = hits.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let (target, auth, req_body) = read_http_request(&mut s).await;
+                h.lock().unwrap().push(target.clone());
+                let (status, reason, body) = if target == "/token" {
+                    let ok = req_body.contains("grant_type=refresh_token")
+                        && req_body.contains("client_id=cid")
+                        && req_body.contains("client_secret=csec")
+                        && req_body.contains("refresh_token=old-rt");
+                    if ok {
+                        let mut payload = serde_json::json!({"access_token": expected_token});
+                        if let Some(rt) = new_refresh {
+                            payload["refresh_token"] = serde_json::Value::String(rt.to_string());
+                        }
+                        (200, "OK", payload.to_string().into_bytes())
+                    } else {
+                        (400, "Bad Request", b"{\"error\":\"invalid_grant\"}".to_vec())
+                    }
+                } else if auth != format!("Bearer {expected_token}") {
+                    (401, "Unauthorized", b"{\"error\":\"expired\"}".to_vec())
+                } else if target.starts_with("/files?") {
+                    let listing = serde_json::json!({"files": [{
+                        "id": "f1", "name": "notes.txt", "mimeType": "text/plain", "modifiedTime": "2026-10-20T10:00:00Z"
+                    }]});
+                    (200, "OK", listing.to_string().into_bytes())
+                } else if target == "/files/f1?alt=media" {
+                    (200, "OK", b"refreshed content".to_vec())
+                } else {
+                    (404, "Not Found", b"{}".to_vec())
+                };
+                let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        (format!("http://{addr}"), hits, task)
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_on_401_retries_and_persists_tokens() {
+        let (base, hits, _task) = spawn_oauth_mock("fresh-tok", Some("rotated-rt")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
+        let gc = GDriveConnector::new(&serde_json::json!({
+            "folder_id": "f",
+            "token": "expired-tok",
+            "refresh_token": "old-rt",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "base_url": base,
+        }))
+        .unwrap()
+        .with_token_url(format!("{base}/token"))
+        .with_secret_store(store, 7);
+
+        let (docs, skipped, _) = gc.fetch_with_skipped("").await.unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].text, "refreshed content");
+        let recorded = hits.lock().unwrap().clone();
+        assert_eq!(recorded.iter().filter(|h| h.as_str() == "/token").count(), 1, "{recorded:?}");
+        assert_eq!(recorded.iter().filter(|h| h.starts_with("/files?")).count(), 2, "initial 401 + retry: {recorded:?}");
+
+        let check = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
+        assert_eq!(check.get(&crate::secrets::source_secret_key(7, "token")).as_deref(), Some("fresh-tok"));
+        assert_eq!(check.get(&crate::secrets::source_secret_key(7, "refresh_token")).as_deref(), Some("rotated-rt"));
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_upfront_when_access_token_empty() {
+        let (base, hits, _task) = spawn_oauth_mock("fresh-tok", None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
+        let gc = GDriveConnector::new(&serde_json::json!({
+            "folder_id": "f",
+            "refresh_token": "old-rt",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "base_url": base,
+        }))
+        .unwrap()
+        .with_token_url(format!("{base}/token"))
+        .with_secret_store(store, 9);
+
+        let (docs, skipped, _) = gc.fetch_with_skipped("").await.unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].text, "refreshed content");
+        let recorded = hits.lock().unwrap().clone();
+        assert_eq!(recorded.iter().filter(|h| h.as_str() == "/token").count(), 1, "{recorded:?}");
+        assert_eq!(recorded.iter().filter(|h| h.starts_with("/files?")).count(), 1, "refreshed before first list call: {recorded:?}");
+
+        let check = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
+        assert_eq!(check.get(&crate::secrets::source_secret_key(9, "access_token")).as_deref(), Some("fresh-tok"));
+    }
+
+    #[tokio::test]
+    async fn multibyte_utf8_error_body_is_truncated_safely() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _task = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let _ = read_http_request(&mut s).await;
+            // Multi-byte chars ('é'=2, '中'=3, '🚀'=4 = 9 bytes * 60 = 540 bytes)
+            // straddling the 300-byte truncation boundary.
+            let body = "é中🚀".repeat(60);
+            let resp = format!("HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.write_all(body.as_bytes()).await;
+        });
+        let gc = GDriveConnector::new(&serde_json::json!({
+            "folder_id": "f",
+            "token": "t",
+            "base_url": format!("http://{addr}"),
+        }))
+        .unwrap();
+        let err = gc.fetch_with_skipped("").await.unwrap_err().0;
+        assert!(err.starts_with("Drive 500"), "{err}");
+        assert!(err.len() <= 340, "error body must be bounded, got {} bytes", err.len());
     }
 }

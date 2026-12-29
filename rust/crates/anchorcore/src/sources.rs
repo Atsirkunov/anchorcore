@@ -868,6 +868,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gdrive_oauth_refresh_fields_are_keychain_backed() {
+        let _lock = crate::secrets::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ANCHOR_SECRETS_NO_KEYRING").ok();
+        std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", "1");
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let mut cfg = serde_json::json!({
+            "folder_id": "fld123",
+            "client_id": "cid-1",
+            "client_secret": "csec-1",
+            "refresh_token": "rt-1",
+        });
+        let secrets = take_secrets(&mut cfg);
+        apply_secrets(&data_dir, 5, &secrets);
+        assert_eq!(cfg, serde_json::json!({"folder_id": "fld123"}));
+
+        let store = secret_store(&data_dir);
+        assert_eq!(store.get(&crate::secrets::source_secret_key(5, "client_id")).as_deref(), Some("cid-1"));
+        assert_eq!(store.get(&crate::secrets::source_secret_key(5, "client_secret")).as_deref(), Some("csec-1"));
+        assert_eq!(store.get(&crate::secrets::source_secret_key(5, "refresh_token")).as_deref(), Some("rt-1"));
+
+        let mut out = serde_json::json!({"folder_id": "fld123"});
+        mask_secrets(&data_dir, 5, &mut out);
+        assert_eq!(out["client_id"], "***set***");
+        assert_eq!(out["client_secret"], "***set***");
+        assert_eq!(out["refresh_token"], "***set***");
+
+        match prev {
+            Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
+            None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
+    }
+
     /// R50.12: the project picker calls the real connector — with form
     /// credentials, or with a saved source's stored token (only toward its
     /// stored URL) — and never echoes a secret.

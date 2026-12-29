@@ -314,6 +314,19 @@ pub fn require_row(
     }
 }
 
+/// Return the longest UTF-8 prefix of `s` whose byte length is at most
+/// `max_bytes`. Never panics when a multi-byte character straddles the cut.
+pub fn truncate(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Serializes `ANCHOR_TRUSTED_PROVIDERS`/`ANCHOR_CLOUD_TRUST` mutation
 /// between test modules (scheduler's backfill-gate tests share it).
 #[cfg(test)]
@@ -325,6 +338,26 @@ mod tests {
 
     fn pragma(conn: &rusqlite::Connection, name: &str) -> i64 {
         conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn truncate_respects_utf8_char_boundaries() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello", 3), "hel");
+        assert_eq!(truncate("hello", 0), "");
+        // 2-byte ('é' = 2 bytes), 3-byte ('中' = 3 bytes), 4-byte ('🚀' = 4 bytes)
+        let s = "aé中🚀z"; // byte offsets: a=0..1, é=1..3, 中=3..6, 🚀=6..10, z=10..11
+        assert_eq!(truncate(s, 1), "a");
+        assert_eq!(truncate(s, 2), "a");
+        assert_eq!(truncate(s, 3), "aé");
+        assert_eq!(truncate(s, 4), "aé");
+        assert_eq!(truncate(s, 5), "aé");
+        assert_eq!(truncate(s, 6), "aé中");
+        assert_eq!(truncate(s, 7), "aé中");
+        assert_eq!(truncate(s, 9), "aé中");
+        assert_eq!(truncate(s, 10), "aé中🚀");
+        assert_eq!(truncate(s, 11), s);
     }
 
     #[test]

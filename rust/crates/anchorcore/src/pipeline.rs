@@ -200,7 +200,9 @@ async fn fetch_docs(connector_type: &str, config: &serde_json::Value, source_id:
             (docs, skipped)
         }
         "gdrive" => {
-            let gc = GDriveConnector::new(config).map_err(|e| e.to_string())?;
+            let gc = GDriveConnector::new(config)
+                .map_err(|e| e.to_string())?
+                .with_data_dir(data_dir, source_id);
             let (docs, skipped, _cursor) = gc.fetch_with_skipped("").await.map_err(|e| e.to_string())?;
             (docs, skipped)
         }
@@ -553,6 +555,103 @@ enum FileOutcome {
     Classified(usize),
 }
 
+/// R48.23: outcome of one off-runtime poll of a job's slot state.
+enum SlotPoll {
+    Running,
+    Pending,
+    Terminal,
+    /// Transient DB/open error (e.g. busy/locked) — retried up to
+    /// `WAIT_SLOT_MAX_ERRORS` consecutive times.
+    Transient(String),
+    /// Non-transient error (missing row, corrupt status type, schema error)
+    /// — fails immediately without retrying.
+    Fatal(String),
+}
+
+const WAIT_SLOT_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+const WAIT_SLOT_MAX_ERRORS: u32 = 3;
+
+fn classify_slot_error(err: rusqlite::Error) -> SlotPoll {
+    match &err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+        {
+            SlotPoll::Transient(err.to_string())
+        }
+        _ => SlotPoll::Fatal(err.to_string()),
+    }
+}
+
+fn poll_job_slot_blocking(data_dir: &str, jobs: &crate::jobs::JobManager, job_id: i64) -> SlotPoll {
+    let db_path = crate::db::resolve_db_path(data_dir);
+    let conn = match crate::common::try_open_db_path(&db_path) {
+        Ok(c) => c,
+        Err(e) => return SlotPoll::Transient(e),
+    };
+    let status: String = match conn.query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |r| r.get(0)) {
+        Ok(s) => s,
+        Err(e) => return classify_slot_error(e),
+    };
+    match status.as_str() {
+        "running" => SlotPoll::Running,
+        "pending" => SlotPoll::Pending,
+        "cancelled" => {
+            jobs.maybe_promote(&conn);
+            SlotPoll::Terminal
+        }
+        _ => SlotPoll::Terminal,
+    }
+}
+
+/// Record the sync outcome without clobbering a concurrent cancel (R9.1),
+/// then promote the next pending job.
+///
+/// R30.4: every terminal write is conditional (`COALESCE(status, '') <> 'cancelled'`)
+/// so a cancel landing between the job's last checkpoint and this write
+/// can never be overwritten; `processed`/`total` are never touched here,
+/// so a cancelled job keeps the count of documents it got through.
+fn finish_job_inner(
+    jobs: &crate::jobs::JobManager,
+    data_dir: &str,
+    conn: &Connection,
+    source_id: i64,
+    job_id: i64,
+    res: Result<(i64, i64, i64, i64), String>,
+) {
+    match res {
+        Ok((items, entities, purged, unchanged)) => {
+            // R28.1: keep the totals set by the run phase (total = docs
+            // scanned, processed = docs walked) — `items` is only the
+            // changed/new subset and used to overwrite both, making a
+            // 10-file resync with 3 changed files read as 3/3.
+            let result = serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged}).to_string();
+            let n = conn
+                .execute("UPDATE jobs SET status='done', finished_at=datetime('now'), result=?1, error=NULL WHERE id=?2 AND COALESCE(status, '') <> 'cancelled'", rusqlite::params![result, job_id])
+                .unwrap_or(0);
+            if n > 0 {
+                record_sync_success(conn, source_id);
+            }
+        }
+        Err(e) if e == "job cancelled" => {
+            // R9.1: cancelled stays cancelled, no error_count bump. The
+            // handler already stamped finished_at (the Stop time).
+            crate::common::best_effort("finish_job", conn.execute("UPDATE jobs SET status='cancelled', finished_at=COALESCE(finished_at, datetime('now')), error='job cancelled' WHERE id=?1", [job_id]));
+            log_cancel_landed(conn, job_id);
+        }
+        Err(e) => {
+            let n = conn
+                .execute("UPDATE jobs SET status='failed', finished_at=datetime('now'), error=?1 WHERE id=?2 AND COALESCE(status, '') <> 'cancelled'", rusqlite::params![e, job_id])
+                .unwrap_or(0);
+            if n > 0 {
+                record_sync_error(conn, source_id, &e);
+            }
+        }
+    }
+    crate::jobs::clear_cancel(data_dir, job_id);
+    // the freed slot promotes the next pending job
+    jobs.maybe_promote(conn);
+}
+
 pub struct Pipeline {
     pub classifier: Arc<Classifier>,
     pub embedder: Arc<Embedder>,
@@ -572,24 +671,58 @@ impl Pipeline {
 
     pub async fn sync_source(&self, source_id: i64, job_id: i64, force_reclassify: bool) {
         let data_dir = self.data_dir.clone();
-        if !self.wait_for_slot(&data_dir, job_id).await {
-            return;
-        }
         let body = Box::pin(self.run_sync_inner(source_id, job_id, force_reclassify, &data_dir));
-        self.finish_guarded(source_id, job_id, body).await;
+        self.run_guarded(source_id, job_id, body).await;
     }
 
-    /// R43.11: run a job body under the panic guard, then `finish_job`
+    /// R43.11 / R48.23: wait for a slot and run a job body, both under the
+    /// panic guard. `Ok(None)` means the job was already terminal before
+    /// starting (cancelled/done/failed) — exit without touching its row.
+    /// Any body result, slot-wait error, or panic runs `finish_job_inner` so
+    /// the row is marked failed (never over `cancelled`) and the slot frees.
+    async fn run_guarded<F>(&self, source_id: i64, job_id: i64, body: F)
+    where
+        F: std::future::Future<Output = Result<(i64, i64, i64, i64), String>>,
+    {
+        let data_dir = self.data_dir.clone();
+        let outcome = crate::jobs::guard_job(job_id, async {
+            if !self.wait_for_slot(&data_dir, job_id).await? {
+                return Ok(None);
+            }
+            body.await.map(Some)
+        })
+        .await;
+        match outcome {
+            Ok(None) => crate::jobs::clear_cancel(&self.data_dir, job_id),
+            Ok(Some(counts)) => self.complete_guarded(source_id, job_id, Ok(counts)).await,
+            Err(e) => self.complete_guarded(source_id, job_id, Err(e)).await,
+        }
+    }
+
+    /// R43.11: run a job body under the panic guard, then `finish_job_inner`
     /// unconditionally — a panicking body ends `failed` (a concurrent cancel
     /// stays `cancelled`), its slot frees and the next pending job promotes.
+    #[cfg(test)]
     async fn finish_guarded<F>(&self, source_id: i64, job_id: i64, body: F)
     where
         F: std::future::Future<Output = Result<(i64, i64, i64, i64), String>>,
     {
         let res = crate::jobs::guard_job(job_id, body).await;
+        self.complete_guarded(source_id, job_id, res).await;
+    }
+
+    async fn complete_guarded(&self, source_id: i64, job_id: i64, res: Result<(i64, i64, i64, i64), String>) {
         let data_dir = self.data_dir.clone();
-        let conn = crate::common::open_data_db(&data_dir);
-        self.finish_job(&conn, source_id, job_id, res);
+        let jobs = self.jobs.clone();
+        if let Err(e) = run_db(&self.data_dir, move |conn| {
+            finish_job_inner(&jobs, &data_dir, conn, source_id, job_id, res);
+            Ok(())
+        })
+        .await
+        {
+            tracing::error!(target: "anchorcore::jobs", "job {job_id} finish_job skipped (db unavailable): {e}");
+            crate::jobs::clear_cancel(&self.data_dir, job_id);
+        }
     }
 
     /// R25.3: embed every chunk of a source that has no vector — imported
@@ -598,11 +731,8 @@ impl Pipeline {
     /// order so a gated batch can never spin the loop.
     pub async fn embed_missing_for_source(&self, source_id: i64, job_id: i64) {
         let data_dir = self.data_dir.clone();
-        if !self.wait_for_slot(&data_dir, job_id).await {
-            return;
-        }
         let body = Box::pin(self.run_embed_missing(source_id, job_id, &data_dir));
-        self.finish_guarded(source_id, job_id, body).await;
+        self.run_guarded(source_id, job_id, body).await;
     }
 
     async fn run_embed_missing(&self, source_id: i64, job_id: i64, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
@@ -665,86 +795,43 @@ impl Pipeline {
         Ok((processed, 0, 0, 0))
     }
 
-    /// R10.4: respect bounded concurrency — do NOT flip pending→running here.
-    /// JobManager::maybe_promote is the sole owner of pending→running.
-    /// Returns true once the job is running and owned; false when there is
-    /// nothing to do (cancelled/failed/done — promotion already handled).
-    async fn wait_for_slot(&self, data_dir: &str, job_id: i64) -> bool {
-        let db_path = crate::db::resolve_db_path(data_dir);
-        let conn = crate::common::open_db_path(&db_path);
-        let status: String = conn.query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |r| r.get(0)).unwrap_or_else(|_| "pending".to_string());
-        if status == "cancelled" {
-            self.jobs.maybe_promote(&conn);
-            return false;
-        }
-        if status == "pending" {
-            drop(conn);
-            // wait for promotion (MAX_CONCURRENT gate)
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                let db_path2 = crate::db::resolve_db_path(data_dir);
-                let conn2 = crate::common::open_db_path(&db_path2);
-                let cur: String = conn2.query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |r| r.get(0)).unwrap_or_else(|_| "pending".to_string());
-                if cur == "cancelled" {
-                    crate::jobs::JobManager::new().maybe_promote(&conn2);
-                    return false;
+    /// R10.4 / R48.23: respect bounded concurrency — do NOT flip pending→running
+    /// here. `JobManager::maybe_promote` is the sole owner of pending→running.
+    /// Polls SQLite off the Tokio runtime via `spawn_blocking` +
+    /// `try_open_db_path`, returning `Ok(true)` once running, `Ok(false)` when
+    /// already terminal (`cancelled`/`done`/`failed`), or `Err` on fatal DB
+    /// errors / repeated transient failures instead of hanging as `"pending"`.
+    async fn wait_for_slot(&self, data_dir: &str, job_id: i64) -> Result<bool, String> {
+        let mut consecutive_errors = 0u32;
+        loop {
+            let dir = data_dir.to_string();
+            let jobs = self.jobs.clone();
+            let poll = tokio::task::spawn_blocking(move || poll_job_slot_blocking(&dir, &jobs, job_id))
+                .await
+                .map_err(|e| format!("slot poll task failed: {e}"))?;
+            match poll {
+                SlotPoll::Running => return Ok(true),
+                SlotPoll::Terminal => return Ok(false),
+                SlotPoll::Pending => consecutive_errors = 0,
+                SlotPoll::Fatal(e) => {
+                    tracing::error!(target: "anchorcore::jobs", "job {job_id} slot wait failed: {e}");
+                    return Err(format!("wait_for_slot failed: {e}"));
                 }
-                if cur == "running" {
-                    break;
-                }
-                if cur != "pending" {
-                    // failed/done — should not happen for pending waiter, just exit
-                    return false;
+                SlotPoll::Transient(e) => {
+                    consecutive_errors += 1;
+                    tracing::warn!(target: "anchorcore::jobs", "job {job_id} slot poll error ({consecutive_errors}/{WAIT_SLOT_MAX_ERRORS}): {e}");
+                    if consecutive_errors >= WAIT_SLOT_MAX_ERRORS {
+                        return Err(format!("wait_for_slot failed after {consecutive_errors} errors: {e}"));
+                    }
                 }
             }
-        } else if status != "running" {
-            // unexpected state (failed/done) — nothing to do
-            return false;
+            tokio::time::sleep(WAIT_SLOT_POLL).await;
         }
-        // job is now running (promoted by JobManager); proceed without extra UPDATE
-        true
     }
 
-    /// Record the sync outcome without clobbering a concurrent cancel (R9.1),
-    /// then promote the next pending job.
-    ///
-    /// R30.4: every terminal write is conditional (`status <> 'cancelled'`)
-    /// so a cancel landing between the job's last checkpoint and this write
-    /// can never be overwritten; `processed`/`total` are never touched here,
-    /// so a cancelled job keeps the count of documents it got through.
+    #[cfg(test)]
     fn finish_job(&self, conn: &Connection, source_id: i64, job_id: i64, res: Result<(i64, i64, i64, i64), String>) {
-        match res {
-            Ok((items, entities, purged, unchanged)) => {
-                // R28.1: keep the totals set by the run phase (total = docs
-                // scanned, processed = docs walked) — `items` is only the
-                // changed/new subset and used to overwrite both, making a
-                // 10-file resync with 3 changed files read as 3/3.
-                let result = serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged}).to_string();
-                let n = conn
-                    .execute("UPDATE jobs SET status='done', finished_at=datetime('now'), result=?1, error=NULL WHERE id=?2 AND status <> 'cancelled'", rusqlite::params![result, job_id])
-                    .unwrap_or(0);
-                if n > 0 {
-                    record_sync_success(conn, source_id);
-                }
-            }
-            Err(e) if e == "job cancelled" => {
-                // R9.1: cancelled stays cancelled, no error_count bump. The
-                // handler already stamped finished_at (the Stop time).
-                crate::common::best_effort("finish_job", conn.execute("UPDATE jobs SET status='cancelled', finished_at=COALESCE(finished_at, datetime('now')), error='job cancelled' WHERE id=?1", [job_id]));
-                log_cancel_landed(conn, job_id);
-            }
-            Err(e) => {
-                let n = conn
-                    .execute("UPDATE jobs SET status='failed', finished_at=datetime('now'), error=?1 WHERE id=?2 AND status <> 'cancelled'", rusqlite::params![e, job_id])
-                    .unwrap_or(0);
-                if n > 0 {
-                    record_sync_error(conn, source_id, &e);
-                }
-            }
-        }
-        crate::jobs::clear_cancel(&self.data_dir, job_id);
-        // the freed slot promotes the next pending job
-        self.jobs.maybe_promote(conn);
+        finish_job_inner(&self.jobs, &self.data_dir, conn, source_id, job_id, res);
     }
 
     async fn run_sync_inner(&self, source_id: i64, job_id: i64, force_reclassify: bool, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
@@ -2855,6 +2942,147 @@ mod tests {
         drop(conn);
         pipe.finish_guarded(sid, jid, async { panic!("late panic") }).await;
         assert_eq!(job_status(&data_dir, jid).0, "cancelled");
+    }
+
+    /// R48.23: missing row, poisoned `status` column, and dropped `jobs` table
+    /// fail fast with `Err` instead of hanging as `"pending"`; via `sync_source`
+    /// a poisoned row is marked `failed` and its slot promotes the next job.
+    #[tokio::test]
+    async fn wait_for_slot_fails_fast_on_poisoned_row_and_missing_table() {
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let (settings, s1) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s2) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s3) = seed_folder_source(&data_dir, folder_tmp.path());
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let jobs = crate::jobs::JobManager::new();
+        let pipe = Pipeline::new(classifier, embedder, settings, data_dir.clone(), jobs.clone());
+
+        // Missing job row fails immediately instead of looping as "pending".
+        let missing = tokio::time::timeout(std::time::Duration::from_secs(2), pipe.wait_for_slot(&data_dir, 999_999))
+            .await
+            .expect("missing job row must not hang");
+        assert!(missing.is_err(), "expected Err for missing row, got {missing:?}");
+
+        // Poisoned status column fails fast, and sync_source marks it failed + promotes next.
+        let conn = crate::common::open_data_db(&data_dir);
+        let a = jobs.create_job(&conn, s1, "sync").unwrap();
+        let _b = jobs.create_job(&conn, s2, "sync").unwrap();
+        let c = jobs.create_job(&conn, s3, "sync").unwrap();
+        conn.execute("UPDATE jobs SET status = X'deadbeef' WHERE id = ?1", [a]).unwrap();
+        drop(conn);
+        let poisoned = tokio::time::timeout(std::time::Duration::from_secs(2), pipe.wait_for_slot(&data_dir, a))
+            .await
+            .expect("poisoned status row must not hang");
+        assert!(poisoned.is_err(), "expected Err for poisoned status, got {poisoned:?}");
+
+        pipe.sync_source(s1, a, false).await;
+        let (status, err) = job_status(&data_dir, a);
+        assert_eq!(status, "failed");
+        assert!(err.unwrap_or_default().contains("wait_for_slot failed"));
+        assert_eq!(job_status(&data_dir, c).0, "running", "slot freed after wait_for_slot failure");
+
+        // Dropped `jobs` table fails immediately instead of hanging.
+        let conn = crate::common::open_data_db(&data_dir);
+        conn.execute("DROP TABLE jobs", []).unwrap();
+        drop(conn);
+        let dropped = tokio::time::timeout(std::time::Duration::from_secs(2), pipe.wait_for_slot(&data_dir, a))
+            .await
+            .expect("dropped jobs table must not hang");
+        assert!(dropped.is_err(), "expected Err for dropped table, got {dropped:?}");
+    }
+
+    /// R48.23: an unreadable DB path fails fast after consecutive errors
+    /// instead of panicking on the Tokio runtime or hanging forever.
+    #[tokio::test]
+    async fn wait_for_slot_fails_fast_on_unreadable_db_path() {
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let (settings, _) = seed_folder_source(&data_dir, folder_tmp.path());
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let pipe = Pipeline::new(classifier, embedder, settings, data_dir, crate::jobs::JobManager::new());
+
+        let blocker = data_tmp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad_dir = blocker.to_string_lossy().to_string();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), pipe.wait_for_slot(&bad_dir, 1))
+            .await
+            .expect("unreadable DB path must fail fast, not hang");
+        let err = res.expect_err("expected Err for unreadable DB path");
+        assert!(err.contains("wait_for_slot failed after 3 errors"), "{err}");
+    }
+
+    /// R48.23: normal slot acquisition — already-running returns `Ok(true)`
+    /// immediately, and a pending job acquires `Ok(true)` once promoted.
+    #[tokio::test]
+    async fn wait_for_slot_acquires_slot_after_promotion() {
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let (settings, s1) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s2) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s3) = seed_folder_source(&data_dir, folder_tmp.path());
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let jobs = crate::jobs::JobManager::new();
+        let pipe = Pipeline::new(classifier, embedder, settings, data_dir.clone(), jobs.clone());
+
+        let conn = crate::common::open_data_db(&data_dir);
+        let a = jobs.create_job(&conn, s1, "sync").unwrap();
+        let b = jobs.create_job(&conn, s2, "sync").unwrap();
+        let c = jobs.create_job(&conn, s3, "sync").unwrap();
+        drop(conn);
+
+        assert_eq!(pipe.wait_for_slot(&data_dir, b).await, Ok(true));
+        let dir_bg = data_dir.clone();
+        let jobs_bg = jobs.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let conn = crate::common::open_data_db(&dir_bg);
+            jobs_bg.complete(&conn, a, true, None);
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), pipe.wait_for_slot(&data_dir, c))
+            .await
+            .expect("pending job must wake once promoted");
+        assert_eq!(got, Ok(true));
+    }
+
+    /// R48.23: a pending job cancelled while waiting returns `Ok(false)`.
+    #[tokio::test]
+    async fn wait_for_slot_returns_false_when_cancelled_while_pending() {
+        let data_tmp = tempdir().unwrap();
+        let folder_tmp = tempdir().unwrap();
+        let data_dir = data_tmp.path().to_string_lossy().to_string();
+        let (settings, s1) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s2) = seed_folder_source(&data_dir, folder_tmp.path());
+        let (_, s3) = seed_folder_source(&data_dir, folder_tmp.path());
+        let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
+        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
+        let jobs = crate::jobs::JobManager::new();
+        let pipe = Pipeline::new(classifier, embedder, settings, data_dir.clone(), jobs.clone());
+
+        let conn = crate::common::open_data_db(&data_dir);
+        let _a = jobs.create_job(&conn, s1, "sync").unwrap();
+        let _b = jobs.create_job(&conn, s2, "sync").unwrap();
+        let c = jobs.create_job(&conn, s3, "sync").unwrap();
+        drop(conn);
+
+        let dir_bg = data_dir.clone();
+        let jobs_bg = jobs.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let conn = crate::common::open_data_db(&dir_bg);
+            jobs_bg.cancel(&conn, c);
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), pipe.wait_for_slot(&data_dir, c))
+            .await
+            .expect("cancelled pending job must exit promptly");
+        assert_eq!(got, Ok(false));
+        assert_eq!(job_status(&data_dir, c).0, "cancelled");
     }
 
     /// R43.11: a panicking extractor makes that one file `skipped`; the rest

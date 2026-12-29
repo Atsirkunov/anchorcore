@@ -260,8 +260,14 @@ export function SourceEditForm({
   });
   const [editGdrive, setEditGdrive] = useState({
     folder_id: config.folder_id ?? "",
-    token: config.token ?? "",
+    token: config.token ?? config.access_token ?? "",
+    client_id: config.client_id ?? "",
+    client_secret: config.client_secret ?? "",
+    refresh_token: config.refresh_token ?? "",
   });
+  const [gdriveRefreshOpen, setGdriveRefreshOpen] = useState(
+    Boolean(config.client_id || config.client_secret || config.refresh_token),
+  );
   const [editLinear, setEditLinear] = useState({
     api_key: config.api_key ?? config.token ?? "",
     team: config.team ?? config.project ?? "",
@@ -285,7 +291,7 @@ export function SourceEditForm({
       if (source.connector === "folder") {
         payload.config = { path: editPath };
       } else if (source.connector === "gdrive") {
-        payload.config = stripPlaceholders({ folder_id: editGdrive.folder_id, token: editGdrive.token }) as Record<string, string>;
+        payload.config = stripPlaceholders({ ...editGdrive }) as Record<string, string>;
       } else if (source.connector === "linear") {
         payload.config = stripPlaceholders({ api_key: editLinear.api_key, team: editLinear.team }) as Record<string, string>;
       } else if (source.connector === "miro") {
@@ -332,10 +338,45 @@ export function SourceEditForm({
           <input
             style={commonStyles.input}
             type="password"
-            placeholder={editGdrive.token === "***set***" ? "•••••••• (stored; type to replace)" : "OAuth token"}
+            placeholder={editGdrive.token === "***set***" ? "•••••••• (stored; type to replace)" : "OAuth access token (optional if refresh credentials set)"}
             value={editGdrive.token}
             onChange={(e) => setEditGdrive({ ...editGdrive, token: e.target.value })}
           />
+          <button
+            type="button"
+            style={{ ...commonStyles.button, justifySelf: "start", fontSize: 12 }}
+            onClick={() => setGdriveRefreshOpen((v) => !v)}
+          >
+            {gdriveRefreshOpen ? "Hide OAuth auto-refresh credentials" : "OAuth auto-refresh credentials (optional)"}
+          </button>
+          {gdriveRefreshOpen && (
+            <div style={{ display: "grid", gap: 6, padding: 8, border: `1px solid ${theme.border}`, borderRadius: radius, background: theme.bgCard }}>
+              <div style={{ fontSize: 12, color: theme.textDim }}>
+                Auto-refresh expired access tokens on 401 (stored in OS keychain)
+              </div>
+              <input
+                style={commonStyles.input}
+                type="password"
+                placeholder={editGdrive.client_id === "***set***" ? "•••••••• (stored; type to replace)" : "OAuth client ID"}
+                value={editGdrive.client_id}
+                onChange={(e) => setEditGdrive({ ...editGdrive, client_id: e.target.value })}
+              />
+              <input
+                style={commonStyles.input}
+                type="password"
+                placeholder={editGdrive.client_secret === "***set***" ? "•••••••• (stored; type to replace)" : "OAuth client secret"}
+                value={editGdrive.client_secret}
+                onChange={(e) => setEditGdrive({ ...editGdrive, client_secret: e.target.value })}
+              />
+              <input
+                style={commonStyles.input}
+                type="password"
+                placeholder={editGdrive.refresh_token === "***set***" ? "•••••••• (stored; type to replace)" : "OAuth refresh token"}
+                value={editGdrive.refresh_token}
+                onChange={(e) => setEditGdrive({ ...editGdrive, refresh_token: e.target.value })}
+              />
+            </div>
+          )}
         </>
       ) : source.connector === "linear" ? (
         <>

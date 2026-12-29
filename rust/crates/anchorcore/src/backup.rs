@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -321,13 +321,15 @@ fn write_jsonl_query(conn: &Connection, zip: &mut ArchiveWriter, sql: &str) -> R
     Ok(n)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [name],
         |_| Ok(()),
     )
-    .is_ok()
+    .optional()
+    .map(|r| r.is_some())
+    .map_err(|e| format!("table_exists ({name}): {e}"))
 }
 
 /// A secret to carry into the bundle: (local source id, source uid, field).
@@ -381,13 +383,15 @@ fn load_sources(conn: &Connection, opts: &ExportOptions) -> Result<Vec<RawSource
             ))
         })
         .map_err(|e| e.to_string())?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to decode source row: {e}"))
 }
 
-fn source_record(store: &SecretStore, raw: RawSource) -> SourceRecord {
+fn source_record(store: &SecretStore, raw: RawSource) -> Result<SourceRecord, String> {
     let (id, uid, connector, name, label, enabled, config_str, created_at) = raw;
     let uid = uid.unwrap_or_default();
-    let config: Value = serde_json::from_str(&config_str).unwrap_or_else(|_| json!({}));
+    let config: Value = serde_json::from_str(&config_str)
+        .map_err(|e| format!("source {id} ({name}): invalid config JSON: {e}"))?;
     let mut fields: Vec<&str> = Vec::new();
     let mut secret_refs = Vec::new();
     for &field in SECRET_SOURCE_FIELDS {
@@ -404,7 +408,7 @@ fn source_record(store: &SecretStore, raw: RawSource) -> SourceRecord {
     } else {
         None
     };
-    SourceRecord {
+    Ok(SourceRecord {
         record: json!({
             "type": "source",
             "uid": uid,
@@ -418,7 +422,7 @@ fn source_record(store: &SecretStore, raw: RawSource) -> SourceRecord {
         }),
         secret_refs,
         folder_path,
-    }
+    })
 }
 
 fn export_sources(
@@ -433,7 +437,7 @@ fn export_sources(
         folder_paths: Vec::new(),
     };
     for raw in load_sources(conn, opts)? {
-        let parsed = source_record(store, raw);
+        let parsed = source_record(store, raw)?;
         write_json_record_line(zip, &parsed.record)?;
         out.secret_refs.extend(parsed.secret_refs);
         if let Some(folder) = parsed.folder_path {
@@ -705,7 +709,7 @@ fn sql_value_json(value: rusqlite::types::ValueRef<'_>) -> Value {
 
 fn export_ops(conn: &Connection, zip: &mut ArchiveWriter, counts: &mut Counts) -> Result<(), String> {
     for table in ["jobs", "system_events", "users"] {
-        if !table_exists(conn, table) {
+        if !table_exists(conn, table)? {
             continue;
         }
         let n = export_ops_table(conn, zip, table)?;
@@ -763,10 +767,11 @@ fn export_embeddings(conn: &Connection, zip: &mut ArchiveWriter, table: &str, co
     Ok(n)
 }
 
-fn embed_model(conn: &Connection) -> Option<String> {
-    conn.query_row("SELECT value FROM app_settings WHERE key = 'embed_model'", [], |r| r.get(0))
-        .ok()
-        .filter(|v: &String| !v.is_empty())
+fn embed_model(conn: &Connection) -> Result<Option<String>, String> {
+    conn.query_row("SELECT value FROM app_settings WHERE key = 'embed_model'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .map(|opt| opt.filter(|v| !v.is_empty()))
+        .map_err(|e| format!("embed_model: {e}"))
 }
 
 fn embed_dim() -> u64 {
@@ -842,7 +847,7 @@ fn export_inner(
         counts,
         secret_refs: source_export.secret_refs,
         folder_paths: source_export.folder_paths,
-        embed_model: embed_model(conn),
+        embed_model: embed_model(conn)?,
     };
     write_archive_tail(zip, opts, &summary)?;
     Ok(summary)
@@ -936,14 +941,32 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+/// Removes a partially written export archive if `export_to_file` fails
+/// before finalizing it. Declare before the `File`/`ZipWriter` so the handle
+/// closes first on unwind/early return.
+struct ExportFileGuard(Option<PathBuf>);
+
+impl Drop for ExportFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn open_backup_db(data_dir: &Path) -> Result<Connection, String> {
+    let db_path = crate::db::resolve_db_path(&data_dir.to_string_lossy());
+    let conn = crate::db::init_db(&db_path).map_err(|e| e.to_string())?;
+    // No record may leave without its stable id (R25.1).
+    crate::db::backfill_uids(&conn).map_err(|e| format!("backfill_uids failed: {e}"))?;
+    Ok(conn)
+}
+
 /// Build `.anchorcore-backup` into `data_dir/exports/` and return where it is.
 /// The caller streams the file; the sweep removes stragglers after an hour.
 pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportResult, String> {
     opts.validate()?;
-    let db_path = crate::db::resolve_db_path(&data_dir.to_string_lossy());
-    let conn = crate::db::init_db(&db_path).map_err(|e| e.to_string())?;
-    // No record may leave without its stable id (R25.1).
-    let _ = crate::db::backfill_uids(&conn);
+    let conn = open_backup_db(data_dir)?;
     sweep_old_exports(data_dir);
     let exports_dir = data_dir.join(EXPORT_DIR);
     std::fs::create_dir_all(&exports_dir).map_err(|e| e.to_string())?;
@@ -954,6 +977,7 @@ pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportRes
         ARCHIVE_SUFFIX
     );
     let path = exports_dir.join(&filename);
+    let mut partial_guard = ExportFileGuard(Some(path.clone()));
     let file = create_private_file(&path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(BufWriter::new(file));
     let store = SecretStore::new(data_dir.join("secrets.enc"));
@@ -967,12 +991,12 @@ pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportRes
     let summary = match inner {
         Ok(summary) => summary,
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
             record_export_event(&conn, "error", &format!("export failed: {e}"));
             return Err(e);
         }
     };
     zip.finish().map_err(|e| e.to_string())?.into_inner().map_err(|e| e.to_string())?;
+    partial_guard.0 = None;
 
     let needs_secret = summary.secret_refs.len() as u64;
     record_export_event(
@@ -1149,7 +1173,11 @@ impl<'a> ImportCtx<'a> {
             return Ok(Some(*id));
         }
         let sql = format!("SELECT id FROM {} WHERE uid = ?1", table);
-        let found: Option<i64> = self.conn.query_row(&sql, [uid], |r| r.get(0)).ok();
+        let found: Option<i64> = self
+            .conn
+            .query_row(&sql, [uid], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("lookup {table} ({uid}): {e}"))?;
         if let Some(id) = found {
             self.caches.entry(table).or_default().insert(uid.to_string(), id);
         }
@@ -1180,11 +1208,12 @@ impl<'a> ImportCtx<'a> {
         }
     }
 
-    fn stamp_of(&self, sql: &str, id: i64) -> Option<String> {
+    fn stamp_of(&self, sql: &str, id: i64) -> Result<Option<String>, String> {
         self.conn
             .query_row(sql, [id], |r| r.get::<_, Option<String>>(0))
-            .ok()
-            .flatten()
+            .optional()
+            .map(Option::flatten)
+            .map_err(|e| format!("stamp_of ({id}): {e}"))
     }
 
     /// Apply a folder-path remap (plan §2: paths are machine-local).
@@ -1262,7 +1291,10 @@ fn embedding_field(ctx: &mut ImportCtx, rec: &Value, key: &str, kind: &str) -> O
 fn apply_source(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let existing = ctx.lookup("sources", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("source", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1313,7 +1345,6 @@ fn apply_source(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
 /// migration 35) is the same document: it merges into that row, and its
 /// children attach there, instead of failing the import on the key.
 fn item_by_natural_key(ctx: &ImportCtx, source_id: i64, external_id: &str) -> Result<Option<i64>, String> {
-    use rusqlite::OptionalExtension;
     ctx.conn
         .query_row(
             "SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = ?2",
@@ -1331,7 +1362,10 @@ fn apply_item(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
         Some(id) => Some(id),
         None => item_by_natural_key(ctx, source_id, &str_field(rec, "external_id"))?,
     };
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM ingested_items WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM ingested_items WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let stamp = opt_str_field(rec, "updated_at").or_else(|| opt_str_field(rec, "created_at"));
     let action = decide(existing.is_some(), stamp.as_deref(), existing_stamp.as_deref());
     ctx.record("item", &uid, action);
@@ -1464,7 +1498,10 @@ fn apply_section(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
         }
     };
     let existing = ctx.lookup("sections", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT created_at FROM sections WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT created_at FROM sections WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("section", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1514,7 +1551,10 @@ fn apply_asset(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let section_id = ctx.lookup("sections", &str_field(rec, "section_uid"))?;
     let chunk_id = ctx.lookup("chunks", &str_field(rec, "chunk_uid"))?;
     let existing = ctx.lookup("assets", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM assets WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM assets WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let stamp = opt_str_field(rec, "updated_at").or_else(|| opt_str_field(rec, "created_at"));
     let action = decide(existing.is_some(), stamp.as_deref(), existing_stamp.as_deref());
     ctx.record("asset", &uid, action);
@@ -1574,7 +1614,10 @@ fn apply_entity(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let item_id = ctx.require("ingested_items", &str_field(rec, "item_uid"), "item")?;
     let existing = ctx.lookup("entities", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM entities WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT COALESCE(updated_at, created_at) FROM entities WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let stamp = opt_str_field(rec, "updated_at").or_else(|| opt_str_field(rec, "created_at"));
     let action = decide(existing.is_some(), stamp.as_deref(), existing_stamp.as_deref());
     ctx.record("entity", &uid, action);
@@ -1679,7 +1722,10 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let (item_id, entity_id, section_id) = chunk_refs(ctx, rec)?;
     defer_section_link(ctx, rec, &uid, section_id);
     let existing = ctx.lookup("chunks", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT created_at FROM chunks WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT created_at FROM chunks WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("chunk", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1750,7 +1796,8 @@ fn apply_relationship(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             rusqlite::params![from_uid, to_uid, kind],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     let action = if existing.is_some() { Action::Skip } else { Action::Insert };
     ctx.record("relationship", &format!("{from_uid}->{to_uid}"), action);
     if !ctx.write || action == Action::Skip {
@@ -1779,7 +1826,8 @@ fn apply_tag(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
         existing = ctx
             .conn
             .query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))
-            .ok();
+            .optional()
+            .map_err(|e| e.to_string())?;
         if let Some(id) = existing {
             ctx.remember("tags", &uid, id);
         }
@@ -1811,7 +1859,8 @@ fn apply_chunk_tag(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             rusqlite::params![chunk_uid, tag_uid],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     let action = if exists.is_some() { Action::Skip } else { Action::Insert };
     ctx.record("chunk_tag", &format!("{chunk_uid}:{tag_uid}"), action);
     if !ctx.write || action == Action::Skip {
@@ -1828,7 +1877,10 @@ fn apply_chunk_tag(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
 fn apply_project(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let existing = ctx.lookup("projects", &uid)?;
-    let existing_stamp = existing.and_then(|id| ctx.stamp_of("SELECT created_at FROM projects WHERE id=?1", id));
+    let existing_stamp = existing
+        .map(|id| ctx.stamp_of("SELECT created_at FROM projects WHERE id=?1", id))
+        .transpose()?
+        .flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("project", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1882,7 +1934,8 @@ fn apply_dispute(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             rusqlite::params![entity_uid, reason, user],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     let action = if exists.is_some() { Action::Skip } else { Action::Insert };
     ctx.record("dispute", &entity_uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1910,7 +1963,8 @@ fn apply_merge_action(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             rusqlite::params![a_uid, status, reason],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     let action = if exists.is_some() { Action::Skip } else { Action::Insert };
     ctx.record("merge_action", &a_uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1937,7 +1991,8 @@ fn apply_setting(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let exists: Option<String> = ctx
         .conn
         .query_row("SELECT value FROM app_settings WHERE key = ?1", [&key], |r| r.get(0))
-        .ok();
+        .optional()
+        .map_err(|e| e.to_string())?;
     let action = if exists.is_some() { Action::Skip } else { Action::Insert };
     ctx.record("setting", &key, action);
     if !ctx.write || action == Action::Skip {
@@ -2278,9 +2333,9 @@ fn sources_missing_embeddings(conn: &Connection) -> Result<Vec<i64>, String> {
     let ids = stmt
         .query_map([], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(ids)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("sources_missing_embeddings: {e}"));
+    ids
 }
 
 fn import_data(
@@ -2511,14 +2566,19 @@ fn validate_remap_paths(remap: &BTreeMap<String, String>) -> Result<(), String> 
     Ok(())
 }
 
+fn maybe_safety_backup(data_dir: &Path, opts: &ImportOptions, report: &mut ImportReport) -> Result<(), String> {
+    if opts.mode == ImportMode::Replace && !opts.dry_run {
+        report.safety_backup = Some(safety_backup(data_dir)?);
+    }
+    Ok(())
+}
+
 /// Import an archive (merge or replace). Returns the dry-run report too, so the
 /// same call powers "show me what would happen" and the real import.
 pub fn import_archive(data_dir: &Path, archive_path: &Path, opts: &ImportOptions) -> Result<ImportReport, String> {
     opts.validate()?;
     validate_remap_paths(&opts.remap)?;
-    let db_path = crate::db::resolve_db_path(&data_dir.to_string_lossy());
-    let conn = crate::db::init_db(&db_path).map_err(|e| e.to_string())?;
-    let _ = crate::db::backfill_uids(&conn);
+    let conn = open_backup_db(data_dir)?;
     let mut zip = open_archive(archive_path)?;
     let mut report = read_manifest(&mut zip)?;
     report.dry_run = opts.dry_run;
@@ -2529,10 +2589,7 @@ pub fn import_archive(data_dir: &Path, archive_path: &Path, opts: &ImportOptions
     // Decrypt the bundle first: a wrong passphrase must abort before any write.
     let bundle_entries = read_bundle_entries(&mut zip, opts, &mut report)?;
 
-    if opts.mode == ImportMode::Replace && !opts.dry_run {
-        let backup = safety_backup(data_dir)?;
-        report.safety_backup = Some(backup);
-    }
+    maybe_safety_backup(data_dir, opts, &mut report)?;
     if let Err(e) = apply_in_transaction(&conn, &mut zip, opts, &mut ctx, &mut counts) {
         record_export_event(&conn, "error", &format!("import failed: {e}"));
         return Err(e);
@@ -3690,5 +3747,129 @@ mod tests {
         assert!(err.contains("ANCHOR_ALLOWED_FOLDER_ROOTS"), "{err}");
         let traversal = format!("{}/../etc", root.path().display());
         assert!(validate_remap_path_with(&traversal, Some(&roots), false).is_err());
+    }
+
+    fn export_archives(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir.join(EXPORT_DIR)) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(ARCHIVE_SUFFIX))
+            .collect()
+    }
+
+    #[test]
+    fn export_fails_on_corrupt_source_config_and_leaves_no_archive() {
+        // R48.20: corrupt config JSON must fail export cleanly instead of
+        // silently exporting `{}` and must leave no partial archive on disk.
+        let _env = EnvGuard::file_only();
+        let dir = tempdir().unwrap();
+        let sid = seed(dir.path());
+        db(dir.path())
+            .execute("UPDATE sources SET config = '{not-valid-json' WHERE id = ?1", [sid])
+            .unwrap();
+        let err = export_to_file(dir.path(), &ExportOptions::default()).unwrap_err();
+        assert!(err.contains("invalid config JSON"), "{err}");
+        assert!(export_archives(dir.path()).is_empty(), "partial archive must be removed");
+    }
+
+    #[test]
+    fn export_fails_on_undecodable_source_row_and_leaves_no_archive() {
+        // R48.20: an undecodable source row (wrong SQLite column type) must
+        // fail export rather than being silently dropped, leaving no archive.
+        let _env = EnvGuard::file_only();
+        let dir = tempdir().unwrap();
+        let sid = seed(dir.path());
+        db(dir.path())
+            .execute("UPDATE sources SET config = X'deadbeef' WHERE id = ?1", [sid])
+            .unwrap();
+        let err = export_to_file(dir.path(), &ExportOptions::default()).unwrap_err();
+        assert!(err.contains("failed to decode source row"), "{err}");
+        assert!(export_archives(dir.path()).is_empty(), "partial archive must be removed");
+    }
+
+    #[test]
+    fn sources_missing_embeddings_preserves_valid_ids_and_propagates_row_errors() {
+        // R48.20: valid source ids are preserved, and a row decode error is
+        // returned instead of silently dropping the source from re-embed.
+        let _env = EnvGuard::file_only();
+        let dir = tempdir().unwrap();
+        let sid1 = seed(dir.path());
+        let conn = db(dir.path());
+        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('docs','folder','{}','internal')", [])
+            .unwrap();
+        let sid2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'a.md','a','a','h2')",
+            [sid2],
+        )
+        .unwrap();
+        let iid2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','a.md','a')",
+            [iid2],
+        )
+        .unwrap();
+        assert_eq!(sources_missing_embeddings(&conn).unwrap(), vec![sid1, sid2]);
+
+        let bad_dir = tempdir().unwrap();
+        let bad_conn = db(bad_dir.path());
+        bad_conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; \
+                 DROP TABLE sources; \
+                 CREATE TABLE sources (id); \
+                 INSERT INTO sources (id) VALUES (1), ('corrupt-id'); \
+                 INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) \
+                 VALUES (1, 'a.md', 'a', 'a', 'h1'), ('corrupt-id', 'b.md', 'b', 'b', 'h2'); \
+                 INSERT INTO chunks (item_id, kind, source_ref, content) \
+                 SELECT id, 'document', external_id, text FROM ingested_items;",
+            )
+            .unwrap();
+        let err = sources_missing_embeddings(&bad_conn).unwrap_err();
+        assert!(err.contains("sources_missing_embeddings"), "{err}");
+    }
+
+    #[test]
+    fn import_lookup_and_stamp_of_distinguish_absent_from_query_error() {
+        // R48.21: lookup and stamp_of return Ok(None) for absent rows, but
+        // propagate real SQLite errors instead of misclassifying as Insert/Update.
+        let _env = EnvGuard::file_only();
+        let dir = tempdir().unwrap();
+        let sid = seed(dir.path());
+        let conn = db(dir.path());
+        crate::db::backfill_uids(&conn).unwrap();
+        let uid: String = one(&conn, &format!("SELECT uid FROM sources WHERE id = {sid}"));
+
+        let mut ctx = ImportCtx::new(&conn, true, BTreeMap::new());
+        assert_eq!(ctx.lookup("sources", "no-such-uid").unwrap(), None);
+        assert_eq!(ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", 999_999).unwrap(), None);
+
+        conn.execute("UPDATE sources SET created_at = X'deadbeef' WHERE id = ?1", [sid])
+            .unwrap();
+        let err = ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", sid).unwrap_err();
+        assert!(err.contains("stamp_of"), "{err}");
+
+        let rec = json!({
+            "type": "source",
+            "uid": uid,
+            "name": "payments",
+            "connector": "folder",
+            "label": "internal",
+            "enabled": true,
+            "config": {},
+            "created_at": "2020-01-01 00:00:00",
+        });
+        let err = apply_source(&mut ctx, &rec).unwrap_err();
+        assert!(err.contains("stamp_of"), "{err}");
+
+        let mut ctx2 = ImportCtx::new(&conn, true, BTreeMap::new());
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE sources;").unwrap();
+        let err = ctx2.lookup("sources", &uid).unwrap_err();
+        assert!(err.contains("lookup sources"), "{err}");
+        let err = apply_source(&mut ctx2, &rec).unwrap_err();
+        assert!(err.contains("lookup sources"), "{err}");
     }
 }

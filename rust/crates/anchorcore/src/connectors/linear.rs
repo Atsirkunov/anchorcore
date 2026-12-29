@@ -168,7 +168,7 @@ impl LinearConnector {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
                 // Linear returns 401 for bad token, 403 for scope
-                return Err(ConnectorError(format!("Linear {}: {}", status, &text[..text.len().min(500)])));
+                return Err(ConnectorError(format!("Linear {}: {}", status, crate::common::truncate(&text, 500))));
             }
             let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
             // GraphQL errors
@@ -213,7 +213,9 @@ impl LinearConnector {
             .await
             .map_err(|e| ConnectorError(e.to_string()))?;
         if !resp.status().is_success() {
-            return Err(ConnectorError(format!("Linear {}: {}", resp.status(), resp.text().await.unwrap_or_default())));
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError(format!("Linear {}: {}", status, crate::common::truncate(&text, 300))));
         }
         let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
         super::check_graphql_errors(&data, "Linear")?;
@@ -271,5 +273,41 @@ mod tests {
         let q = build_issues_query("E\"N\\G", "", "");
         assert!(q.contains(r#"eq: "E\"N\\G""#), "team key not escaped: {q}");
         assert_eq!(q.chars().filter(|&c| c == '\\').count(), 3, "unexpected backslashes: {q}");
+    }
+
+    #[tokio::test]
+    async fn multibyte_error_response_truncates_safely() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 'é' straddles byte 300 (299..301); '🚀' straddles byte 500 (499..503).
+        let body = format!("{}é{}🚀{}", "a".repeat(299), "b".repeat(198), "中".repeat(50));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let conn = LinearConnector::new(&serde_json::json!({"api_key": "k", "team": "ENG", "base_url": base})).unwrap();
+        let fetch_err = conn.fetch("").await.unwrap_err().0;
+        let teams_err = LinearConnector::list_teams(&base, "k").await.unwrap_err().0;
+        task.abort();
+
+        assert!(fetch_err.contains("Linear 500"), "{fetch_err}");
+        assert!(fetch_err.contains('é'), "{fetch_err}");
+        assert!(!fetch_err.contains('🚀') && !fetch_err.contains('中'), "{fetch_err}");
+
+        assert!(teams_err.contains("Linear 500"), "{teams_err}");
+        assert!(teams_err.ends_with(&"a".repeat(299)), "{teams_err}");
+        assert!(!teams_err.contains('é'), "{teams_err}");
     }
 }

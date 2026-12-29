@@ -195,7 +195,7 @@ async fn http_call(method: &str, path: &str, body: Option<Value>) -> Result<Valu
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("backend {method} {path} failed ({status}): {}", &text[..text.len().min(500)]));
+        return Err(format!("backend {method} {path} failed ({status}): {}", crate::common::truncate(&text, 500)));
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
@@ -262,7 +262,7 @@ async fn local_http_call(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("backend {method} {path} failed ({status}): {}", &text[..text.len().min(500)]));
+        return Err(format!("backend {method} {path} failed ({status}): {}", crate::common::truncate(&text, 500)));
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
@@ -1619,5 +1619,36 @@ mod tests {
         let err = sources.expect_err("other tools return the message as the tool error");
         assert!(err.starts_with("AnchorCore is upgrading its database (step 2 of 4"), "{err}");
         assert!(!err.contains("unreachable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn multibyte_backend_error_truncates_on_utf8_boundary() {
+        let _guard = crate::retrieval::ENV_LOCK.lock().unwrap();
+        let saved_url = std::env::var("ANCHOR_BACKEND_URL").ok();
+
+        // 4-byte emoji straddling byte 500 (498..502).
+        let body4 = format!("{}🚀é中{}", "a".repeat(498), "z".repeat(100));
+        let mock4 = spawn_fixed_mock("500 Internal Server Error", body4).await;
+        std::env::set_var("ANCHOR_BACKEND_URL", &mock4.base);
+        let err4 = http_call("GET", "/system/status", None).await.unwrap_err();
+
+        // 2-byte char straddling byte 500 (499..501).
+        let body2 = format!("{}é中🚀", "a".repeat(499));
+        let mock2 = spawn_fixed_mock("500 Internal Server Error", body2).await;
+        std::env::set_var("ANCHOR_BACKEND_URL", &mock2.base);
+        let err2 = http_call("GET", "/system/status", None).await.unwrap_err();
+
+        match saved_url {
+            Some(u) => std::env::set_var("ANCHOR_BACKEND_URL", u),
+            None => std::env::remove_var("ANCHOR_BACKEND_URL"),
+        }
+
+        assert!(err4.contains("500"), "{err4}");
+        assert!(err4.ends_with(&"a".repeat(498)), "{err4}");
+        assert!(!err4.contains('🚀') && !err4.contains("zzzz"), "{err4}");
+
+        assert!(err2.contains("500"), "{err2}");
+        assert!(err2.ends_with(&"a".repeat(499)), "{err2}");
+        assert!(!err2.contains('é'), "{err2}");
     }
 }

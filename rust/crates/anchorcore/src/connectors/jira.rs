@@ -62,7 +62,9 @@ impl JiraConnector {
                 .query(&params)
                 .send().await.map_err(|e| ConnectorError(e.to_string()))?;
             if !resp.status().is_success() {
-                return Err(ConnectorError(format!("Jira {}: {}", resp.status(), resp.text().await.unwrap_or_default())));
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(ConnectorError(format!("Jira {}: {}", status, crate::common::truncate(&body, 300))));
             }
             let data: Value = resp.json().await.map_err(|e| ConnectorError(e.to_string()))?;
             for issue in data.get("issues").and_then(|v| v.as_array()).unwrap_or(&vec![]) {
@@ -204,7 +206,9 @@ impl JiraConnector {
 
 async fn project_json(resp: reqwest::Response) -> Result<Value, ConnectorError> {
     if !resp.status().is_success() {
-        return Err(ConnectorError(format!("Jira {}: {}", resp.status(), resp.text().await.unwrap_or_default())));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ConnectorError(format!("Jira {}: {}", status, crate::common::truncate(&body, 300))));
     }
     resp.json().await.map_err(|e| ConnectorError(e.to_string()))
 }
@@ -391,5 +395,39 @@ pub(crate) mod tests {
         let err = JiraConnector::list_projects(&mock.base, "a@b.c", "wrong").await.unwrap_err();
         assert!(err.0.contains("401"), "{}", err.0);
         assert!(!err.0.contains("wrong"), "error must not echo the token: {}", err.0);
+    }
+
+    #[tokio::test]
+    async fn multibyte_error_response_is_bounded_and_utf8_safe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // '中' straddles byte 300 (299..302).
+        let body = format!("{}中é🚀{}", "a".repeat(299), "z".repeat(100));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let jc = JiraConnector::new(&json!({"base_url": base, "email": "a@b.c", "token": "tok", "project": "PROJ"})).unwrap();
+        let fetch_err = jc.fetch("").await.unwrap_err().0;
+        let proj_err = JiraConnector::list_projects(&base, "a@b.c", "tok").await.unwrap_err().0;
+        task.abort();
+
+        for err in [&fetch_err, &proj_err] {
+            assert!(err.contains("Jira 500"), "{err}");
+            assert!(err.ends_with(&"a".repeat(299)), "{err}");
+            assert!(!err.contains('中') && !err.contains("zzzz"), "{err}");
+        }
     }
 }

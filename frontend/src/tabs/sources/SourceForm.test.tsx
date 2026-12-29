@@ -103,3 +103,94 @@ describe("Jira edit form: load projects (R50.12 follow-up)", () => {
     expect(c.textContent).toContain("Re-enter the API token to use a different Jira URL");
   });
 });
+
+const GDRIVE: Source = {
+  id: 21,
+  connector: "gdrive",
+  name: "Team Drive",
+  enabled: true,
+  label: "internal",
+  last_synced_at: null,
+  last_error: null,
+  error_count: 0,
+  created_at: "2026-11-02T00:00:00+00:00",
+};
+
+describe("Google Drive edit form: OAuth refresh fields (R43.14)", () => {
+  it("strips masked OAuth refresh placeholders when saving", async () => {
+    const fetchMock = stubFetch(json(GDRIVE));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <SourceEditForm
+          source={GDRIVE}
+          config={{
+            folder_id: "fld-1",
+            token: "***set***",
+            client_id: "***set***",
+            client_secret: "***set***",
+            refresh_token: "***set***",
+          }}
+          onSaved={() => {}}
+          onCancel={() => {}}
+        />,
+      );
+    });
+    const saveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Save");
+    if (!saveBtn) throw new Error("Save button not found");
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    const call = fetchMock.mock.calls.find((c) => c[0] === "/sources/21") as unknown as [string, RequestInit] | undefined;
+    if (!call) throw new Error("no /sources/21 update call");
+    const body = JSON.parse(call[1].body as string) as { config: Record<string, string> };
+    expect(body.config).toEqual({ folder_id: "fld-1" });
+    expect(JSON.stringify(body)).not.toContain("***set***");
+  });
+
+  it("reveals optional OAuth refresh fields and sends typed values", async () => {
+    const fetchMock = stubFetch(json(GDRIVE));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<SourceEditForm source={GDRIVE} config={{ folder_id: "fld-2" }} onSaved={() => {}} onCancel={() => {}} />);
+    });
+    const toggle = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("OAuth auto-refresh"));
+    if (!toggle) throw new Error("OAuth toggle button not found");
+    await act(async () => {
+      toggle.click();
+    });
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    const setByPlaceholder = async (needle: string, val: string) => {
+      const el = [...container!.querySelectorAll("input")].find((i) => i.placeholder.includes(needle)) as HTMLInputElement | undefined;
+      if (!el) throw new Error(`input matching ${needle} not found`);
+      await act(async () => {
+        setter.call(el, val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setByPlaceholder("OAuth client ID", "cid-abc");
+    await setByPlaceholder("OAuth client secret", "csec-xyz");
+    await setByPlaceholder("OAuth refresh token", "rt-999");
+    const saveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Save");
+    if (!saveBtn) throw new Error("Save button not found");
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    const call = fetchMock.mock.calls.find((c) => c[0] === "/sources/21") as unknown as [string, RequestInit] | undefined;
+    if (!call) throw new Error("no /sources/21 update call");
+    const body = JSON.parse(call[1].body as string) as { config: Record<string, string> };
+    expect(body.config).toEqual({
+      folder_id: "fld-2",
+      token: "",
+      client_id: "cid-abc",
+      client_secret: "csec-xyz",
+      refresh_token: "rt-999",
+    });
+  });
+});

@@ -191,8 +191,8 @@ impl RestConnector {
         let resp = req.send().await.map_err(|e| ConnectorError(format!("REST request failed: {}", e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let snippet: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
-            return Err(ConnectorError(format!("REST {}: {}", status, snippet)));
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError(format!("REST {}: {}", status, crate::common::truncate(&body, 300))));
         }
         resp.json::<Value>().await.map_err(|e| ConnectorError(format!("REST invalid JSON: {}", e)))
     }
@@ -591,5 +591,28 @@ mod tests {
         let (docs, _) = same.fetch("").await.unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].title, "ok");
+    }
+
+    #[tokio::test]
+    async fn multibyte_error_response_truncates_safely() {
+        use axum::{http::StatusCode, routing::get, Router};
+        // '🚀' straddles byte 300 (298..302).
+        let body = format!("{}🚀é中{}", "a".repeat(298), "z".repeat(100));
+        let app = Router::new().route("/err", get(move || {
+            let b = body.clone();
+            async move { (StatusCode::INTERNAL_SERVER_ERROR, b) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let rc = RestConnector::new(&cfg(&[("base_url", &base), ("list_path", "/err")])).unwrap();
+        let err = rc.fetch("").await.unwrap_err().0;
+        task.abort();
+
+        assert!(err.contains("REST 500"), "{err}");
+        assert!(err.ends_with(&"a".repeat(298)), "{err}");
+        assert!(!err.contains('🚀') && !err.contains("zzzz"), "{err}");
     }
 }
