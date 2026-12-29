@@ -12,6 +12,12 @@ on:
       - "docs/**"
       - "rust/*.md" # BACKLOG, BACKLOG-archive, AGENTS, README
       - "rust/docs/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -89,10 +95,11 @@ jobs:
         run: bash scripts/ci_mcp_search_smoke.sh rust/target/debug/anchorcore "$GITHUB_WORKSPACE"
 
   rust-desktop:
-    # R45.4: the built-in embedder adds candle + tokenizers (and Metal on
-    # macOS). Release builds for Windows/macOS only run on tags, so prove
-    # every push builds there and the embedder's model-free tests pass.
+    # R45.4 / R51.22: the built-in embedder adds candle + tokenizers (and Metal on
+    # macOS). Gate slow Windows/macOS runners to PRs, release tags, and manual
+    # dispatch so routine `main` pushes don't stall on hosted macOS queues.
     name: Rust build (${{ matrix.os }})
+    if: github.ref_type == 'tag' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -167,7 +174,10 @@ jobs:
       - run: npm run build
 
   docker-team:
+    # R51.22: run the full Team Docker image build + auth smoke on PRs, release
+    # tags, and manual dispatch (routine `main` pushes stay on fast Linux checks).
     name: Team image (one container) — build + smoke
+    if: github.ref_type == 'tag' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
