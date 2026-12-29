@@ -277,6 +277,8 @@ export type ItemMeta = {
   path: string;
   /** R35.4: the per-document Sensitive override — true when set, null when the item inherits its source label. */
   sensitive_override: boolean | null;
+  /** R35.4: effective Sensitive state (override OR parent source label). */
+  effective_sensitive?: boolean;
   /** R45.13: the file is used as a glossary (its rows teach search). */
   is_glossary?: boolean;
 };
@@ -348,6 +350,7 @@ export type MediaPatch = {
 /** GET /items/:id (only the fields the UI reads). */
 export type ItemDetail = ItemMeta & {
   content?: string;
+  text?: string;
   assets?: ItemAsset[];
 };
 
@@ -561,6 +564,7 @@ export type RecordProvenance = {
   path: string;
   title: string;
   chunk_id: number | null;
+  source_ref?: string;
 };
 
 /** R45.9: one row of `GET /decisions`. `status` is the effective state —

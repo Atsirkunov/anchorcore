@@ -574,6 +574,15 @@ fn build_citations(hits: &[crate::retrieval::Hit], data_dir: &str, want_content:
     }).collect()
 }
 
+async fn prepare_ask_queries(settings: &SettingsService, req: &AskRequest, data_dir: &str, agent_mode: bool) -> (String, String) {
+    if agent_mode {
+        return (req.question.clone(), req.question.clone());
+    }
+    let question = rewrite_question(settings, req).await;
+    let retrieval_q = expand_acronyms(settings, &question, data_dir).await;
+    (question, retrieval_q)
+}
+
 pub async fn ask(
     settings: &SettingsService,
     embedder: &Arc<Embedder>,
@@ -583,11 +592,10 @@ pub async fn ask(
 ) -> Result<AskResponse, ApiError> {
     // R45.2: agent mode runs no chat model — not even the follow-up
     // rewrite (the agent already sends standalone questions).
-    let agent_mode = crate::settings::is_agent_mode(settings);
-    let question = if agent_mode { req.question.clone() } else { rewrite_question(settings, &req).await };
     // R45.13: local mode may widen the *retrieval* query with acronym
     // expansions from the answer model; the answer prompt keeps `question`.
-    let retrieval_q = if agent_mode { question.clone() } else { expand_acronyms(settings, &question, data_dir).await };
+    let agent_mode = crate::settings::is_agent_mode(settings);
+    let (question, retrieval_q) = prepare_ask_queries(settings, &req, data_dir, agent_mode).await;
     // R8.1: embed query for vector search (hybrid) — B58 strict: None when
     // remote unavailable, so retrieval degrades to honest keyword-only.
     let query_embedding = embedder.embed_query(&retrieval_q).await;
@@ -597,12 +605,21 @@ pub async fn ask(
     let data_dir_for_hits = data_dir_string.clone();
     let project_id = req.project_id;
     let public_only = req.public_only.unwrap_or(false);
+    // R35.5 / R35.6 / R51.1: compute gates before retrieval so `public_only`
+    // excludes `sensitive_override = 1` in SQL (no keyword existence oracle)
+    // and gated callers/providers never expand Sensitive vocabulary pairs.
+    let response_open = ui_caller || agents_allowed(settings);
+    let (gate_generation, gate_response) = ask_gates(is_answer_trusted(settings), response_open, public_only);
+    let exclude_sensitive_vocab = gate_generation || gate_response;
     let history_for_gen: Vec<AskTurn> = req.history.clone().unwrap_or_default().into_iter().filter(|t| !t.content.trim().is_empty()).collect();
     let q_for_block = retrieval_q.clone();
     // R50.10: a failed retrieval is an error (5xx), never "nothing found".
     let hits = run_retrieval(move || {
         let conn = crate::common::try_open_data_db(&data_dir_for_hits)?;
-        retrieve_sync(&conn, &q_for_block, project_id, public_only, query_embedding).map_err(|e| e.to_string())
+        retrieval::with_retrieval_gate(public_only, exclude_sensitive_vocab, || {
+            retrieve_sync(&conn, &q_for_block, project_id, public_only, query_embedding)
+        })
+        .map_err(|e| e.to_string())
     })
     .await?;
 
@@ -619,13 +636,6 @@ pub async fn ask(
         });
     }
 
-    // R35.5: generation input and response citations are gated
-    // separately. Sensitive bytes never reach an untrusted provider for
-    // generation (they would leave the machine), while the person at the
-    // UI sees every citation. Public scopes drop Sensitive from both,
-    // whatever the caller or provider. R35.6: agents need their own switch.
-    let response_open = ui_caller || agents_allowed(settings);
-    let (gate_generation, gate_response) = ask_gates(is_answer_trusted(settings), response_open, public_only);
     let (gen_hits, resp_hits) = match gate_ask_hits(&data_dir_string, hits, gate_generation, gate_response, public_only, retrieval).await {
         Ok(pair) => pair,
         Err(refusal) => return Ok(refusal),
@@ -633,6 +643,10 @@ pub async fn ask(
 
     if agent_mode {
         return Ok(agent_compose_response(&resp_hits, &data_dir_string, &question, retrieval));
+    }
+
+    if gate_generation && gen_hits.is_empty() {
+        return Ok(empty_gen_refusal(&resp_hits, &data_dir_string, &question, public_only, gate_response, req.include_content.unwrap_or(false), retrieval));
     }
 
     // Build context and generate (no DB borrow across await) — R10.6 UTF-8 safe (was byte slice).
@@ -724,6 +738,24 @@ async fn gate_ask_hits(
         return Err(gated_refusal(public_only, retrieval));
     }
     Ok((gen_hits, filtered))
+}
+
+/// R51.1: refusal when all hits were withheld from an untrusted cloud LLM
+/// (stops empty-context + 6-turn history calls); UI callers still see citations.
+fn empty_gen_refusal(
+    resp_hits: &[crate::retrieval::Hit],
+    data_dir: &str,
+    question: &str,
+    public_only: bool,
+    gate_response: bool,
+    want_content: bool,
+    retrieval: &str,
+) -> AskResponse {
+    let mut refusal = gated_refusal(public_only, retrieval);
+    if !gate_response {
+        refusal.citations = build_citations(resp_hits, data_dir, want_content, citations_limit(), question);
+    }
+    refusal
 }
 
 /// R35.5: the nothing-survived response. The machine contract stays
@@ -999,12 +1031,7 @@ pub async fn search(
     let project_id = req.project_id;
     let public_only = req.public_only.unwrap_or(false);
     // A3: compact-by-default — full chunk bytes only on explicit opt-in.
-    let want_content = req.include_content.unwrap_or(false)
-        || req
-            .fields
-            .as_deref()
-            .map(|f| f.split(',').any(|t| { let t = t.trim(); t == "content" || t == "all" }))
-            .unwrap_or(false);
+    let want_content = req.include_content.unwrap_or(false) || wants_field(&req.fields, "content");
     let want_images = wants_field(&req.fields, "images");
     // A3: cursor pagination over the gated list (deterministic full walks).
     let limit = req.limit.unwrap_or(k).clamp(1, 50);
@@ -1013,23 +1040,26 @@ pub async fn search(
     // Match-centered summaries need the query after `query` moves into the
     // blocking closure below.
     let query_text = req.query.clone();
+    // R35.5 / R51.1: compute response gate before retrieval so `public_only`
+    // excludes `sensitive_override = 1` in SQL (no keyword existence oracle)
+    // and gated callers never expand Sensitive vocabulary pairs.
+    let response_open = ui_caller || agents_allowed(settings);
+    let gate_response = public_only || !response_open;
     let hits = run_retrieval(move || {
         let conn = crate::common::try_open_data_db(&data_dir_for_block)?;
         // Same downstream tail (provider gate, pagination, hit mapping) —
         // only the candidate leg differs.
-        let hits = if is_exact {
-            exact_search_sync_inner(&conn, &query, k, project_id, public_only, &filters)
-        } else {
-            search_sync_inner(&conn, &query, k, project_id, public_only, query_embedding, &filters)
-        };
+        let hits = retrieval::with_retrieval_gate(public_only, gate_response, || {
+            if is_exact {
+                exact_search_sync_inner(&conn, &query, k, project_id, public_only, &filters)
+            } else {
+                search_sync_inner(&conn, &query, k, project_id, public_only, query_embedding, &filters)
+            }
+        });
         hits.map_err(|e| e.to_string())
     })
     .await?;
-    // R35.5: same response gate as ask — the UI sees everything, other
-    // callers need the "AI agents" switch (R35.6), and public scopes drop
-    // Sensitive whatever the caller or provider.
-    let response_open = ui_caller || agents_allowed(settings);
-    let (hits, blocked_count, refusal) = gate_search_hits(&data_dir_string, hits, public_only || !response_open).await;
+    let (hits, blocked_count, refusal) = gate_search_hits(&data_dir_string, hits, gate_response).await;
     // Paginate after gating so a harness sees a stable walk of exactly what
     // it may read; blocked/refusal still describe the whole gated set.
     let total_allowed = hits.len();
@@ -1124,6 +1154,14 @@ impl SearchFilters {
 
     fn any(&self) -> bool {
         self.env.is_some() || self.kinds.is_some() || self.path_prefix.is_some() || self.symbol.is_some()
+    }
+
+    fn to_sql_filter(&self) -> crate::retrieval::SqlSearchFilter {
+        crate::retrieval::SqlSearchFilter {
+            path_prefix: self.path_prefix.clone(),
+            kinds: self.kinds.clone(),
+            symbol: self.symbol.clone(),
+        }
     }
 }
 
@@ -1286,11 +1324,15 @@ fn search_sync_inner(
     filters: &SearchFilters,
 ) -> rusqlite::Result<Vec<crate::retrieval::Hit>> {
     let scope = project_scope(conn, project_id, public_only)?;
-    // Widen the pool when filtering: cuts run after ranking, so the fetch
-    // must survive them (live-first ranking keeps fixtures in play).
+    // Widen the pool when post-filtering (e.g. `env`); R51.9 pushes
+    // `path_prefix`, `kind`, and `symbol` into the SQL retrieval legs so deep
+    // subtrees never starve behind global top-50 distractors.
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
     let cfg = RetrievalConfig::from_env_with_top_k(fetch_k);
-    let hits = orchestrate(conn, query, query_embedding, scope, &cfg);
+    let sql_filters = filters.to_sql_filter();
+    let hits = crate::retrieval::with_search_filters(&sql_filters, || {
+        orchestrate(conn, query, query_embedding, scope, &cfg)
+    });
     if !filters.any() {
         return Ok(hits);
     }
@@ -1334,7 +1376,10 @@ fn exact_search_sync_inner(
     let scope = project_scope(conn, project_id, public_only)?;
     let fetch_k = if filters.any() { (k * 5).clamp(k, 50) } else { k };
     let cfg = RetrievalConfig::from_env_with_top_k(fetch_k);
-    let hits = crate::retrieval::exact_search(conn, needle, scope.as_ref(), fetch_k, cfg.qa_exclude_disputed);
+    let sql_filters = filters.to_sql_filter();
+    let hits = crate::retrieval::with_search_filters(&sql_filters, || {
+        crate::retrieval::exact_search(conn, needle, scope.as_ref(), fetch_k, cfg.qa_exclude_disputed)
+    });
     if !filters.any() {
         return Ok(hits);
     }
@@ -2247,9 +2292,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_public_scope_refusal_names_the_scope() {
-        // R35.5: trusted provider, but the only public hit is marked — the
-        // public scope drops it and the text says so (not "not approved").
+    async fn ask_public_scope_excludes_sensitive_override_in_sql_without_oracle() {
+        // R51.1: under `public_only`, a `sensitive_override = 1` item is
+        // excluded in SQL — `/qa/public` returns a plain miss (`refusal: None`),
+        // indistinguishable from a non-existent keyword (no existence oracle).
         let (dir, conn, settings) = seed_gate_db();
         let data_dir = dir.path().to_string_lossy().to_string();
         let embedder = Arc::new(Embedder::new(settings.clone()));
@@ -2262,10 +2308,53 @@ mod tests {
         conn.execute("INSERT INTO chunks (item_id, source_ref, content) VALUES (?1,'p.md','moonvault public digest')", [item]).unwrap();
         let req = AskRequest { question: "moonvault".to_string(), history: None, project_id: None, public_only: Some(true), include_content: None };
         let res = ask(&settings, &embedder, req, &data_dir, false).await.unwrap();
-        assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
+        assert!(res.refusal.is_none(), "no oracle refusal: {:?}", res.refusal);
         assert!(res.citations.is_empty());
-        assert!(res.answer.contains("public scope"), "{}", res.answer);
-        assert!(res.warning.unwrap_or_default().contains("public scope"));
+        assert_eq!(res.mode, "none");
+    }
+
+    #[tokio::test]
+    async fn ask_never_calls_untrusted_cloud_llm_when_all_hits_gated() {
+        // R51.1: when `gate_generation && filtered.is_empty()`, ask must return
+        // `gated_refusal` without calling the untrusted cloud LLM (even with
+        // 6-turn history and a UI caller — UI still keeps its own citations).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let c = calls_clone.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"choices":[{"message":{"content":"leaked"}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://0.0.0.0:{}/v1", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let (dir, conn, settings) = seed_gate_db();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let embedder = Arc::new(Embedder::new(settings.clone()));
+        settings.set("answer_base_url", &base, &conn).unwrap();
+        settings.set("answer_api_key", "sk-test", &conn).unwrap();
+        let history: Vec<AskTurn> = (0..6)
+            .map(|i| AskTurn { role: if i % 2 == 0 { "user" } else { "assistant" }.into(), content: format!("turn {i} private context") })
+            .collect();
+        let req = AskRequest {
+            question: "moonvault".to_string(),
+            history: Some(history),
+            project_id: None,
+            public_only: None,
+            include_content: None,
+        };
+        let res = ask(&settings, &embedder, req, &data_dir, true).await.unwrap();
+        assert_eq!(res.refusal.as_deref(), Some("gated_provider"));
+        assert_eq!(res.mode, "none");
+        assert!(!res.citations.is_empty(), "UI still sees its own citations");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "untrusted cloud LLM must never be called with empty context + history");
     }
 
     #[tokio::test]
@@ -3428,7 +3517,11 @@ mod tests {
             )
             .unwrap();
             let iid: i64 = conn.query_row("SELECT id FROM ingested_items WHERE title=?1", [format!("live{n}.md")], |r| r.get(0)).unwrap();
-            conn.execute("INSERT INTO chunks (item_id, source_ref, content) VALUES (?1,'ref','tungsten ledger body words here')", [iid]).unwrap();
+            conn.execute(
+                "INSERT INTO chunks (item_id, source_ref, content) VALUES (?1,'ref',?2)",
+                rusqlite::params![iid, format!("tungsten ledger body for item {n}")],
+            )
+            .unwrap();
         }
         for (title, status) in [("stale.md", "stale"), ("disputed.md", "disputed")] {
             conn.execute(

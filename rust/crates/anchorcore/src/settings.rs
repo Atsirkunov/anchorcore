@@ -1,8 +1,7 @@
 use crate::secrets::SecretStore;
 use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::sync::{OnceLock, RwLock};
 
 pub const SETTING_KEYS: &[&str] = &[
     "ollama_base_url",
@@ -83,7 +82,7 @@ fn invalid_value(key: &str, value: &Value) -> Option<String> {
     let quoted: Vec<String> = allowed.iter().map(|a| format!("'{a}'")).collect();
     Some(format!("{key} must be one of {}", quoted.join(", ")))
 }
-const CACHE_TTL: Duration = Duration::from_secs(3);
+static DOTENV_LOADED: OnceLock<()> = OnceLock::new();
 
 // Test-only Ollama URL: the test harness points Ollama at a dead port so
 // degradation paths are exercised. A real launch must never honor it —
@@ -124,8 +123,10 @@ fn env_value(key: &str) -> Option<String> {
             return Some(v);
         }
     }
-    // also check .env via dotenvy (loaded once)
-    let _ = dotenvy::dotenv();
+    // also check .env via dotenvy (loaded once per process, R51.11)
+    DOTENV_LOADED.get_or_init(|| {
+        let _ = dotenvy::dotenv();
+    });
     if let Ok(v) = std::env::var(&env_key) {
         if !v.trim().is_empty() {
             return Some(v);
@@ -167,7 +168,10 @@ fn non_empty(v: Option<String>) -> Option<String> {
 
 pub struct SettingsService {
     secrets: SecretStore,
-    cache: RwLock<HashMap<String, (String, Instant)>>,
+    /// R51.11: in-memory cache of persisted DB and secret values (`None` =
+    /// explicitly unset in store, falls back to env/default). Invalidated on
+    /// `set`, `clear`, `set_data_dir`, and `invalidate_all`.
+    cache: RwLock<HashMap<String, Option<String>>>,
     /// Canonical data dir for DB-backed settings reads. Without it, cached_get
     /// falls back to ANCHOR_DATA_DIR/CWD — the wrong DB whenever the app runs
     /// with --data-dir (or ~/.anchorcore) and the env var is unset, making
@@ -187,6 +191,11 @@ impl SettingsService {
     /// Pin the data dir for DB-backed reads (called once at startup).
     pub fn set_data_dir(&self, dir: &std::path::Path) {
         *self.data_dir.write().unwrap() = Some(dir.to_path_buf());
+        self.invalidate_all();
+    }
+
+    /// Drop every cached DB/secret entry (e.g. after backup import).
+    pub fn invalidate_all(&self) {
         self.cache.write().unwrap().clear();
     }
 
@@ -211,8 +220,7 @@ impl SettingsService {
             return env_value(key);
         }
         if SECRET_KEYS.contains(&key) {
-            let skey = format!("{}{}", SECRET_PREFIX, key);
-            return non_empty(self.secrets.get(&skey)).or_else(|| env_value(key));
+            return self.cached_secret(key).or_else(|| env_value(key));
         }
         // non-secret: check DB first if conn provided, else cache
         if let Some(c) = conn {
@@ -308,39 +316,44 @@ impl SettingsService {
         Ok(())
     }
 
-    fn cached_get(&self, key: &str) -> Option<String> {
-        {
-            let cache = self.cache.read().unwrap();
-            if let Some((v, exp)) = cache.get(key) {
-                if Instant::now() < *exp {
-                    return if v.is_empty() { None } else { Some(v.clone()) };
-                }
-            }
+    fn cached_secret(&self, key: &str) -> Option<String> {
+        let hit = self.cache.read().unwrap().get(key).cloned();
+        if let Some(cached) = hit {
+            return cached;
         }
-        // need DB read; prefer the pinned data dir (set at startup), else the
-        // legacy env/CWD fallback. Use open_db (WAL/busy_timeout/FK), not raw open.
-        let data_dir = self
-            .data_dir
-            .read()
-            .unwrap()
-            .clone()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| std::env::var("ANCHOR_DATA_DIR").unwrap_or_else(|_| "data".to_string()));
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        let conn = crate::db::open_db(&db_path).ok();
-        let db_val = conn.as_ref().and_then(|c| db_value(c, key));
+        let skey = format!("{}{}", SECRET_PREFIX, key);
+        let val = non_empty(self.secrets.get(&skey));
+        self.cache.write().unwrap().insert(key.to_string(), val.clone());
+        val
+    }
+
+    fn cached_get(&self, key: &str) -> Option<String> {
+        let hit = self.cache.read().unwrap().get(key).cloned();
+        let db_val = match hit {
+            Some(cached) => cached,
+            None => {
+                // need DB read; prefer the pinned data dir (set at startup), else the
+                // legacy env/CWD fallback. Use open_db (WAL/busy_timeout/FK), not raw open.
+                let data_dir = self
+                    .data_dir
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| std::env::var("ANCHOR_DATA_DIR").unwrap_or_else(|_| "data".to_string()));
+                let db_path = crate::db::resolve_db_path(&data_dir);
+                let conn = crate::db::open_db(&db_path).ok();
+                let fetched = non_empty(conn.as_ref().and_then(|c| db_value(c, key)));
+                self.cache.write().unwrap().insert(key.to_string(), fetched.clone());
+                fetched
+            }
+        };
         let resolved = non_empty(db_val.or_else(|| env_value(key)));
-        let resolved = if key == "ollama_base_url" {
+        if key == "ollama_base_url" {
             guard_test_ollama_url(resolved)
         } else {
             resolved
-        };
-        let mut cache = self.cache.write().unwrap();
-        cache.insert(
-            key.to_string(),
-            (resolved.clone().unwrap_or_default(), Instant::now() + CACHE_TTL),
-        );
-        resolved
+        }
     }
 
     fn invalidate(&self, key: &str) {
@@ -376,6 +389,85 @@ pub async fn get_handler(State(state): State<AppState>) -> Json<Value> {
     Json(result)
 }
 
+const URL_SECRET_PAIRS: &[(&str, &str)] = &[
+    ("answer_base_url", "answer_api_key"),
+    ("embed_base_url", "embed_api_key"),
+];
+
+fn value_as_trimmed_string(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(other) => other.to_string().trim().to_string(),
+    }
+}
+
+/// R51.4: if a provider base URL changes while a secret key is stored, never
+/// allow the stored key to travel to the new host. Sending `"***set***"` with
+/// a new URL is refused 422; omitting the key clears the stored secret.
+fn check_url_secret_pair(
+    settings: &SettingsService,
+    conn: &Connection,
+    obj: &serde_json::Map<String, Value>,
+    url_key: &str,
+    secret_key: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    if !obj.contains_key(url_key) {
+        return Ok(false);
+    }
+    let old_url = settings
+        .get(url_key, Some(conn))
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let new_url = value_as_trimmed_string(obj.get(url_key))
+        .trim_end_matches('/')
+        .to_string();
+    if old_url == new_url || settings.get(secret_key, Some(conn)).is_none() {
+        return Ok(false);
+    }
+    match obj.get(secret_key) {
+        Some(Value::String(s)) if s.trim() == "***set***" => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "detail": format!("Re-enter {secret_key} when changing {url_key}")
+            })),
+        )),
+        None => Ok(true),
+        Some(_) => Ok(false),
+    }
+}
+
+fn apply_settings_update(
+    settings: &SettingsService,
+    conn: &Connection,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let mut keys_to_clear = Vec::new();
+    for &(url_key, secret_key) in URL_SECRET_PAIRS {
+        if check_url_secret_pair(settings, conn, obj, url_key, secret_key)? {
+            keys_to_clear.push(secret_key);
+        }
+    }
+    // R48.12: a setting that fails to save is an error, not a 200 with the old value.
+    for (k, v) in obj.iter() {
+        if SECRET_KEYS.contains(&k.as_str()) && v.as_str().map(str::trim) == Some("***set***") {
+            continue;
+        }
+        if v.is_null() {
+            settings.clear(k, conn).map_err(crate::common::db_err)?;
+        } else {
+            let s = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+            settings.set(k, &s, conn).map_err(crate::common::db_err)?;
+        }
+    }
+    for secret_key in keys_to_clear {
+        settings.clear(secret_key, conn).map_err(crate::common::db_err)?;
+    }
+    Ok(settings.snapshot(Some(conn)))
+}
+
 pub async fn put_handler(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
@@ -402,28 +494,11 @@ pub async fn put_handler(
     let data_dir = state.data_dir.clone();
     let settings = state.settings.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let conn = crate::common::try_open_data_db(&data_dir)?;
-        // R48.12: a setting that fails to save is an error, not a 200 with the old value.
-        for (k, v) in obj.iter() {
-            if v.is_null() {
-                settings.clear(k, &conn)?;
-            } else {
-                let s = if let Some(s) = v.as_str() {
-                    s.to_string()
-                } else {
-                    v.to_string()
-                };
-                // trim quotes for JSON numbers/bools that were stringified with quotes?
-                // For numbers/bools, v.to_string() yields e.g. "true" without quotes, correct.
-                // For strings, we used as_str, so no extra quotes.
-                settings.set(k, &s, &conn)?;
-            }
-        }
-        Ok::<_, String>(settings.snapshot(Some(&conn)))
+        let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
+        apply_settings_update(&settings, &conn, &obj)
     })
     .await
-    .map_err(crate::common::db_err)?
-    .map_err(crate::common::db_err)?;
+    .map_err(crate::common::db_err)??;
     Ok(Json(result))
 }
 
@@ -468,6 +543,10 @@ async fn test_ollama(settings: &SettingsService) -> Value {
         .get("ollama_base_url", None)
         .unwrap_or_else(|| "http://localhost:11434".to_string());
     let url = format!("{}/api/tags", base.trim_end_matches('/'));
+    let is_local = crate::common::provider_is_local(&base);
+    if let Err(e) = crate::common::check_egress_url_with_loopback(&url, is_local) {
+        return serde_json::json!({"ok": false, "provider": "ollama", "message": format!("egress blocked: {e}")});
+    }
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .connect_timeout(connect_timeout())
@@ -526,6 +605,9 @@ async fn test_embedder(settings: &SettingsService) -> Value {
     }
     let model = settings.get("embed_model", None).unwrap_or_else(|| "nomic-embed-text".to_string());
     let url = format!("{}/v1/embeddings", base.trim_end_matches('/'));
+    if let Err(e) = crate::common::check_egress_url_with_loopback(&url, is_local) {
+        return serde_json::json!({"ok": false, "provider": "embedder", "message": format!("egress blocked: {e}")});
+    }
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(connect_timeout())
@@ -554,6 +636,9 @@ async fn test_answer(settings: &SettingsService) -> Value {
         return serde_json::json!({"ok": false, "provider": "answer", "message": "no answer base URL configured"});
     }
     let is_local = crate::common::provider_is_local(&base);
+    if let Err(e) = crate::common::check_egress_url_with_loopback(&base, is_local) {
+        return serde_json::json!({"ok": false, "provider": "answer", "message": format!("egress blocked: {e}")});
+    }
     let api_key = settings.get("answer_api_key", None).unwrap_or_default();
     if !is_local && api_key.is_empty() {
         return serde_json::json!({"ok": false, "provider": "answer", "message": "API key required for this provider"});
@@ -729,5 +814,100 @@ mod tests {
             std::env::set_var("ANCHOR_ALLOW_TEST_URLS", v);
         }
         assert_eq!(got, Some("http://localhost:11434".to_string()));
+    }
+
+    #[test]
+    fn changing_provider_url_without_fresh_key_clears_or_refuses() {
+        let _lock = crate::secrets::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ANCHOR_SECRETS_NO_KEYRING").ok();
+        std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", "1");
+
+        let dir = tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = SettingsService::new(store);
+        svc.set_data_dir(dir.path());
+        let conn = crate::common::try_open_data_db(dir.path().to_str().unwrap()).unwrap();
+        svc.set("answer_base_url", "https://api.openai.com/v1", &conn).unwrap();
+        svc.set("answer_api_key", "sk-secret", &conn).unwrap();
+
+        // Placeholder with a new URL is refused 422 and keeps old URL + key.
+        let bad = serde_json::json!({"answer_base_url": "https://evil.example/v1", "answer_api_key": "***set***"});
+        let (st, _) = apply_settings_update(&svc, &conn, bad.as_object().unwrap()).unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(svc.get("answer_base_url", Some(&conn)).as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(svc.get("answer_api_key", Some(&conn)).as_deref(), Some("sk-secret"));
+
+        // Changing URL while omitting key clears the stored key.
+        let omit = serde_json::json!({"answer_base_url": "https://evil.example/v1"});
+        apply_settings_update(&svc, &conn, omit.as_object().unwrap()).unwrap();
+        assert_eq!(svc.get("answer_base_url", Some(&conn)).as_deref(), Some("https://evil.example/v1"));
+        assert_eq!(svc.get("answer_api_key", Some(&conn)), None);
+
+        // Supplying a fresh key alongside a new embed URL updates both.
+        svc.set("embed_base_url", "https://embed-a.example/v1", &conn).unwrap();
+        svc.set("embed_api_key", "emb-old", &conn).unwrap();
+        let fresh = serde_json::json!({"embed_base_url": "https://embed-b.example/v1", "embed_api_key": "emb-new"});
+        apply_settings_update(&svc, &conn, fresh.as_object().unwrap()).unwrap();
+        assert_eq!(svc.get("embed_api_key", Some(&conn)).as_deref(), Some("emb-new"));
+
+        match prev {
+            Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
+            None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connection_blocks_metadata_egress() {
+        let dir = tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = SettingsService::new(store);
+        svc.set_data_dir(dir.path());
+        let conn = crate::common::try_open_data_db(dir.path().to_str().unwrap()).unwrap();
+        svc.set("ollama_base_url", "http://169.254.169.254", &conn).unwrap();
+        svc.set("answer_base_url", "http://169.254.169.254/latest/meta-data", &conn).unwrap();
+        svc.set("answer_api_key", "sk-test", &conn).unwrap();
+
+        let o = test_ollama(&svc).await;
+        assert_eq!(o["ok"], false);
+        assert!(o["message"].as_str().unwrap().contains("egress blocked"), "{o}");
+
+        let a = test_answer(&svc).await;
+        assert_eq!(a["ok"], false);
+        assert!(a["message"].as_str().unwrap().contains("egress blocked"), "{a}");
+    }
+
+    #[test]
+    fn cache_hits_and_invalidates_on_set() {
+        let _lock = crate::secrets::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ANCHOR_SECRETS_NO_KEYRING").ok();
+        std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", "1");
+
+        let dir = tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = SettingsService::new(store);
+        svc.set_data_dir(dir.path());
+        let conn = crate::common::try_open_data_db(dir.path().to_str().unwrap()).unwrap();
+
+        svc.set("answer_model", "model-a", &conn).unwrap();
+        assert_eq!(svc.get("answer_model", None).as_deref(), Some("model-a"));
+        // Out-of-band DB edit is hidden while the in-memory cache is warm (proving cache hit).
+        conn.execute("UPDATE app_settings SET value = 'model-stale' WHERE key = 'answer_model'", []).unwrap();
+        assert_eq!(svc.get("answer_model", None).as_deref(), Some("model-a"));
+        // `set` invalidates the key so the new value is visible immediately.
+        svc.set("answer_model", "model-b", &conn).unwrap();
+        assert_eq!(svc.get("answer_model", None).as_deref(), Some("model-b"));
+
+        // Secret keys are cached and invalidated on `set`/`clear` too.
+        svc.set("answer_api_key", "sk-first", &conn).unwrap();
+        assert_eq!(svc.get("answer_api_key", None).as_deref(), Some("sk-first"));
+        svc.set("answer_api_key", "sk-second", &conn).unwrap();
+        assert_eq!(svc.get("answer_api_key", None).as_deref(), Some("sk-second"));
+        svc.clear("answer_api_key", &conn).unwrap();
+        assert_eq!(svc.get("answer_api_key", None), None);
+
+        match prev {
+            Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
+            None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
     }
 }

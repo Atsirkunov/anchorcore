@@ -8,14 +8,19 @@
 //! manual one (marked-file rows go away by unmarking the file).
 
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::health::AppState;
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    pub public_only: Option<bool>,
+}
 
 #[derive(Deserialize)]
 pub struct GlossaryPayload {
@@ -29,14 +34,23 @@ fn detail(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"detail": msg.into()})))
 }
 
-pub async fn list_handler(State(state): State<AppState>) -> Json<Value> {
+pub async fn list_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> Json<Value> {
     let data_dir = state.data_dir.clone();
-    let rows = tokio::task::spawn_blocking(move || {
+    let open = crate::read_gate::Gate::from_request(&headers, &state.settings).open();
+    let public_only = q.public_only.unwrap_or(false);
+    let (rows, blocked) = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        crate::vocab::list_glossary(&conn)
+        crate::vocab::list_glossary_gated(&conn, open, public_only)
     })
     .await
     .unwrap_or_default();
+    if !blocked.is_empty() {
+        crate::answer::record_gate_event(&state.data_dir, &blocked).await;
+    }
     Json(json!(rows))
 }
 
@@ -102,7 +116,7 @@ mod tests {
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
         let bad = GlossaryPayload { term: "k".into(), expansion: "x".into() };
         assert_eq!(create_handler(State(st.clone()), Json(bad)).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
-        let Json(list) = list_handler(State(st.clone())).await;
+        let Json(list) = list_handler(State(st.clone()), Query(ListQuery::default()), HeaderMap::default()).await;
         assert_eq!(list.as_array().unwrap().len(), 1);
         let id = created["id"].as_i64().unwrap();
         assert!(delete_handler(State(st.clone()), Path(id)).await.is_ok());

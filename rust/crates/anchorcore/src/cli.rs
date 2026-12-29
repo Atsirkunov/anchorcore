@@ -101,10 +101,13 @@ pub async fn run_embed_model(data_dir: &Path, args: EmbedModelArgs) -> i32 {
     }
 }
 
+/// R51.19: attach to the parent terminal on Windows release builds (which use
+/// `windows_subsystem = "windows"` so double-clicking creates no console popup).
+/// Called before `Args::parse()` so `--version`/`--help` and CLI subcommands
+/// print cleanly in PowerShell/cmd; harmless when already attached or when
+/// launched from Explorer (no parent console).
 #[cfg(windows)]
-fn attach_parent_console() {
-    // Release builds are windowed (no console popup on double-click); a CLI run
-    // from a terminal should still print. Harmless when already attached.
+pub fn attach_parent_console() {
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
     extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
@@ -115,7 +118,7 @@ fn attach_parent_console() {
 }
 
 #[cfg(not(windows))]
-fn attach_parent_console() {}
+pub fn attach_parent_console() {}
 
 fn passphrase_from_env(env_name: &str) -> Result<Option<String>, String> {
     match std::env::var(env_name) {

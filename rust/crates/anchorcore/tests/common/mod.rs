@@ -50,6 +50,18 @@ pub struct TestServer {
     pub work: TempDir,
     pub client: Client,
     csrf: String,
+    ui_token: String,
+}
+
+fn extract_ui_token(html: &str) -> Option<String> {
+    let marker = r#"name="anchor-ui-token""#;
+    let start = html.find(marker)?;
+    let rest = &html[start + marker.len()..];
+    let key = r#"content=""#;
+    let c_start = rest.find(key)? + key.len();
+    let after = &rest[c_start..];
+    let c_end = after.find('"')?;
+    Some(after[..c_end].to_string())
 }
 
 impl TestServer {
@@ -95,6 +107,7 @@ impl TestServer {
                 .build()
                 .expect("reqwest client"),
             csrf: String::new(),
+            ui_token: String::new(),
         };
         srv.wait_healthy().await;
         let token = srv.get_json("/csrf").await;
@@ -102,6 +115,7 @@ impl TestServer {
             .as_str()
             .expect("csrf_token in /csrf")
             .to_string();
+        srv.ui_token = srv.fetch_ui_token().await;
         srv
     }
 
@@ -118,6 +132,7 @@ impl TestServer {
             work,
             client: Client::builder().timeout(Duration::from_secs(30)).build().expect("reqwest client"),
             csrf: String::new(),
+            ui_token: String::new(),
         }
     }
 
@@ -170,6 +185,7 @@ impl TestServer {
             .as_str()
             .expect("csrf_token in /csrf")
             .to_string();
+        self.ui_token = self.fetch_ui_token().await;
     }
 
     /// R41.7: restart on the same port + data dir without waiting.
@@ -227,12 +243,28 @@ impl TestServer {
         resp.json().await.expect("json body")
     }
 
-    /// R35.5: the same requests as the SPA sends — `X-Anchor-Client: ui`
-    /// exempts the person at the UI from the Sensitive gate.
+    async fn fetch_ui_token(&self) -> String {
+        let resp = self.get("/").await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET / for ui token");
+        let html = resp.text().await.expect("index html");
+        extract_ui_token(&html).expect("meta[name=anchor-ui-token] in index.html")
+    }
+
+    pub fn ui_token(&self) -> &str {
+        &self.ui_token
+    }
+
+    pub fn csrf(&self) -> &str {
+        &self.csrf
+    }
+
+    /// R35.5 + R51.2: the same requests as the SPA sends — `X-Anchor-Client: ui`
+    /// plus the per-boot `X-Anchor-UI-Token` from `index.html`.
     pub async fn get_ui(&self, path: &str) -> Response {
         self.client
             .get(self.url(path))
             .header("X-Anchor-Client", "ui")
+            .header("X-Anchor-UI-Token", &self.ui_token)
             .send()
             .await
             .expect("GET request")
@@ -249,6 +281,7 @@ impl TestServer {
             .client
             .post(self.url(path))
             .header("X-Anchor-Client", "ui")
+            .header("X-Anchor-UI-Token", &self.ui_token)
             .json(body);
         self.mutating(req).await
     }
@@ -258,6 +291,17 @@ impl TestServer {
             .client
             .put(self.url(path))
             .header("X-Anchor-Client", "ui")
+            .header("X-Anchor-UI-Token", &self.ui_token)
+            .json(body);
+        self.mutating(req).await
+    }
+
+    pub async fn patch_ui(&self, path: &str, body: &Value) -> Response {
+        let req = self
+            .client
+            .patch(self.url(path))
+            .header("X-Anchor-Client", "ui")
+            .header("X-Anchor-UI-Token", &self.ui_token)
             .json(body);
         self.mutating(req).await
     }

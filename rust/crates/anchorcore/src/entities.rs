@@ -185,12 +185,99 @@ pub async fn get_handler(
     }
 }
 
+const VALID_KINDS: &[&str] = &["decision", "action", "note", "fact", "risk", "question", "constraint"];
+const VALID_STATUSES: &[&str] = &["unverified", "verified", "disputed", "stale"];
+
+/// R50.13: validate `kind` + `status` against the allowed enums (422) and
+/// restrict `status = "verified"` to the UI caller (403).
+fn validate_patch(
+    payload: &UpdatePayload,
+    ui_caller: bool,
+) -> Result<(Option<String>, Option<String>), (StatusCode, Json<Value>)> {
+    let kind = match &payload.kind {
+        Some(raw) => {
+            let k = raw.trim().to_ascii_lowercase();
+            if !VALID_KINDS.contains(&k.as_str()) {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({"detail": format!("invalid entity kind {raw:?}; expected one of {}", VALID_KINDS.join(", "))})),
+                ));
+            }
+            Some(k)
+        }
+        None => None,
+    };
+    let status = match &payload.status {
+        Some(raw) => {
+            let s = raw.trim().to_ascii_lowercase();
+            if !VALID_STATUSES.contains(&s.as_str()) {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({"detail": format!("invalid entity status {raw:?}; expected one of {}", VALID_STATUSES.join(", "))})),
+                ));
+            }
+            if s == "verified" && !ui_caller {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"detail": "Only a person at the AnchorCore app UI can mark an entity verified"})),
+                ));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    Ok((kind, status))
+}
+
+/// R50.9: strip document-derived text fields from a write response when the
+/// caller is not allowed to read Sensitive bytes (metadata stays).
+fn redact_entity_bytes(v: &mut Value) {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("summary");
+        obj.remove("reasoning");
+        obj.remove("window_text");
+    }
+}
+
+/// R51.1: resolve an entity's item sensitivity, failing closed if the item
+/// row is missing or unreadable.
+fn entity_item_sensitivity(
+    conn: &rusqlite::Connection,
+    entity_id: i64,
+) -> Result<(String, bool), crate::read_gate::ReadRefusal> {
+    let item_id: i64 = conn
+        .query_row("SELECT item_id FROM entities WHERE id = ?1", [entity_id], |r| r.get(0))
+        .map_err(|_| crate::read_gate::ReadRefusal::NotFound("Entity not found"))?;
+    Ok(crate::read_gate::item_sensitivity(conn, item_id).unwrap_or_else(|| ("sensitive".to_string(), true)))
+}
+
+fn gate_entity_response(
+    mut row: Value,
+    label: &str,
+    marked: bool,
+    gate: &crate::read_gate::Gate,
+) -> (Value, Option<String>) {
+    match gate.check_bytes(label, marked) {
+        Ok(()) => (row, None),
+        Err(crate::read_gate::ReadRefusal::Gated(reason)) => {
+            redact_entity_bytes(&mut row);
+            (row, Some(reason))
+        }
+        Err(_) => (row, None),
+    }
+}
+
 pub async fn patch_handler(
     State(state): State<AppState>,
     Path(entity_id): Path<i64>,
+    headers: HeaderMap,
     Json(payload): Json<UpdatePayload>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ui_caller = crate::read_gate::caller_is_ui(&headers);
+    let (kind, status) = validate_patch(&payload, ui_caller)?;
+    let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let data_dir = state.data_dir.clone();
+    let owner = payload.owner;
     let result = tokio::task::spawn_blocking(move || {
         use crate::common::db_err;
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
@@ -199,15 +286,25 @@ pub async fn patch_handler(
         conn.execute(
             "UPDATE entities SET kind = COALESCE(?1, kind), status = COALESCE(?2, status), owner = COALESCE(?3, owner), \
              updated_at = datetime('now') WHERE id = ?4",
-            rusqlite::params![payload.kind, payload.status, payload.owner, entity_id],
+            rusqlite::params![kind, status, owner, entity_id],
         )
         .map_err(db_err)?;
-        conn.query_row(&format!("{} WHERE id = ?1", entity_select_list()), [entity_id], entity_json_from_row).map_err(db_err)
+        let (row, (label, marked)) = conn
+            .query_row(&format!("{} WHERE id = ?1", entity_select_list()), [entity_id], |r| {
+                Ok((entity_json_from_row(r)?, entity_gate(r)))
+            })
+            .map_err(db_err)?;
+        Ok(gate_entity_response(row, &label, marked, &gate))
     })
     .await
     .unwrap();
     match result {
-        Ok(v) => Ok(Json(v)),
+        Ok((v, blocked)) => {
+            if let Some(reason) = blocked {
+                crate::answer::record_gate_event(&state.data_dir, &[reason]).await;
+            }
+            Ok(Json(v))
+        }
         Err(e) => Err(e),
     }
 }
@@ -269,26 +366,38 @@ pub async fn related_handler(
 pub async fn dispute_handler(
     State(state): State<AppState>,
     Path(entity_id): Path<i64>,
+    headers: HeaderMap,
     Json(payload): Json<DisputePayload>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
+    let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let reason = payload.reason.unwrap_or_default().trim().to_string();
     let user = payload.user.unwrap_or_default().trim().to_string();
     let result = tokio::task::spawn_blocking(move || {
         use crate::common::db_err;
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
         crate::common::require_row(&conn, "entities", entity_id, "Entity not found")?;
-        // R48.12: the dispute row and the entity's disputed status land together.
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        // R48.12 + R51.5: the dispute row and the entity's disputed status land together under IMMEDIATE.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
         tx.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1, ?2, ?3)", rusqlite::params![entity_id, reason, user]).map_err(db_err)?;
         tx.execute("UPDATE entities SET dispute_count = COALESCE(dispute_count,0)+1, status='disputed', updated_at=datetime('now') WHERE id=?1", [entity_id]).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        conn.query_row(&format!("{} WHERE id = ?1", entity_select_list()), [entity_id], entity_json_from_row).map_err(db_err)
+        let (row, (label, marked)) = conn
+            .query_row(&format!("{} WHERE id = ?1", entity_select_list()), [entity_id], |r| {
+                Ok((entity_json_from_row(r)?, entity_gate(r)))
+            })
+            .map_err(db_err)?;
+        Ok(gate_entity_response(row, &label, marked, &gate))
     })
     .await
     .unwrap();
     match result {
-        Ok(v) => Ok(Json(v)),
+        Ok((v, blocked)) => {
+            if let Some(reason) = blocked {
+                crate::answer::record_gate_event(&state.data_dir, &[reason]).await;
+            }
+            Ok(Json(v))
+        }
         Err(e) => Err(e),
     }
 }
@@ -396,37 +505,77 @@ pub async fn conflict_delete_handler(
 pub async fn conflicts_list_handler(
     State(state): State<AppState>,
     Path(entity_id): Path<i64>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
+    let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        crate::common::require_row(&conn, "entities", entity_id, "Entity not found")?;
-        let mut stmt = conn.prepare("SELECT CASE WHEN from_entity_id=?1 THEN to_entity_id ELSE from_entity_id END, note, created_at FROM relationships WHERE kind='conflicts_with' AND (from_entity_id=?1 OR to_entity_id=?1) ORDER BY created_at DESC").unwrap();
+        // R51.1: single-entity read gates on the entity itself, and list rows
+        // drop Sensitive counterparts (with audit event).
+        let (label, marked) = entity_item_sensitivity(&conn, entity_id)?;
+        gate.check_bytes(&label, marked)?;
+        let sql = "SELECT CASE WHEN r.from_entity_id=?1 THEN r.to_entity_id ELSE r.from_entity_id END AS other_id, \
+                   r.note, r.created_at, \
+                   CASE WHEN i.id IS NULL OR s.id IS NULL THEN 'sensitive' ELSE s.label END, \
+                   i.sensitive_override \
+                   FROM relationships r \
+                   LEFT JOIN entities e ON e.id = CASE WHEN r.from_entity_id=?1 THEN r.to_entity_id ELSE r.from_entity_id END \
+                   LEFT JOIN ingested_items i ON i.id = e.item_id \
+                   LEFT JOIN sources s ON s.id = i.source_id \
+                   WHERE r.kind='conflicts_with' AND (r.from_entity_id=?1 OR r.to_entity_id=?1) \
+                   ORDER BY r.created_at DESC";
+        let mut stmt = conn.prepare(sql).unwrap();
         let rows = stmt
             .query_map([entity_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    crate::common::gate_label(r, 3),
+                    crate::common::gate_marked(r, 4),
                 ))
             })
             .unwrap();
+        let open = gate.open();
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            out.push(serde_json::json!({"other_entity_id": row.0, "note": row.1, "created_at": row.2}));
+        let mut blocked = Vec::new();
+        for (other_id, note, created_at, olabel, omarked) in rows.flatten() {
+            if !open {
+                if let Some(reason) = crate::common::cloud_gate_reason(&olabel, omarked) {
+                    blocked.push(reason);
+                    continue;
+                }
+            }
+            out.push(serde_json::json!({"other_entity_id": other_id, "note": note, "created_at": created_at}));
         }
-        Ok(Json(Value::Array(out)))
+        Ok((Value::Array(out), blocked))
     })
     .await
     .unwrap();
-    result
+    match result {
+        Ok((v, blocked)) => {
+            if !blocked.is_empty() {
+                crate::answer::record_gate_event(&state.data_dir, &blocked).await;
+            }
+            Ok(Json(v))
+        }
+        Err(r) => Err(crate::read_gate::into_api_error(&state.data_dir, r).await),
+    }
 }
 
-pub async fn disputes_handler(State(state): State<AppState>, Path(entity_id): Path<i64>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn disputes_handler(
+    State(state): State<AppState>,
+    Path(entity_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
+    let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        crate::common::require_row(&conn, "entities", entity_id, "Entity not found")?;
+        // R51.1: dispute reasons can quote Sensitive entity text — gate on the entity.
+        let (label, marked) = entity_item_sensitivity(&conn, entity_id)?;
+        gate.check_bytes(&label, marked)?;
         let mut stmt = conn.prepare("SELECT id, entity_id, reason, user, created_at FROM disputes WHERE entity_id = ?1 ORDER BY created_at DESC").unwrap();
         let rows = stmt.query_map([entity_id], |r| {
             Ok(serde_json::json!({
@@ -444,7 +593,7 @@ pub async fn disputes_handler(State(state): State<AppState>, Path(entity_id): Pa
     .unwrap();
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(e),
+        Err(r) => Err(crate::read_gate::into_api_error(&state.data_dir, r).await),
     }
 }
 
@@ -654,11 +803,11 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(v.get("kind").and_then(|k| k.as_str()), Some("conflicts_with"));
         // visible from both directions with the note
-        let Json(list_a) = conflicts_list_handler(State(state.clone()), Path(a)).await.expect("list a");
+        let Json(list_a) = conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default()).await.expect("list a");
         assert_eq!(list_a.as_array().map(|l| l.len()), Some(1));
         assert_eq!(list_a[0].get("other_entity_id").and_then(|i| i.as_i64()), Some(b));
         assert_eq!(list_a[0].get("note").and_then(|n| n.as_str()), Some("code uses sessions, doc says JWT"));
-        let Json(list_b) = conflicts_list_handler(State(state.clone()), Path(b)).await.expect("list b");
+        let Json(list_b) = conflicts_list_handler(State(state.clone()), Path(b), HeaderMap::default()).await.expect("list b");
         assert_eq!(list_b[0].get("other_entity_id").and_then(|i| i.as_i64()), Some(a));
         // duplicate in either direction → 409
         let dup = ConflictPayload { other_entity_id: Some(a), note: None };
@@ -669,7 +818,7 @@ mod tests {
         // unflag from the other side works (direction-insensitive)
         let Json(del) = conflict_delete_handler(State(state.clone()), Path((b, a))).await.expect("unflag must succeed");
         assert_eq!(del.get("deleted").and_then(|d| d.as_bool()), Some(true));
-        let Json(list_empty) = conflicts_list_handler(State(state.clone()), Path(a)).await.expect("list after unflag");
+        let Json(list_empty) = conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default()).await.expect("list after unflag");
         assert_eq!(list_empty.as_array().map(|l| l.len()), Some(0));
     }
 
@@ -701,9 +850,7 @@ mod tests {
     }
 
     fn ui_headers() -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(crate::read_gate::UI_CLIENT_HEADER, "ui".parse().unwrap());
-        h
+        crate::read_gate::ui_headers()
     }
 
     #[tokio::test]
@@ -732,5 +879,37 @@ mod tests {
         assert!(agent.as_array().unwrap().iter().all(|e| e["id"] != eid), "{agent}");
         let Json(ui) = list_handler(State(state), Query(ListQuery { kind: None, status: None, limit: None }), ui_headers()).await;
         assert!(ui.as_array().unwrap().iter().any(|e| e["id"] == eid), "{ui}");
+    }
+
+    #[tokio::test]
+    async fn patch_validates_enums_restricts_verified_and_redacts_gated_writes() {
+        let dir = tempdir().unwrap();
+        let state = gate_state(&dir, true);
+        let eid = sensitive_eid(&state);
+        // R50.13: bad kind / bad status → 422.
+        let bad_kind = UpdatePayload { kind: Some("bogus".into()), status: None, owner: None };
+        assert_eq!(patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_kind)).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        let bad_status = UpdatePayload { kind: None, status: Some("approved_magic".into()), owner: None };
+        assert_eq!(patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_status)).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        // R50.13: non-UI verified → 403; UI verified → 200 with full fields.
+        let ver = UpdatePayload { kind: None, status: Some("verified".into()), owner: None };
+        assert_eq!(patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(ver)).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let ver_ui = UpdatePayload { kind: None, status: Some("verified".into()), owner: None };
+        let Json(v_ui) = patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(ver_ui)).await.unwrap();
+        assert_eq!(v_ui["status"], "verified");
+        assert!(v_ui["window_text"].as_str().is_some_and(|w| w.contains("moonvault")));
+        // R50.9: gated PATCH {} and POST /dispute return metadata only (no text bytes).
+        let noop = UpdatePayload { kind: None, status: None, owner: None };
+        let Json(v_agent) = patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(noop)).await.unwrap();
+        assert!(v_agent.get("window_text").is_none() && v_agent.get("summary").is_none() && v_agent.get("reasoning").is_none(), "{v_agent}");
+        let disp = DisputePayload { reason: Some("check".into()), user: Some("bot".into()) };
+        let Json(v_disp) = dispute_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(disp)).await.unwrap();
+        assert_eq!(v_disp["status"], "disputed");
+        assert!(v_disp.get("window_text").is_none() && v_disp.get("summary").is_none(), "{v_disp}");
+        // R51.1: disputes + conflicts on Sensitive entity refuse 403 for agents, open for UI.
+        assert_eq!(disputes_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(disputes_handler(State(state.clone()), Path(eid), ui_headers()).await.is_ok());
+        assert_eq!(conflicts_list_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(conflicts_list_handler(State(state), Path(eid), ui_headers()).await.is_ok());
     }
 }

@@ -16,13 +16,14 @@ use serde_json::{json, Value};
 use crate::health::AppState;
 use crate::read_gate::ReadRefusal;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct ListQuery {
     pub item_id: Option<i64>,
     pub source_id: Option<i64>,
     /// Outline depth cap: only sections with `level <= depth` (huge markdown
     /// files can hold thousands of headings — walk the tree incrementally).
     pub depth: Option<i64>,
+    pub public_only: Option<bool>,
 }
 
 fn section_row(row: &rusqlite::Row) -> rusqlite::Result<Value> {
@@ -44,48 +45,87 @@ fn section_row(row: &rusqlite::Row) -> rusqlite::Result<Value> {
     }))
 }
 
+fn section_list_query(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
+    let mut sql = String::from(
+        "SELECT s.id, s.item_id, s.parent_id, s.level, s.title, s.path, s.chunk_range, s.summary, \
+         s.line_start, s.line_end, s.kind, s.meta, s.created_at, \
+         CASE WHEN i.id IS NULL OR src.id IS NULL THEN 'sensitive' ELSE src.label END, \
+         i.sensitive_override \
+         FROM sections s \
+         LEFT JOIN ingested_items i ON i.id = s.item_id \
+         LEFT JOIN sources src ON src.id = i.source_id \
+         WHERE 1=1",
+    );
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(id) = q.item_id {
+        sql.push_str(" AND s.item_id = ?");
+        params.push(rusqlite::types::Value::Integer(id));
+    }
+    if let Some(sid) = q.source_id {
+        sql.push_str(" AND i.source_id = ?");
+        params.push(rusqlite::types::Value::Integer(sid));
+    }
+    if let Some(d) = q.depth {
+        sql.push_str(" AND s.level <= ?");
+        params.push(rusqlite::types::Value::Integer(d));
+    }
+    sql.push_str(" ORDER BY s.level ASC, s.id ASC");
+    (sql, params)
+}
+
+fn list_sections_gated(
+    conn: &rusqlite::Connection,
+    q: &ListQuery,
+    open: bool,
+) -> Result<(Vec<Value>, Vec<String>), String> {
+    let (sql, params) = section_list_query(q);
+    let public_only = q.public_only.unwrap_or(false);
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((section_row(r)?, crate::common::gate_label(r, 13), crate::common::gate_marked(r, 14)))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut blocked = Vec::new();
+    for (row, label, marked) in rows.flatten() {
+        if public_only {
+            if label == "public" && !crate::common::effective_sensitive(&label, marked) {
+                out.push(row);
+            }
+            continue;
+        }
+        if open {
+            out.push(row);
+        } else if let Some(reason) = crate::common::cloud_gate_reason(&label, marked) {
+            blocked.push(reason);
+        } else {
+            out.push(row);
+        }
+    }
+    Ok((out, blocked))
+}
+
 pub async fn list_handler(
     State(state): State<AppState>,
     Query(q): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> Json<Value> {
     let data_dir = state.data_dir.clone();
-    let item_id = q.item_id;
-    let source_id = q.source_id;
-    let depth = q.depth;
-    let result = tokio::task::spawn_blocking(move || {
-        let db_path = crate::db::resolve_db_path(&data_dir);
-        let conn = crate::common::open_db_path(&db_path);
-        let mut sql = String::from(
-            "SELECT id, item_id, parent_id, level, title, path, chunk_range, summary, line_start, line_end, kind, meta, created_at FROM sections WHERE 1=1",
-        );
-        let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(id) = item_id {
-            sql.push_str(" AND item_id = ?");
-            params.push(rusqlite::types::Value::Integer(id));
+    let open = crate::read_gate::Gate::from_request(&headers, &state.settings).open();
+    let (res, blocked) = tokio::task::spawn_blocking(move || {
+        let conn = crate::common::open_data_db(&data_dir);
+        match list_sections_gated(&conn, &q, open) {
+            Ok((out, blocked)) => (Value::Array(out), blocked),
+            Err(e) => (json!({"error": e}), Vec::new()),
         }
-        if let Some(sid) = source_id {
-            sql.push_str(" AND item_id IN (SELECT id FROM ingested_items WHERE source_id = ?)");
-            params.push(rusqlite::types::Value::Integer(sid));
-        }
-        if let Some(d) = depth {
-            sql.push_str(" AND level <= ?");
-            params.push(rusqlite::types::Value::Integer(d));
-        }
-        sql.push_str(" ORDER BY level ASC, id ASC");
-        let mut stmt = match conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(e) => return Json(json!({"error": e.to_string()})),
-        };
-        let rows = match stmt.query_map(rusqlite::params_from_iter(params.iter()), section_row) {
-            Ok(m) => m,
-            Err(e) => return Json(json!({"error": e.to_string()})),
-        };
-        let out: Vec<Value> = rows.filter_map(|r| r.ok()).collect();
-        Json(Value::Array(out))
     })
     .await
     .unwrap();
-    result
+    if !blocked.is_empty() {
+        crate::answer::record_gate_event(&state.data_dir, &blocked).await;
+    }
+    Json(res)
 }
 
 /// One tree node: section identity plus its size (leaf chunk count +
@@ -353,7 +393,9 @@ pub async fn chunks_handler(
         // R35.5: a section's chunks are one item's bytes — one byte gate.
         // A missing section reads as an empty list (pre-R35.5 contract).
         if let Some(node) = one_section(&conn, section_id) {
-            let (label, marked) = crate::read_gate::item_sensitivity(&conn, node.item_id).unwrap_or_else(|| ("internal".to_string(), false));
+            // R51.1: fail closed when the owning item's sensitivity is missing/unreadable.
+            let (label, marked) = crate::read_gate::item_sensitivity(&conn, node.item_id)
+                .unwrap_or_else(|| ("sensitive".to_string(), true));
             gate.check_bytes(&label, marked)?;
         }
         let mut stmt = match conn.prepare(
@@ -546,5 +588,31 @@ mod tests {
         conn.execute("UPDATE sources SET label = 'public'", []).unwrap();
         assert!(read_node(&conn, api, &q("text", Some(true)), &agent).is_ok());
         assert!(matches!(read_node(&conn, api + 99, &q("text", None), &trusted), Err(ReadRefusal::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn list_handler_gates_sensitive_and_chunks_fails_closed() {
+        let (dir, conn, _iid, intro, _api, _sym) = seed_tree();
+        conn.execute("UPDATE sections SET summary = 'secret moonvault summary' WHERE id = ?1", [intro]).unwrap();
+        conn.execute("UPDATE sources SET label = 'sensitive'", []).unwrap();
+        drop(conn);
+        let state = app_state(&dir);
+        let Json(agent) = list_handler(State(state.clone()), Query(ListQuery::default()), HeaderMap::default()).await;
+        assert!(agent.as_array().unwrap().is_empty(), "agent must not see Sensitive section summaries: {agent}");
+        let Json(ui_rows) = list_handler(State(state.clone()), Query(ListQuery::default()), crate::read_gate::ui_headers()).await;
+        assert_eq!(ui_rows.as_array().unwrap().len(), 3);
+        // R51.1: orphan section (missing owning item) fails closed on chunks_handler.
+        let conn = crate::common::open_data_db(&state.data_dir);
+        conn.execute("PRAGMA foreign_keys=OFF", []).unwrap();
+        conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (999999,NULL,0,'Orphan','Orphan')", []).unwrap();
+        let orphan = conn.last_insert_rowid();
+        drop(conn);
+        match chunks_handler(State(state), Path(orphan), HeaderMap::default()).await {
+            Err((s, Json(v))) => {
+                assert_eq!(s, StatusCode::FORBIDDEN);
+                assert_eq!(v["refusal"], "gated_provider");
+            }
+            Ok(_) => panic!("orphan section must fail closed"),
+        }
     }
 }

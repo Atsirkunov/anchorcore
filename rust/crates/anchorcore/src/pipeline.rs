@@ -101,15 +101,15 @@ async fn record_unreadable_listing(data_dir: &str, source_id: i64, unreadable: &
 }
 // R13.1: single DB-open boilerplate — every spawn_blocking DB task goes through this.
 // R48.1: an open failure is the task's `Err`, never a degraded connection.
-fn with_db<T>(data_dir: &str, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
-    let conn = crate::common::try_open_data_db(data_dir)?;
-    f(&conn)
+fn with_db<T>(data_dir: &str, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
+    let mut conn = crate::common::try_open_data_db(data_dir)?;
+    f(&mut conn)
 }
 
 pub(crate) async fn run_db<T, F>(data_dir: &str, f: F) -> Result<T, String>
 where
     T: Send + 'static,
-    F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
 {
     let data_dir = data_dir.to_string();
     tokio::task::spawn_blocking(move || with_db(&data_dir, f)).await.map_err(|e| e.to_string())?
@@ -122,12 +122,26 @@ async fn job_status(data_dir: &str, job_id: i64) -> Result<String, String> {
 }
 
 async fn job_cancelled(data_dir: &str, job_id: i64) -> Result<bool, String> {
-    // R30.4: the in-process flag answers without a DB round trip; the row
-    // stays the authority for cancels written by other paths.
+    job_cancelled_with_db(data_dir, job_id, true).await
+}
+
+/// R51.11: O(1) in-process cancel check on every iteration; hit SQLite only
+/// when `check_db` is true (periodic check for out-of-band DB cancels).
+async fn job_cancelled_with_db(data_dir: &str, job_id: i64, check_db: bool) -> Result<bool, String> {
     if crate::jobs::cancel_requested(data_dir, job_id) {
         return Ok(true);
     }
+    if !check_db {
+        return Ok(false);
+    }
     Ok(job_status(data_dir, job_id).await? == "cancelled")
+}
+
+/// R51.11: flush skipped-file sync progress / DB cancel check every N files.
+const SKIP_PROGRESS_EVERY: usize = 50;
+
+fn should_flush_sync_progress(outcome: &FileOutcome, since_progress: usize, idx: usize, total: usize) -> bool {
+    !matches!(outcome, FileOutcome::Skipped) || since_progress >= SKIP_PROGRESS_EVERY || idx + 1 == total
 }
 
 /// R30.4: how often an in-flight provider call re-checks for a cancel.
@@ -800,7 +814,11 @@ impl Pipeline {
     async fn run_folder_sync(&self, source_id: i64, job_id: i64, force_reclassify: bool, config: &serde_json::Value, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
         let fc = FolderConnector::new(config).map_err(|e| e.to_string())?;
         let t_list = std::time::Instant::now();
-        let FolderListing { files: listed, unreadable } = fc.list().map_err(|e| e.to_string())?;
+        // R51.11: offload recursive filesystem stat walk off the async runtime.
+        let FolderListing { files: listed, unreadable } =
+            tokio::task::spawn_blocking(move || fc.list().map_err(|e| e.to_string()))
+                .await
+                .map_err(|e| e.to_string())??;
         tracing::debug!(target: "anchorcore::perf", files = listed.len(), ms = t_list.elapsed().as_millis(), "list");
         record_unreadable_listing(data_dir, source_id, &unreadable).await;
         let fetched: std::collections::HashSet<String> = listed.iter().map(|f| f.rel.clone()).collect();
@@ -818,11 +836,14 @@ impl Pipeline {
         let mut created_items = 0i64;
         let mut new_entities = 0i64;
         let mut unchanged = 0i64;
+        let mut since_progress = 0usize;
         for (idx, f) in listed.iter().enumerate() {
-            if job_cancelled(data_dir, job_id).await? {
+            let check_db = idx % SKIP_PROGRESS_EVERY == 0;
+            if job_cancelled_with_db(data_dir, job_id, check_db).await? {
                 return Err("job cancelled".to_string());
             }
-            match Box::pin(self.sync_listed_file(data_dir, source_id, job_id, force_reclassify, &known, f)).await? {
+            let outcome = Box::pin(self.sync_listed_file(data_dir, source_id, job_id, force_reclassify, &known, f)).await?;
+            match outcome {
                 FileOutcome::Classified(n) => {
                     created_items += 1;
                     new_entities += n as i64;
@@ -830,7 +851,11 @@ impl Pipeline {
                 FileOutcome::Skipped => unchanged += 1,
                 FileOutcome::NoChange => {}
             }
-            update_sync_progress(data_dir, job_id, (idx + 1) as i64, created_items, new_entities, purged_items, unchanged).await;
+            since_progress += 1;
+            if should_flush_sync_progress(&outcome, since_progress, idx, listed.len()) {
+                update_sync_progress(data_dir, job_id, (idx + 1) as i64, created_items, new_entities, purged_items, unchanged).await;
+                since_progress = 0;
+            }
         }
         // R46.7: image files are `referenced` once any synced doc links them.
         run_db(data_dir, move |conn| crate::assets::refresh_file_attribution(conn, source_id)).await?;
@@ -873,7 +898,12 @@ impl Pipeline {
     /// Extract one listed text file (unreadable counts as processed, never
     /// purged) and run the shared upsert → classify tail.
     async fn sync_text_file(&self, data_dir: &str, source_id: i64, job_id: i64, force: bool, f: &ListedFile) -> Result<FileOutcome, String> {
-        let (extracted, pdf_note) = FolderConnector::extract_listed(f);
+        let f_clone = f.clone();
+        // R51.11: offload file read + format extraction (PDF/DOCX/etc.) off the async runtime.
+        let (extracted, pdf_note) =
+            tokio::task::spawn_blocking(move || FolderConnector::extract_listed(&f_clone))
+                .await
+                .map_err(|e| e.to_string())?;
         let text = match extracted {
             Ok(t) => t,
             Err(e) => {
@@ -889,7 +919,7 @@ impl Pipeline {
             title: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.rel.clone()),
             text,
             author: String::new(),
-            updated_at: None,
+            updated_at: f.updated_at(),
             source_ref: f.path.to_string_lossy().to_string(),
             package: None,
         };
@@ -926,15 +956,15 @@ impl Pipeline {
             let Some(item_id) = upsert_image_item(conn, source_id, &f.rel, &title, &digest, fp)? else {
                 return Ok(FileOutcome::NoChange);
             };
-            conn.execute("BEGIN IMMEDIATE", []).map_err(|e| e.to_string())?;
-            let res = crate::assets::store_file(conn, source_id, item_id, resolved, cap).and_then(|_| {
-                conn.execute("UPDATE ingested_items SET processed_hash=?1 WHERE id=?2", rusqlite::params![digest, item_id])
-                    .map_err(|e| e.to_string())?;
-                store_fingerprint(conn, item_id, fp);
-                Ok(())
-            });
-            conn.execute(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }, []).map_err(|e| e.to_string())?;
-            res.map(|_| FileOutcome::Classified(0))
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            crate::assets::store_file(&tx, source_id, item_id, resolved, cap)?;
+            tx.execute("UPDATE ingested_items SET processed_hash=?1 WHERE id=?2", rusqlite::params![digest, item_id])
+                .map_err(|e| e.to_string())?;
+            store_fingerprint(&tx, item_id, fp);
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(FileOutcome::Classified(0))
         })
         .await
     }
@@ -962,6 +992,8 @@ impl Pipeline {
         // R50.18: the PDF-suspect verdict is scored once, here, from the text
         // being stored; retrieval and the item flag read the column.
         let suspect = crate::extract::pdf_suspect_verdict(&doc.title, &doc.external_id, &doc.text);
+        // R51.8: real document modification timestamp (RFC3339 UTC) for age decay.
+        let doc_updated_at: Option<String> = doc.updated_at.map(|dt| dt.to_rfc3339());
         let doc = doc.clone();
         run_db(data_dir, move |conn| {
             let existing: Option<(i64, String, Option<String>, Option<String>)> = conn.query_row("SELECT id, content_hash, text, processed_hash FROM ingested_items WHERE source_id=?1 AND external_id=?2", rusqlite::params![source_id, doc.external_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok();
@@ -978,15 +1010,18 @@ impl Pipeline {
                     // Touched-but-identical: still refresh the stat fingerprint
                     // so the next sync skips extraction instead of retrying it.
                     store_fingerprint(conn, id, fp);
+                    if let Some(ref ts) = doc_updated_at {
+                        crate::common::best_effort("upsert_doc", conn.execute("UPDATE ingested_items SET doc_updated_at=?1 WHERE id=?2", rusqlite::params![ts, id]));
+                    }
                     // R48.18: same for the generation — a stale item whose
                     // bytes didn't change must not re-extract every sync.
                     stamp_extractor_gen(conn, id, &doc.external_id)?;
                     return Ok(false);
                 }
-                conn.execute("UPDATE ingested_items SET content_hash=?1, title=?2, author=?3, text=?4, extractor_gen=?5, pdf_suspect=?6, stale=0 WHERE id=?7", rusqlite::params![digest, doc.title, doc.author, doc.text, crate::extract::extractor_version(&doc.external_id), suspect, id]).map_err(|e| e.to_string())?;
+                conn.execute("UPDATE ingested_items SET content_hash=?1, title=?2, author=?3, text=?4, extractor_gen=?5, pdf_suspect=?6, doc_updated_at=COALESCE(?7, doc_updated_at), stale=0 WHERE id=?8", rusqlite::params![digest, doc.title, doc.author, doc.text, crate::extract::extractor_version(&doc.external_id), suspect, doc_updated_at, id]).map_err(|e| e.to_string())?;
                 Ok(true)
             } else {
-                conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, extractor_gen, pdf_suspect, stale, created_at, uid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8, 0, datetime('now'),?9)", rusqlite::params![source_id, doc.external_id, doc.title, doc.text, digest, doc.author, crate::extract::extractor_version(&doc.external_id), suspect, crate::db::new_uid()]).map_err(|e| e.to_string())?;
+                conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, extractor_gen, pdf_suspect, doc_updated_at, stale, created_at, uid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9, 0, datetime('now'),?10)", rusqlite::params![source_id, doc.external_id, doc.title, doc.text, digest, doc.author, crate::extract::extractor_version(&doc.external_id), suspect, doc_updated_at, crate::db::new_uid()]).map_err(|e| e.to_string())?;
                 Ok(true)
             }
         }).await
@@ -1471,14 +1506,12 @@ async fn create_tags(ctx: &ClassifyCtx) -> Result<(), String> {
     run_db(&ctx.data_dir, move |conn| {
         // R30.7: one transaction for the whole tag pass — a big doc issues
         // tens of thousands of ensure/update/link writes, and autocommit per
-        // statement was most of the 20.8 s tags phase. On `Err` this fresh
-        // per-call connection rolls back on drop (F-03 pattern).
-        conn.execute("BEGIN IMMEDIATE", []).map_err(|e| e.to_string())?;
-        let out = create_tags_inner(conn, item_id, &full_text);
-        if out.is_ok() {
-            conn.execute("COMMIT", []).map_err(|e| e.to_string())?;
-        }
-        out
+        // statement was most of the 20.8 s tags phase.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        create_tags_inner(&tx, item_id, &full_text)?;
+        tx.commit().map_err(|e| e.to_string())
     })
     .await
 }
@@ -1787,24 +1820,24 @@ async fn store_doc_chunks(ctx: &ClassifyCtx) -> Result<VectorReuse, String> {
         let planned_ms = planning.elapsed().as_millis() as u64;
         // F-03: delete+insert is one transaction — a crash between the
         // DELETEs and the re-inserts used to strand the item chunk-less.
-        // Early `?` returns skip COMMIT and this fresh per-call connection
-        // rolls back on drop; only the fall-through path commits.
-        conn.execute("BEGIN IMMEDIATE", []).map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let locked = std::time::Instant::now();
         // R46.12: a person's caption chunk is not the document's to drop;
         // `captions::refresh_for_item` re-points it after the rebuild.
         // R48.12: a failed delete must abort the rebuild — never old and new
         // chunks side by side in one index.
-        conn.execute(
+        tx.execute(
             "DELETE FROM chunks WHERE item_id=?1 AND entity_id IS NULL AND kind <> 'caption'",
             [item_id],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM sections WHERE item_id=?1", [item_id]).map_err(|e| e.to_string())?;
-        let section_ids = insert_sections(conn, item_id, &metas)?;
-        insert_doc_chunks(conn, item_id, &base_ref, &chunk_metas, &section_ids, &reuse)?;
-        rechunk::stamp_chunker_version(conn, item_id, &filename)?;
-        conn.execute("COMMIT", []).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM sections WHERE item_id=?1", [item_id]).map_err(|e| e.to_string())?;
+        let section_ids = insert_sections(&tx, item_id, &metas)?;
+        insert_doc_chunks(&tx, item_id, &base_ref, &chunk_metas, &section_ids, &reuse)?;
+        rechunk::stamp_chunker_version(&tx, item_id, &filename)?;
+        tx.commit().map_err(|e| e.to_string())?;
         tracing::debug!(
             target: "anchorcore::perf",
             item_id,
@@ -1867,14 +1900,15 @@ async fn restore_vectors(ctx: &ClassifyCtx, reuse: VectorReuse) -> Result<(), St
             .prepare("SELECT id, kind, path, content FROM chunks WHERE item_id=?1 AND embedding IS NULL AND kind IN ('section_summary','doc_summary')")
             .and_then(|mut st| st.query_map([item_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.collect())
             .map_err(|e| e.to_string())?;
-        conn.execute("BEGIN IMMEDIATE", []).map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         for (id, key) in pending {
             let Some((blob, fp)) = reuse.get(&key) else { continue };
-            conn.execute("UPDATE chunks SET embedding=?1, embed_fp=?2 WHERE id=?3", rusqlite::params![blob, fp, id])
+            tx.execute("UPDATE chunks SET embedding=?1, embed_fp=?2 WHERE id=?3", rusqlite::params![blob, fp, id])
                 .map_err(|e| e.to_string())?;
         }
-        conn.execute("COMMIT", []).map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     })
     .await
 }
@@ -1971,18 +2005,9 @@ async fn note_marked_embed_skips(data_dir: &str, source_id: i64, item_id: Option
     .await;
 }
 
-/// Write embeddings + their family stamps (R25.3 re-embed job).
+/// Write embeddings + their family stamps in one batched transaction (R50.15, R51.5).
 async fn store_embeddings(data_dir: &str, embedder: Arc<Embedder>, updates: Vec<(i64, Vec<u8>)>) -> Result<(), String> {
-    run_db(data_dir, move |conn| {
-        for (cid, blob) in &updates {
-            conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid])
-                .map_err(|e| e.to_string())?;
-            // R48.12: a vector without its family stamp is never searched.
-            embedder.stamp_embed_fp(conn, *cid, blob)?;
-        }
-        Ok(())
-    })
-    .await
+    run_db(data_dir, move |conn| embedder.write_embeddings(conn, &updates)).await
 }
 
 async fn embed_chunks(ctx: &ClassifyCtx) -> Result<(), String> {
@@ -2022,17 +2047,7 @@ async fn embed_chunks(ctx: &ClassifyCtx) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
-    // R15.4: single blocking task for all writes (was one spawn_blocking per chunk).
-    let embedder = ctx.embedder.clone();
-    run_db(&ctx.data_dir, move |conn| {
-        for (cid, blob) in &updates {
-            // R48.12: a vector without its family stamp is never searched — both or an error.
-            conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid]).map_err(|e| e.to_string())?;
-            embedder.stamp_embed_fp(conn, *cid, blob)?;
-        }
-        Ok(())
-    })
-    .await
+    store_embeddings(&ctx.data_dir, ctx.embedder.clone(), updates).await
 }
 
 #[cfg(test)]

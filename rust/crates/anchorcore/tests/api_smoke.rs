@@ -214,7 +214,7 @@ async fn verify_entity_by_patch() {
 
     let entities: Value = srv.get("/entities").await.json().await.expect("entities");
     let eid = entities[0]["id"].as_i64().unwrap();
-    let patch = srv.patch(&format!("/entities/{eid}"), &json!({"status": "verified"})).await;
+    let patch = srv.patch_ui(&format!("/entities/{eid}"), &json!({"status": "verified"})).await;
     assert_eq!(patch.status(), StatusCode::OK);
     assert_eq!(patch.json::<Value>().await.expect("patch")["status"], "verified");
 }

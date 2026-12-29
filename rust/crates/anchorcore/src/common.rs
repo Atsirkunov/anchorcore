@@ -154,6 +154,113 @@ pub fn env_cloud_trust() -> bool {
     std::env::var("ANCHOR_CLOUD_TRUST").as_deref() == Ok("1")
 }
 
+/// R43.23: opt-in for private/RFC1918/loopback egress (e.g. self-hosted LAN
+/// APIs or local test mocks). Link-local and cloud metadata are NEVER allowed.
+pub fn allow_private_egress() -> bool {
+    std::env::var("ANCHOR_ALLOW_PRIVATE_EGRESS").as_deref() == Ok("1")
+}
+
+fn is_metadata_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data" | "metadata.azure.internal"
+    )
+}
+
+fn is_always_blocked_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn is_private_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    ip.is_private() || is_cgnat
+}
+
+fn is_always_blocked_v6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_ec2_meta = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    is_link_local || is_ec2_meta || ip.is_unspecified() || ip.is_multicast()
+}
+
+fn is_private_v6(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// R43.23: validate a single resolved IP against the egress policy.
+pub fn check_egress_ip(ip: std::net::IpAddr, allow_private: bool, allow_loopback: bool) -> Result<(), String> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if is_always_blocked_v4(v4) {
+                return Err(format!("egress to link-local/metadata address {v4} is blocked"));
+            }
+            if v4.is_loopback() && !allow_private && !allow_loopback {
+                return Err(format!("egress to loopback address {v4} is blocked"));
+            }
+            if is_private_v4(v4) && !allow_private {
+                return Err(format!("egress to private address {v4} is blocked"));
+            }
+            Ok(())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return check_egress_ip(std::net::IpAddr::V4(v4), allow_private, allow_loopback);
+            }
+            if is_always_blocked_v6(v6) {
+                return Err(format!("egress to link-local/metadata address {v6} is blocked"));
+            }
+            if v6.is_loopback() && !allow_private && !allow_loopback {
+                return Err(format!("egress to loopback address {v6} is blocked"));
+            }
+            if is_private_v6(v6) && !allow_private {
+                return Err(format!("egress to private address {v6} is blocked"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// R43.23: resolve-then-check SSRF / egress guard for outbound HTTP URLs.
+/// Blocks non-http(s) schemes, cloud metadata hosts, link-local ranges
+/// (`169.254.0.0/16`, `fe80::/10`) unconditionally, and private/loopback
+/// ranges unless `ANCHOR_ALLOW_PRIVATE_EGRESS=1` (or `allow_loopback` for
+/// loopback).
+pub fn check_egress_url_with_loopback(raw_url: &str, allow_loopback: bool) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("unsupported URL scheme '{}'", parsed.scheme()));
+    }
+    let host = parsed.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    if is_metadata_host(host) {
+        return Err(format!("egress to metadata host '{host}' is blocked"));
+    }
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let allow_private = allow_private_egress();
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        return check_egress_ip(ip, allow_private, allow_loopback);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(clean_host, port))
+        .map_err(|e| format!("cannot resolve host '{clean_host}': {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        check_egress_ip(addr.ip(), allow_private, allow_loopback)?;
+    }
+    if !saw_any {
+        return Err(format!("host '{clean_host}' resolved to no addresses"));
+    }
+    Ok(())
+}
+
+/// R43.23: default egress check (blocks private and loopback unless
+/// `ANCHOR_ALLOW_PRIVATE_EGRESS=1`; link-local/metadata always blocked).
+pub fn check_egress_url(raw_url: &str) -> Result<(), String> {
+    check_egress_url_with_loopback(raw_url, false)
+}
+
 /// R35.4: the `blocked` entry for content withheld because a person marked
 /// its item Sensitive (`ingested_items.sensitive_override`), next to the
 /// source labels.
@@ -336,5 +443,46 @@ mod tests {
         assert_eq!(cloud_gate_reason("public", false), None);
         assert!(effective_sensitive("internal", true), "override escalates whatever the label");
         assert!(!effective_sensitive("public", false), "unmarked public flows");
+    }
+
+    #[test]
+    fn egress_guard_blocks_metadata_and_private_ranges() {
+        let _lock = TRUST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _priv = EnvGuard::remove("ANCHOR_ALLOW_PRIVATE_EGRESS");
+
+        // Link-local / cloud metadata are always refused.
+        assert!(check_egress_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(check_egress_url("http://[::ffff:169.254.169.254]/latest/meta-data/").is_err());
+        assert!(check_egress_url("http://[fe80::1]/").is_err());
+        assert!(check_egress_url("http://[fd00:ec2::254]/latest/meta-data/").is_err());
+        assert!(check_egress_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(check_egress_url("http://0.0.0.0/").is_err());
+        assert!(check_egress_url("file:///etc/passwd").is_err());
+
+        // Private & loopback refused by default.
+        assert!(check_egress_url("http://10.0.0.1/api").is_err());
+        assert!(check_egress_url("http://172.16.0.1/api").is_err());
+        assert!(check_egress_url("http://192.168.1.1/api").is_err());
+        assert!(check_egress_url("http://100.64.0.1/api").is_err());
+        assert!(check_egress_url("http://127.0.0.1:8000/api").is_err());
+        assert!(check_egress_url("http://[::1]:8000/api").is_err());
+
+        // Loopback opt-in allows loopback only, still blocks metadata/private.
+        assert!(check_egress_url_with_loopback("http://127.0.0.1:11434/api/tags", true).is_ok());
+        assert!(check_egress_url_with_loopback("http://[::1]:11434/api/tags", true).is_ok());
+        assert!(check_egress_url_with_loopback("http://169.254.169.254/", true).is_err());
+        assert!(check_egress_url_with_loopback("http://10.0.0.1/", true).is_err());
+
+        // Public IPs pass.
+        assert!(check_egress_url("https://192.0.2.1/v1").is_ok());
+        assert!(check_egress_url("https://93.184.216.34/v1").is_ok());
+
+        // ANCHOR_ALLOW_PRIVATE_EGRESS=1 opens private & loopback, NEVER metadata/link-local.
+        let _allow = EnvGuard::set("ANCHOR_ALLOW_PRIVATE_EGRESS", "1");
+        assert!(check_egress_url("http://10.0.0.1/api").is_ok());
+        assert!(check_egress_url("http://127.0.0.1:8000/api").is_ok());
+        assert!(check_egress_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(check_egress_url("http://[fe80::1]/").is_err());
+        assert!(check_egress_url("http://metadata.google.internal/").is_err());
     }
 }

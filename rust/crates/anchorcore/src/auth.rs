@@ -1,4 +1,4 @@
-//! Auth B40 — PBKDF2 + HS256 JWT, single-user local vs hosted.
+//! Auth B40/R51.3 — Argon2id (legacy PBKDF2 verify) + HS256 JWT, single-user local vs hosted.
 //! ANCHOR_AUTH_SECRET empty → auth disabled (local). Otherwise signup/login/me.
 
 use axum::{
@@ -21,14 +21,21 @@ use std::time::{Duration, Instant};
 
 use crate::health::AppState;
 
-const ITER: u32 = 200_000;
+pub const MIN_AUTH_SECRET_LEN: usize = 32;
+const MIN_PASSWORD_BYTES: usize = 8;
+const MAX_PASSWORD_BYTES: usize = 256;
+const DEFAULT_TOKEN_HOURS: i64 = 168;
+const MAX_TOKEN_HOURS: i64 = 8_760;
+const ARGON2_M_COST: u32 = 19_456; // 19 MiB (OWASP minimum)
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
 
 // --- Brute-force limiter (R10.8, R43.21, R50.4) ---
 //
 // Two counters per failed attempt: one per (client, email) — 5 fails in a
 // minute lock that pair for a minute — and one per client across every
 // email — 50 fails lock the client. The client is the socket peer IP (or
-// the first X-Forwarded-For / X-Real-IP hop behind `ANCHOR_TRUSTED_PROXY=1`).
+// the rightmost X-Forwarded-For hop / X-Real-IP behind `ANCHOR_TRUSTED_PROXY=1`).
 // So a stranger can't lock a known user out from another address, one
 // user's typos never lock another, and a spray of random emails from one
 // address stops at the client cap. The map holds at most `MAX_TRACKED`
@@ -141,16 +148,35 @@ fn limiter() -> MutexGuard<'static, Limiter> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// R11.5: client-supplied XFF/X-Real-IP are spoofable, so they count only
-/// behind `ANCHOR_TRUSTED_PROXY=1`; otherwise the socket peer IP.
+/// R51.3: extract the rightmost non-empty `X-Forwarded-For` hop (the hop
+/// appended by the trusted proxy, never the client-spoofable leftmost hop),
+/// falling back to `X-Real-IP`.
+fn forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
+    let xff = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(',').rev())
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    if let Some(ip) = xff {
+        return Some(ip.to_string());
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// R11.5 / R51.3: client-supplied XFF/X-Real-IP are spoofable, so they count
+/// only behind `ANCHOR_TRUSTED_PROXY=1`; otherwise the socket peer IP.
 fn client_id(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     if std::env::var("ANCHOR_TRUSTED_PROXY").as_deref() == Ok("1") {
-        let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-        if let Some(ip) = hdr("x-forwarded-for").or_else(|| hdr("x-real-ip")) {
-            let first = ip.split(',').next().unwrap_or(ip).trim();
-            if !first.is_empty() {
-                return first.to_string();
-            }
+        if let Some(ip) = forwarded_client_ip(headers) {
+            return ip;
         }
     }
     peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
@@ -166,15 +192,48 @@ pub fn auth_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn auth_secret() -> String {
-    std::env::var("ANCHOR_AUTH_SECRET").unwrap_or_default()
+/// R51.3: when `ANCHOR_AUTH_SECRET` is set (non-empty), require at least
+/// `MIN_AUTH_SECRET_LEN` (32) chars so weak secrets fail closed at boot.
+pub fn validate_auth_secret_value(raw: Option<&str>) -> Result<(), String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if trimmed.len() < MIN_AUTH_SECRET_LEN {
+        return Err(format!(
+            "ANCHOR_AUTH_SECRET must be at least {MIN_AUTH_SECRET_LEN} characters (got {}): generate one with `openssl rand -hex 32`",
+            trimmed.len()
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_auth_secret() -> Result<(), String> {
+    let raw = std::env::var("ANCHOR_AUTH_SECRET").ok();
+    validate_auth_secret_value(raw.as_deref())
+}
+
+fn auth_secret_checked() -> Result<String, String> {
+    let raw = std::env::var("ANCHOR_AUTH_SECRET").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Err("auth not enabled".to_string());
+    }
+    validate_auth_secret_value(Some(&raw))?;
+    Ok(raw)
+}
+
+fn parse_token_hours(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|h| h.clamp(1, MAX_TOKEN_HOURS))
+        .unwrap_or(DEFAULT_TOKEN_HOURS)
 }
 
 fn token_hours() -> i64 {
-    std::env::var("ANCHOR_AUTH_TOKEN_HOURS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(168)
+    parse_token_hours(std::env::var("ANCHOR_AUTH_TOKEN_HOURS").ok().as_deref())
+}
+
+fn token_expiry(now: i64, hours: i64) -> i64 {
+    let clamped = hours.clamp(1, MAX_TOKEN_HOURS);
+    now.saturating_add(clamped.saturating_mul(3600))
 }
 
 fn valid_email(s: &str) -> Option<String> {
@@ -190,27 +249,67 @@ fn valid_email(s: &str) -> Option<String> {
     Some(v)
 }
 
-// --- PBKDF2 (CPU-bound: callers run these inside `spawn_blocking`) ---
-pub fn hash_password(password: &str) -> String {
-    let mut salt_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt_bytes);
-    let salt = hex::encode(salt_bytes);
-    let mut dk = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), ITER, &mut dk);
-    format!("pbkdf2_sha256${}${}${}", ITER, salt, hex::encode(dk))
+fn argon2_instance() -> argon2::Argon2<'static> {
+    let params = argon2::Params::new(ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST, None)
+        .expect("valid Argon2id params");
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
 }
 
-pub fn verify_password(password: &str, stored: &str) -> bool {
+// --- Password hashing (CPU-bound: callers run these inside `spawn_blocking`) ---
+pub fn hash_password(password: &str) -> String {
+    use argon2::password_hash::{PasswordHasher as _, SaltString};
+    let mut salt_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes).expect("valid salt bytes");
+    argon2_instance()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("argon2id hash")
+        .to_string()
+}
+
+fn verify_argon2(password: &str, stored: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier as _};
+    let Ok(parsed) = PasswordHash::new(stored) else {
+        return false;
+    };
+    argon2::Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn verify_pbkdf2(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 || parts[0] != "pbkdf2_sha256" {
         return false;
     }
     let it: u32 = parts[1].parse().unwrap_or(0);
+    if it == 0 || it > 1_000_000 {
+        return false;
+    }
     let salt = parts[2];
     let expected = parts[3];
     let mut dk = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), it, &mut dk);
     crate::common::ct_eq(&hex::encode(dk), expected)
+}
+
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return false;
+    }
+    if stored.starts_with("$argon2id$") {
+        return verify_argon2(password, stored);
+    }
+    if stored.starts_with("pbkdf2_sha256$") {
+        return verify_pbkdf2(password, stored);
+    }
+    false
+}
+
+static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_hash() -> &'static str {
+    DUMMY_HASH.get_or_init(|| hash_password("anchorcore-dummy-password-never-matches"))
 }
 
 // --- JWT HS256 ---
@@ -222,27 +321,26 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 pub fn create_token(user_id: i64, email: &str) -> Result<String, String> {
-    if !auth_enabled() {
-        return Err("auth not enabled".to_string());
-    }
+    let secret = auth_secret_checked()?;
     let header = b64url_encode(serde_json::to_string(&json!({"alg":"HS256","typ":"JWT"})).unwrap().as_bytes());
-    let exp = chrono::Utc::now().timestamp() + token_hours() * 3600;
+    let exp = token_expiry(chrono::Utc::now().timestamp(), token_hours());
     let payload = b64url_encode(serde_json::to_string(&json!({"sub": user_id, "email": email, "exp": exp})).unwrap().as_bytes());
     let signing_input = format!("{}.{}", header, payload);
-    let mut mac = Hmac::<Sha256>::new_from_slice(auth_secret().as_bytes()).map_err(|e| e.to_string())?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
     mac.update(signing_input.as_bytes());
     let sig = b64url_encode(&mac.finalize().into_bytes());
     Ok(format!("{}.{}.{}", header, payload, sig))
 }
 
 pub fn decode_token(token: &str) -> Result<serde_json::Value, String> {
+    let secret = auth_secret_checked()?;
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err("invalid token format".to_string());
     }
     let (h, p, s) = (parts[0], parts[1], parts[2]);
     let signing_input = format!("{}.{}", h, p);
-    let mut mac = Hmac::<Sha256>::new_from_slice(auth_secret().as_bytes()).map_err(|e| e.to_string())?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
     mac.update(signing_input.as_bytes());
     let expected = b64url_encode(&mac.finalize().into_bytes());
     if !crate::common::ct_eq(&expected, s) {
@@ -428,8 +526,11 @@ pub async fn signup_handler(
     Json(payload): Json<AuthIn>,
 ) -> Result<(StatusCode, Json<Value>), AuthErr> {
     let (client, email) = admit(peer, &headers, &payload.email)?;
-    if payload.password.len() < 8 {
+    if payload.password.len() < MIN_PASSWORD_BYTES {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "Password must be >=8 chars"}))));
+    }
+    if payload.password.len() > MAX_PASSWORD_BYTES {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "Password must be <=256 bytes"}))));
     }
     let data_dir = state.data_dir.clone();
     let email_clone = email.clone();
@@ -445,15 +546,35 @@ pub async fn signup_handler(
     Ok((StatusCode::CREATED, Json(token_response(user_id, &email)?)))
 }
 
-/// The account id when `email` + `password` match; PBKDF2 runs here, off the runtime.
+/// The account id when `email` + `password` match; KDF runs here, off the
+/// runtime. Unknown emails run a dummy Argon2id verify to avoid timing
+/// enumeration; legacy PBKDF2 hashes upgrade transparently to Argon2id.
 fn check_credentials(data_dir: &str, email: &str, password: &str) -> Result<Option<i64>, AuthErr> {
     let conn = crate::common::try_open_data_db(data_dir).map_err(crate::common::db_err)?;
     let row = conn.query_row("SELECT id, password_hash FROM users WHERE email=?1", [email], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     });
     match row {
-        Ok((uid, hash)) => Ok(verify_password(password, &hash).then_some(uid)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Ok((uid, hash)) => {
+            if !verify_password(password, &hash) {
+                return Ok(None);
+            }
+            if !hash.starts_with("$argon2id$") {
+                let upgraded = hash_password(password);
+                crate::common::best_effort(
+                    "auth::upgrade_password_hash",
+                    conn.execute(
+                        "UPDATE users SET password_hash=?1 WHERE id=?2",
+                        rusqlite::params![upgraded, uid],
+                    ),
+                );
+            }
+            Ok(Some(uid))
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            let _ = verify_password(password, dummy_hash());
+            Ok(None)
+        }
         Err(e) => Err(crate::common::db_err(e)),
     }
 }
@@ -465,6 +586,10 @@ pub async fn login_handler(
     Json(payload): Json<AuthIn>,
 ) -> Result<Json<Value>, AuthErr> {
     let (client, email) = admit(peer, &headers, &payload.email)?;
+    if payload.password.len() > MAX_PASSWORD_BYTES {
+        limiter().fail(&client, &email, Instant::now());
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({"detail": "Invalid credentials"}))));
+    }
     let data_dir = state.data_dir.clone();
     let email_clone = email.clone();
     let password = payload.password;
@@ -503,11 +628,37 @@ mod tests {
         ENV_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap()
     }
 
+    const TEST_SECRET: &str = "test-auth-secret-0123456789abcdef";
+
+    fn legacy_pbkdf2_hash(password: &str, it: u32) -> String {
+        let salt = "0123456789abcdef0123456789abcdef";
+        let mut dk = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), it, &mut dk);
+        format!("pbkdf2_sha256${it}${salt}${}", hex::encode(dk))
+    }
+
     #[test]
     fn password_roundtrip() {
         let h = hash_password("correct horse battery staple");
+        assert!(h.starts_with("$argon2id$"), "new hashes must use Argon2id: {h}");
         assert!(verify_password("correct horse battery staple", &h));
         assert!(!verify_password("wrong", &h));
+        assert!(!verify_password(&"a".repeat(MAX_PASSWORD_BYTES + 1), &h));
+    }
+
+    #[test]
+    fn legacy_pbkdf2_verify_still_works() {
+        let h = legacy_pbkdf2_hash("legacy-secret-pw", 10_000);
+        assert!(verify_password("legacy-secret-pw", &h));
+        assert!(!verify_password("wrong", &h));
+        assert!(!verify_password("legacy-secret-pw", "pbkdf2_sha256$0$salt$deadbeef"));
+        assert!(!verify_password("legacy-secret-pw", "unknown$1$2$3"));
+    }
+
+    #[test]
+    fn dummy_hash_is_valid_argon2id() {
+        assert!(dummy_hash().starts_with("$argon2id$"));
+        assert!(!verify_password("not-the-dummy", dummy_hash()));
     }
 
     /// R43.21/R50.4: a lockout is scoped to (client, email) — user A's
@@ -591,15 +742,57 @@ mod tests {
         std::env::remove_var("ANCHOR_TRUSTED_PROXY");
         assert_eq!(client_id(Some(peer), &h), "192.0.2.5");
         assert_eq!(client_id(None, &h), "unknown");
+        // R51.3: behind a trusted proxy, take the rightmost hop (proxy-appended),
+        // never the client-spoofable leftmost hop.
         std::env::set_var("ANCHOR_TRUSTED_PROXY", "1");
-        assert_eq!(client_id(Some(peer), &h), "203.0.113.7");
+        assert_eq!(client_id(Some(peer), &h), "10.0.0.1");
+
+        // Trailing comma/whitespace and multiple XFF headers: still rightmost non-empty.
+        let mut h2 = HeaderMap::new();
+        h2.append("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
+        h2.append("x-forwarded-for", "3.3.3.3, 198.51.100.9, ".parse().unwrap());
+        assert_eq!(client_id(Some(peer), &h2), "198.51.100.9");
+
+        // X-Real-IP fallback when XFF is absent.
+        let mut h3 = HeaderMap::new();
+        h3.insert("x-real-ip", " 198.51.100.5 ".parse().unwrap());
+        assert_eq!(client_id(Some(peer), &h3), "198.51.100.5");
+
         std::env::remove_var("ANCHOR_TRUSTED_PROXY");
+    }
+
+    #[test]
+    fn validate_auth_secret_enforces_min_length() {
+        assert!(validate_auth_secret_value(None).is_ok());
+        assert!(validate_auth_secret_value(Some("")).is_ok());
+        assert!(validate_auth_secret_value(Some("   ")).is_ok());
+        let short = "a".repeat(MIN_AUTH_SECRET_LEN - 1);
+        let err = validate_auth_secret_value(Some(&short)).unwrap_err();
+        assert!(err.contains("32"), "{err}");
+        let padded_short = format!("  {short}  ");
+        assert!(validate_auth_secret_value(Some(&padded_short)).is_err());
+        let ok = "a".repeat(MIN_AUTH_SECRET_LEN);
+        assert!(validate_auth_secret_value(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn token_hours_and_expiry_resist_overflow() {
+        assert_eq!(parse_token_hours(None), DEFAULT_TOKEN_HOURS);
+        assert_eq!(parse_token_hours(Some("not-a-number")), DEFAULT_TOKEN_HOURS);
+        assert_eq!(parse_token_hours(Some("0")), 1);
+        assert_eq!(parse_token_hours(Some("-42")), 1);
+        assert_eq!(parse_token_hours(Some(&i64::MAX.to_string())), MAX_TOKEN_HOURS);
+        assert_eq!(token_expiry(1_000, 2), 1_000 + 7_200);
+        assert_eq!(token_expiry(i64::MAX, i64::MAX), i64::MAX);
+        assert_eq!(token_expiry(1_000, i64::MAX), 1_000 + MAX_TOKEN_HOURS * 3600);
     }
 
     #[test]
     fn jwt_roundtrip() {
         let _g = env_lock();
-        std::env::set_var("ANCHOR_AUTH_SECRET", "test-secret-12345");
+        std::env::set_var("ANCHOR_AUTH_SECRET", "too-short");
+        assert!(create_token(42, "a@b.c").is_err(), "short secret must be rejected");
+        std::env::set_var("ANCHOR_AUTH_SECRET", TEST_SECRET);
         let t = create_token(42, "a@b.c").unwrap();
         let d = decode_token(&t).unwrap();
         assert_eq!(d["sub"], 42);
@@ -622,7 +815,7 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
         let _g = env_lock();
-        std::env::set_var("ANCHOR_AUTH_SECRET", "test-secret-12345");
+        std::env::set_var("ANCHOR_AUTH_SECRET", TEST_SECRET);
         let dir = tempfile::tempdir().unwrap();
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
@@ -723,7 +916,7 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
         let _g = env_lock();
-        std::env::set_var("ANCHOR_AUTH_SECRET", "test-secret-12345");
+        std::env::set_var("ANCHOR_AUTH_SECRET", TEST_SECRET);
         let (_dir, state) = route_table_state();
         let app = crate::routes::build_router(state);
         // Every registered route × its methods (`:id` params as `1`).

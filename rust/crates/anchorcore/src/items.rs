@@ -675,51 +675,89 @@ pub async fn get_handler(
     }
 }
 
+/// R50.9: strip raw document bytes from a PATCH response when the caller is
+/// not allowed to read Sensitive bytes (metadata stays).
+fn redact_item_bytes(v: &mut Value) {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("text");
+        obj.remove("content");
+        obj.remove("assets");
+    }
+}
+
+fn validate_item_patch(payload: &UpdateItemPayload, ui_caller: bool) -> Result<(), (StatusCode, Json<Value>)> {
+    if payload.is_pii {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "is_pii is removed; use sensitive_override (true to mark Sensitive, null to clear)"})),
+        ));
+    }
+    if payload.sensitive_override == Some(Some(false)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "sensitive_override false is reserved; send true to mark Sensitive or null to clear"})),
+        ));
+    }
+    if payload.sensitive_override == Some(None) && !ui_caller {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Clearing sensitive_override is only allowed from the AnchorCore app UI"})),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_item_patch(
+    data_dir: &str,
+    item_id: i64,
+    payload: UpdateItemPayload,
+    gate: &crate::read_gate::Gate,
+) -> Result<(Value, Option<String>), (StatusCode, Json<Value>)> {
+    use crate::common::db_err;
+    let conn = crate::common::try_open_data_db(data_dir).map_err(db_err)?;
+    crate::common::require_row(&conn, "ingested_items", item_id, "Item not found")?;
+    // R48.12 + R51.5: the Sensitive mark and the glossary mark land together under IMMEDIATE.
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
+    if let Some(write) = payload.sensitive_override {
+        let value: Option<i64> = write.map(|_| 1);
+        tx.execute("UPDATE ingested_items SET sensitive_override = ?1, updated_at = datetime('now') WHERE id = ?2", rusqlite::params![value, item_id])
+            .map_err(db_err)?;
+    }
+    if let Some(mark) = payload.is_glossary {
+        apply_glossary_mark(&tx, item_id, mark).map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
+    let Some(mut v) = fetch_item(&conn, item_id) else {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Item not found"}))));
+    };
+    let (label, marked) = crate::read_gate::item_sensitivity(&conn, item_id)
+        .unwrap_or_else(|| ("sensitive".to_string(), true));
+    let blocked = match gate.check_bytes(&label, marked) {
+        Err(ReadRefusal::Gated(reason)) => {
+            redact_item_bytes(&mut v);
+            Some(reason)
+        }
+        _ => None,
+    };
+    Ok((v, blocked))
+}
+
 pub async fn patch_handler(
     State(state): State<AppState>,
     Path(item_id): Path<i64>,
+    headers: HeaderMap,
     Json(payload): Json<UpdateItemPayload>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    validate_item_patch(&payload, crate::read_gate::caller_is_ui(&headers))?;
+    let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let data_dir = state.data_dir.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        use crate::common::db_err;
-        let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
-        crate::common::require_row(&conn, "ingested_items", item_id, "Item not found")?;
-        if payload.is_pii {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": "is_pii is removed; use sensitive_override (true to mark Sensitive, null to clear)"})),
-            ));
-        }
-        if payload.sensitive_override == Some(Some(false)) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": "sensitive_override false is reserved; send true to mark Sensitive or null to clear"})),
-            ));
-        }
-        // R48.12: the Sensitive mark and the glossary mark land together, and a
-        // failed mark is an error — it used to answer 200 with the item unprotected.
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        if let Some(write) = payload.sensitive_override {
-            let value: Option<i64> = write.map(|_| 1);
-            tx.execute("UPDATE ingested_items SET sensitive_override = ?1, updated_at = datetime('now') WHERE id = ?2", rusqlite::params![value, item_id])
-                .map_err(db_err)?;
-        }
-        if let Some(mark) = payload.is_glossary {
-            apply_glossary_mark(&tx, item_id, mark).map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        match fetch_item(&conn, item_id) {
-            Some(v) => Ok(v),
-            None => Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Item not found"})))),
-        }
-    })
-    .await
-    .unwrap();
-    match result {
-        Ok(v) => Ok(Json(v)),
-        Err(e) => Err(e),
+    let (v, blocked) = tokio::task::spawn_blocking(move || apply_item_patch(&data_dir, item_id, payload, &gate))
+        .await
+        .unwrap()?;
+    if let Some(reason) = blocked {
+        crate::answer::record_gate_event(&state.data_dir, &[reason]).await;
     }
+    Ok(Json(v))
 }
 
 #[cfg(test)]
@@ -770,7 +808,7 @@ mod tests {
         let gid = conn.last_insert_rowid();
         let st = app_state(&dir);
         let mark = UpdateItemPayload { sensitive_override: None, is_pii: false, is_glossary: Some(true) };
-        let Json(v) = patch_handler(State(st.clone()), Path(gid), Json(mark)).await.unwrap();
+        let Json(v) = patch_handler(State(st.clone()), Path(gid), HeaderMap::default(), Json(mark)).await.unwrap();
         assert_eq!(v["is_glossary"], true);
         let n = |c: &rusqlite::Connection| -> i64 {
             c.query_row("SELECT COUNT(*) FROM vocabulary WHERE item_id=?1 AND origin='glossary'", [gid], |r| r.get(0)).unwrap()
@@ -779,7 +817,7 @@ mod tests {
         let terms = vec!["kyc".to_string()];
         assert_eq!(crate::vocab::vocab_expansion_terms(&conn, &terms, None), ["know your customer"]);
         let clear = UpdateItemPayload { sensitive_override: None, is_pii: false, is_glossary: Some(false) };
-        let Json(v) = patch_handler(State(st), Path(gid), Json(clear)).await.unwrap();
+        let Json(v) = patch_handler(State(st), Path(gid), HeaderMap::default(), Json(clear)).await.unwrap();
         assert_eq!(v["is_glossary"], false);
         assert_eq!(n(&conn), 0, "unmark clears the rows");
     }
@@ -1064,24 +1102,31 @@ mod tests {
         drop(conn);
         let state = app_state(&dir);
         let mark = UpdateItemPayload { sensitive_override: Some(Some(true)), is_pii: false, is_glossary: None };
-        let Json(v) = patch_handler(State(state.clone()), Path(iid), Json(mark))
+        let Json(v) = patch_handler(State(state.clone()), Path(iid), HeaderMap::default(), Json(mark))
             .await
             .expect("mark must succeed");
         assert_eq!(v.get("sensitive_override").and_then(|x| x.as_bool()), Some(true));
+        // R50.9: gated caller receives metadata only — no raw document bytes.
+        assert!(v.get("text").is_none() && v.get("content").is_none(), "gated PATCH must omit bytes: {v}");
         // R35.5: the marked item is read back as the UI (an agent caller
         // would be gated — the persistence assert is about the mark).
-        let mut ui = HeaderMap::new();
-        ui.insert(crate::read_gate::UI_CLIENT_HEADER, "ui".parse().unwrap());
-        let Json(got) = get_handler(State(state.clone()), Path(iid), Query(GetQuery { lines: None, public_only: None }), ui).await.expect("get must succeed");
+        let ui = crate::read_gate::ui_headers();
+        let Json(got) = get_handler(State(state.clone()), Path(iid), Query(GetQuery { lines: None, public_only: None }), ui.clone()).await.expect("get must succeed");
         assert_eq!(got.get("sensitive_override").and_then(|x| x.as_bool()), Some(true), "mark persists");
+        // R50.9: non-UI clear is forbidden; UI clear succeeds.
+        let clear_agent = UpdateItemPayload { sensitive_override: Some(None), is_pii: false, is_glossary: None };
+        match patch_handler(State(state.clone()), Path(iid), HeaderMap::default(), Json(clear_agent)).await {
+            Err((s, _)) => assert_eq!(s, StatusCode::FORBIDDEN),
+            Ok(_) => panic!("non-UI clear must be 403"),
+        }
         let clear = UpdateItemPayload { sensitive_override: Some(None), is_pii: false, is_glossary: None };
-        let Json(v2) = patch_handler(State(state.clone()), Path(iid), Json(clear))
+        let Json(v2) = patch_handler(State(state.clone()), Path(iid), ui, Json(clear))
             .await
             .expect("clear must succeed");
         assert!(v2.get("sensitive_override").is_some_and(|x| x.is_null()), "clear restores inherit: {v2}");
         // Reserved false and the removed key are 400s naming the contract.
         let reserved = UpdateItemPayload { sensitive_override: Some(Some(false)), is_pii: false, is_glossary: None };
-        match patch_handler(State(state.clone()), Path(iid), Json(reserved)).await {
+        match patch_handler(State(state.clone()), Path(iid), HeaderMap::default(), Json(reserved)).await {
             Err((s, Json(e))) => {
                 assert_eq!(s, StatusCode::BAD_REQUEST);
                 assert!(e["detail"].as_str().unwrap_or_default().contains("reserved"), "{e}");
@@ -1089,7 +1134,7 @@ mod tests {
             Ok(_) => panic!("false must be a 400"),
         }
         let legacy: UpdateItemPayload = serde_json::from_value(json!({"is_pii": true})).expect("removed key still parses");
-        match patch_handler(State(state.clone()), Path(iid), Json(legacy)).await {
+        match patch_handler(State(state.clone()), Path(iid), HeaderMap::default(), Json(legacy)).await {
             Err((s, Json(e))) => {
                 assert_eq!(s, StatusCode::BAD_REQUEST);
                 assert!(e["detail"].as_str().unwrap_or_default().contains("sensitive_override"), "{e}");
@@ -1098,7 +1143,7 @@ mod tests {
         }
         // Missing item → 404, not a silent no-op.
         let miss = UpdateItemPayload { sensitive_override: Some(Some(true)), is_pii: false, is_glossary: None };
-        match patch_handler(State(state), Path(iid + 99), Json(miss)).await {
+        match patch_handler(State(state), Path(iid + 99), HeaderMap::default(), Json(miss)).await {
             Err((s, _)) => assert_eq!(s, StatusCode::NOT_FOUND),
             Ok(_) => panic!("patch on missing item must 404"),
         }

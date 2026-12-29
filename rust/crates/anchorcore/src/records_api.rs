@@ -468,8 +468,7 @@ mod tests {
             assert_eq!(v["total"], 0);
         }
         // R35.5: the UI caller lists the sensitive rows on the same fixture.
-        let mut ui = HeaderMap::new();
-        ui.insert(crate::read_gate::UI_CLIENT_HEADER, "ui".parse().unwrap());
+        let ui = crate::read_gate::ui_headers();
         let Json(du) = decisions_handler(State(f.state.clone()), Query(RecordQuery { q: Some("moonvault".into()), ..Default::default() }), ui).await.unwrap();
         assert_eq!(du["total"], 1, "{du}");
         assert!(du["refusal"].is_null(), "{du}");

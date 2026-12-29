@@ -50,7 +50,7 @@ pub struct ActionRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ParsedRecord {
-    pub decision: Option<DecisionRecord>,
+    pub decisions: Vec<DecisionRecord>,
     pub actions: Vec<ActionRecord>,
     pub attendees: Vec<String>,
 }
@@ -69,14 +69,16 @@ pub struct RecordFields {
 /// Marks parser-made entities (R45.10 tells them from legacy rows by it).
 pub(crate) const RECORD_REASONING: &str = "record parser";
 
-/// Parsed record → entity rows: one decision (title + summary) and one row
+/// Parsed record → entity rows: every decision (title + summary) and one row
 /// per action item. Confidence 1.0 is "parsed, not guessed" — the review
 /// status stays unverified until a person confirms it.
 pub fn record_items(parsed: &ParsedRecord, source_ref: &str) -> Vec<crate::classifier::ClassifiedItem> {
     let mut out = Vec::new();
-    if let Some(d) = &parsed.decision {
+    for d in &parsed.decisions {
         let summary = match &d.summary {
-            Some(s) if !s.eq_ignore_ascii_case(&d.title) => format!("{}: {}", d.title, s),
+            Some(s) if !s.trim_end_matches('.').eq_ignore_ascii_case(d.title.trim_end_matches('.')) => {
+                format!("{}: {}", d.title, s)
+            }
             _ => d.title.clone(),
         };
         let record = RecordFields {
@@ -134,13 +136,13 @@ pub fn parse_record(text: &str) -> ParsedRecord {
     let (front, body_start) = front_matter(text);
     let lines = prose_lines(text, body_start);
     let fields = body_fields(&lines);
-    let decision = parse_decision(&lines, &fields, &front);
+    let decisions = parse_decisions(&lines, &front);
     let actions = parse_actions(&lines);
     let attendees = fields
         .get("attendees")
         .map(|v| split_names(v))
         .unwrap_or_default();
-    ParsedRecord { decision, actions, attendees }
+    ParsedRecord { decisions, actions, attendees }
 }
 
 // --- text preparation ---
@@ -223,7 +225,8 @@ fn body_fields(lines: &[Line]) -> HashMap<String, String> {
         };
         let mut val = value.to_string();
         i += 1;
-        while i < lines.len() && continues_value(lines[i].1) {
+        let single_line = matches!(key.as_str(), "owner" | "date" | "id");
+        while i < lines.len() && !single_line && continues_value(lines[i].1) {
             val.push(' ');
             val.push_str(lines[i].1.trim());
             i += 1;
@@ -251,26 +254,153 @@ fn record_id_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b((?:D|ADR)-?\d{1,5})\b").unwrap())
 }
 
-fn parse_decision(
-    lines: &[Line],
+struct DecisionSection<'a> {
+    heading: Option<(usize, &'a str)>,
+    lines: Vec<Line<'a>>,
+    use_front: bool,
+}
+
+fn is_h1_sub_section(
+    cur_heading: Option<(usize, &str)>,
+    lvl: usize,
+    title: &str,
+    front: &HashMap<String, String>,
+) -> bool {
+    let Some((1, h1_title)) = cur_heading else { return false };
+    let h1_is_decision = strip_prefix_ci(h1_title, "decision:").is_some() || front.contains_key("status");
+    lvl > 1 && h1_is_decision && strip_prefix_ci(title, "decision:").is_none() && find_id(title).is_none()
+}
+
+fn split_decision_sections<'a>(lines: &[Line<'a>], front: &HashMap<String, String>) -> Vec<DecisionSection<'a>> {
+    let mut sections: Vec<DecisionSection<'a>> = Vec::new();
+    let mut cur_heading: Option<(usize, &'a str)> = None;
+    let mut cur_lines: Vec<Line<'a>> = Vec::new();
+    for &entry in lines {
+        if let Some((lvl, title)) = heading(entry.1) {
+            if is_h1_sub_section(cur_heading, lvl, title, front) {
+                cur_lines.push(entry);
+                continue;
+            }
+            if cur_heading.is_some() || !cur_lines.is_empty() {
+                sections.push(DecisionSection {
+                    heading: cur_heading,
+                    lines: std::mem::take(&mut cur_lines),
+                    use_front: sections.is_empty(),
+                });
+            }
+            cur_heading = Some((lvl, title));
+        } else {
+            cur_lines.push(entry);
+        }
+    }
+    if cur_heading.is_some() || !cur_lines.is_empty() {
+        sections.push(DecisionSection {
+            heading: cur_heading,
+            lines: cur_lines,
+            use_front: sections.is_empty(),
+        });
+    }
+    sections
+}
+
+fn split_decision_blocks<'a>(lines: &[Line<'a>]) -> Vec<Vec<Line<'a>>> {
+    let mut blocks: Vec<Vec<Line<'a>>> = Vec::new();
+    let mut cur: Vec<Line<'a>> = Vec::new();
+    let mut seen_decision = false;
+    for &entry in lines {
+        let is_dec = field_at(entry.1).is_some_and(|(k, _)| k == "decision");
+        if is_dec && seen_decision {
+            blocks.push(std::mem::take(&mut cur));
+        }
+        if is_dec {
+            seen_decision = true;
+        }
+        cur.push(entry);
+    }
+    if !cur.is_empty() || blocks.is_empty() {
+        blocks.push(cur);
+    }
+    blocks
+}
+
+fn is_container_heading(title: &str) -> bool {
+    matches!(
+        title.trim().trim_end_matches(':').to_ascii_lowercase().as_str(),
+        "decision" | "decisions" | "decision log" | "key decisions"
+    )
+}
+
+fn pick_title(
+    explicit_heading: Option<&str>,
+    heading_title: Option<&str>,
     fields: &HashMap<String, String>,
     front: &HashMap<String, String>,
+    multi_block: bool,
+) -> Option<String> {
+    if multi_block {
+        if let Some(d) = fields.get("decision") {
+            let t = cap_summary(first_sentence(d));
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    if let Some(t) = explicit_heading.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(t.to_string());
+    }
+    if let Some(h) = heading_title.map(str::trim).filter(|h| !h.is_empty()) {
+        if !(is_container_heading(h) && fields.contains_key("decision")) {
+            return Some(h.to_string());
+        }
+    }
+    if let Some(t) = front.get("title").map(|s| s.trim()).filter(|t| !t.is_empty()) {
+        return Some(t.to_string());
+    }
+    fields.get("decision").map(|d| cap_summary(first_sentence(d))).filter(|t| !t.is_empty())
+}
+
+fn parse_decisions(lines: &[Line], front: &HashMap<String, String>) -> Vec<DecisionRecord> {
+    let empty_front = HashMap::new();
+    let mut out = Vec::new();
+    for section in split_decision_sections(lines, front) {
+        let sec_front = if section.use_front { front } else { &empty_front };
+        let heading_title = section.heading.map(|(_, t)| t);
+        let blocks = split_decision_blocks(&section.lines);
+        let multi_block = blocks.len() > 1;
+        for block in blocks {
+            if let Some(d) = parse_decision_block(heading_title, &block, sec_front, multi_block) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+fn parse_decision_block(
+    heading_title: Option<&str>,
+    lines: &[Line],
+    front: &HashMap<String, String>,
+    multi_block: bool,
 ) -> Option<DecisionRecord> {
-    let h1 = lines.iter().find_map(|(_, l)| heading(l).filter(|(lvl, _)| *lvl == 1).map(|(_, t)| t));
-    let explicit_h1 = h1.and_then(|t| strip_prefix_ci(t, "decision:"));
+    let fields = body_fields(lines);
+    let explicit_heading = heading_title.and_then(|t| strip_prefix_ci(t, "decision:"));
     let status_raw = fields.get("status").or(front.get("status")).map(|s| first_sentence(s));
     let status = status_raw.as_deref().and_then(normalize_status);
-    let is_decision = explicit_h1.is_some() || fields.contains_key("decision") || status.is_some();
+    let is_decision = explicit_heading.is_some() || fields.contains_key("decision") || status.is_some();
     if !is_decision {
         return None;
     }
-    let raw_title = explicit_h1.or(h1).or(front.get("title").map(String::as_str))?.trim();
-    let record_id = front.get("id").cloned().or_else(|| find_id(raw_title));
+    let raw_title = pick_title(explicit_heading, heading_title, &fields, front, multi_block)?;
+    let record_id = front
+        .get("id")
+        .cloned()
+        .or_else(|| find_id(&raw_title))
+        .or_else(|| heading_title.and_then(find_id));
     Some(DecisionRecord {
-        title: strip_id_suffix(raw_title),
+        title: strip_id_suffix(&raw_title),
         record_id,
         summary: fields.get("decision").cloned().or_else(|| first_paragraph(lines)).map(cap_summary),
-        owner: decision_owner(fields, front),
+        owner: decision_owner(&fields, front),
         date: fields.get("date").or(front.get("date")).cloned(),
         supersedes: front.get("supersedes").or(fields.get("supersedes")).map(|v| all_ids(v)).unwrap_or_default(),
         superseded_by: superseded_by(fields.get("status").or(front.get("status"))),
@@ -280,9 +410,9 @@ fn parse_decision(
 }
 
 fn decision_owner(fields: &HashMap<String, String>, front: &HashMap<String, String>) -> Option<String> {
-    let direct = fields.get("owner").map(|v| first_sentence(v)).filter(|v| is_name(v));
+    let direct = fields.get("owner").map(|v| first_sentence(v)).filter(|v| is_owner(v));
     direct
-        .or_else(|| fields.get("status").and_then(|s| inline_value(s, "owner")).filter(|v| is_name(v)))
+        .or_else(|| fields.get("status").and_then(|s| inline_value(s, "owner")).filter(|v| is_owner(v)))
         .or_else(|| front.get("deciders").and_then(|d| split_names(d).into_iter().next()))
 }
 
@@ -422,7 +552,7 @@ fn action_from_bullet(text: &str, in_section: bool, line: usize) -> Option<Actio
         None => return None,
     };
     let (lead_owner, rest) = leading_owner(body);
-    let owner = inline_value(rest, "owner").filter(|v| is_name(v)).or(lead_owner);
+    let owner = inline_value(rest, "owner").filter(|v| is_owner(v)).or(lead_owner);
     let mut due = due_value(rest);
     let due_done = due.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("done"));
     if due_done {
@@ -435,13 +565,18 @@ fn action_from_bullet(text: &str, in_section: bool, line: usize) -> Option<Actio
     Some(ActionRecord { owner, task, due, done: checked.unwrap_or(false) || due_done, line })
 }
 
-/// `Name: task` → (Some(Name), task) when the prefix is name-shaped.
+/// `Name: task` or `@handle: task` → (Some(owner), task) when the prefix is name/handle-shaped.
 fn leading_owner(body: &str) -> (Option<String>, &str) {
     match body.split_once(':') {
-        Some((head, tail)) if is_name(head.trim()) && !is_field_word(head.trim()) => {
-            (Some(head.trim().to_string()), tail.trim())
+        Some((head, tail)) => {
+            let h = head.trim();
+            if (is_name(h) || is_handle(h)) && !is_field_word(h) {
+                (Some(h.to_string()), tail.trim())
+            } else {
+                (None, body)
+            }
         }
-        _ => (None, body),
+        None => (None, body),
     }
 }
 
@@ -489,12 +624,32 @@ fn is_name(text: &str) -> bool {
     text.len() <= 40 && re.is_match(text)
 }
 
+/// `@handle`, e.g. `@alice`, `@sasha_dev`, `@team-infra`.
+fn is_handle(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^@[A-Za-z0-9][A-Za-z0-9_-]{0,38}$").unwrap());
+    re.is_match(text)
+}
+
+/// Lowercase username, e.g. `alice`, `sasha_dev`, `team-infra`.
+fn is_username(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9_-]{1,38}$").unwrap());
+    re.is_match(text) && !matches!(text, "none" | "tbd" | "unknown" | "unassigned" | "null")
+}
+
+/// R51.17: explicit `Owner:` / `deciders:` / `Attendees:` value — capitalized
+/// name, `@handle`, or lowercase username.
+fn is_owner(text: &str) -> bool {
+    is_name(text) || is_handle(text) || is_username(text)
+}
+
 fn split_names(value: &str) -> Vec<String> {
     value
         .split([',', ';'])
         .flat_map(|p| p.split(" and "))
         .map(|p| p.trim().trim_end_matches('.').trim().to_string())
-        .filter(|p| is_name(p))
+        .filter(|p| is_owner(p))
         .collect()
 }
 
@@ -510,7 +665,8 @@ mod tests {
     #[test]
     fn sample_decision_with_inline_status_owner() {
         let r = parse_record(&fixture("sample/decisions/d2-billing-provider-approval.md"));
-        let d = r.decision.expect("decision");
+        assert_eq!(r.decisions.len(), 1);
+        let d = &r.decisions[0];
         assert_eq!(d.title, "Billing provider migration approved");
         assert_eq!(d.status, Some(DecisionStatus::Accepted));
         assert_eq!(d.owner.as_deref(), Some("Sarah"));
@@ -522,7 +678,8 @@ mod tests {
     #[test]
     fn sample_decision_without_decision_prefix() {
         let r = parse_record(&fixture("sample/decisions/d3-mobile-wallet-postponed.md"));
-        let d = r.decision.expect("Status: Confirmed marks a decision");
+        assert_eq!(r.decisions.len(), 1, "Status: Confirmed marks a decision");
+        let d = &r.decisions[0];
         assert_eq!(d.title, "Mobile wallet integration postponed to Q3");
         assert_eq!(d.status, Some(DecisionStatus::Accepted));
         assert_eq!(d.owner.as_deref(), Some("Aisha"));
@@ -532,7 +689,7 @@ mod tests {
     #[test]
     fn sample_retro_actions_and_attendees() {
         let r = parse_record(&fixture("sample/meetings/m1-sprint12-retro.md"));
-        assert!(r.decision.is_none(), "a retro is not a decision");
+        assert!(r.decisions.is_empty(), "a retro is not a decision");
         assert_eq!(r.attendees, ["Sarah", "Mike", "Priya", "Dev", "Elena", "Aisha"]);
         let got: Vec<(Option<&str>, Option<&str>, bool)> =
             r.actions.iter().map(|a| (a.owner.as_deref(), a.due.as_deref(), a.done)).collect();
@@ -565,8 +722,9 @@ mod tests {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(dir);
             for entry in std::fs::read_dir(&root).unwrap() {
                 let path = entry.unwrap().path();
-                let d = parse_record(&std::fs::read_to_string(&path).unwrap()).decision;
-                let d = d.unwrap_or_else(|| panic!("{} must parse as a decision", path.display()));
+                let decisions = parse_record(&std::fs::read_to_string(&path).unwrap()).decisions;
+                assert_eq!(decisions.len(), 1, "{} must parse as a single decision", path.display());
+                let d = &decisions[0];
                 assert!(d.status.is_some() && d.owner.is_some(), "{}: {d:?}", path.display());
             }
         }
@@ -577,7 +735,8 @@ mod tests {
         let text = "# Decision: Stripe provider — D0005\n\n**Status:** Superseded by D0012\n**Owner:** Maya\n\n\
                     ## Action items\n- [ ] Alex: draft spec — due 2024-06-23\n- [x] Maya: sign contract\n";
         let r = parse_record(text);
-        let d = r.decision.unwrap();
+        assert_eq!(r.decisions.len(), 1);
+        let d = &r.decisions[0];
         assert_eq!((d.title.as_str(), d.record_id.as_deref()), ("Stripe provider", Some("D0005")));
         assert_eq!(d.status, Some(DecisionStatus::Superseded));
         assert_eq!(d.superseded_by.as_deref(), Some("D0012"));
@@ -591,7 +750,9 @@ mod tests {
     #[test]
     fn adr_front_matter() {
         let text = "---\nstatus: accepted\nsupersedes: [ADR-3]\ndeciders:\n  - Lena\n  - Sam\n---\n# Use SQLite for local state\n\nWe store state in SQLite.\n";
-        let d = parse_record(text).decision.unwrap();
+        let r = parse_record(text);
+        assert_eq!(r.decisions.len(), 1);
+        let d = &r.decisions[0];
         assert_eq!(d.title, "Use SQLite for local state");
         assert_eq!(d.status, Some(DecisionStatus::Accepted));
         assert_eq!(d.supersedes, ["ADR-3"]);
@@ -611,6 +772,92 @@ mod tests {
     #[test]
     fn unknown_status_is_not_a_decision() {
         let r = parse_record("# Service runbook\n\n**Status:** Living document\n");
-        assert!(r.decision.is_none());
+        assert!(r.decisions.is_empty());
+    }
+
+    #[test]
+    fn decision_log_emits_multiple_decisions_in_one_window() {
+        let text = "# Decision Log\n\n\
+            ## Decision: Use SQLite for local state — D0001\n\
+            **Status:** Accepted\n\
+            **Owner:** @alice\n\
+            We store local state in SQLite.\n\n\
+            ## Decision: Adopt Candle for local embeddings — D0002\n\
+            **Status:** Approved\n\
+            **Owner:** @sasha_dev\n\
+            Use Candle with nomic v1.5.\n\n\
+            ## D0003: Archive Python backend\n\
+            **Decision:** Freeze Python backend on tag archive/python-final.\n\
+            **Status:** Confirmed\n\
+            **Owner:** @team-infra\n";
+        let r = parse_record(text);
+        assert_eq!(r.decisions.len(), 3, "all 3 decisions must be emitted: {:?}", r.decisions);
+        assert_eq!(
+            (r.decisions[0].title.as_str(), r.decisions[0].record_id.as_deref(), r.decisions[0].owner.as_deref()),
+            ("Use SQLite for local state", Some("D0001"), Some("@alice"))
+        );
+        assert_eq!(
+            (r.decisions[1].title.as_str(), r.decisions[1].record_id.as_deref(), r.decisions[1].owner.as_deref()),
+            ("Adopt Candle for local embeddings", Some("D0002"), Some("@sasha_dev"))
+        );
+        assert_eq!(
+            (r.decisions[2].title.as_str(), r.decisions[2].record_id.as_deref(), r.decisions[2].owner.as_deref()),
+            ("D0003: Archive Python backend", Some("D0003"), Some("@team-infra"))
+        );
+        let items = record_items(&r, "decision-log.md");
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i.kind == "decision"));
+    }
+
+    #[test]
+    fn meeting_notes_multiple_decision_fields_under_one_heading() {
+        let text = "# Sprint 14 Planning\n\n\
+            Attendees: @alice, @sasha_dev, bob\n\n\
+            ## Decisions\n\n\
+            **Decision:** Switch team edition to Postgres.\n\
+            **Status:** Approved\n\
+            **Owner:** @alice\n\n\
+            **Decision:** Keep SQLite for personal edition.\n\
+            **Status:** Confirmed\n\
+            **Owner:** sasha_dev\n\n\
+            ## Action items\n\
+            - [ ] @team-infra: provision staging DB — due 2026-05-01\n\
+            - [ ] draft migration checklist. Owner: alice. Due: Friday.\n\
+            - [ ] fix: broken lint rule\n";
+        let r = parse_record(text);
+        assert_eq!(r.attendees, ["@alice", "@sasha_dev", "bob"]);
+        assert_eq!(r.decisions.len(), 2, "both Decision fields must emit: {:?}", r.decisions);
+        assert_eq!(
+            (r.decisions[0].title.as_str(), r.decisions[0].owner.as_deref()),
+            ("Switch team edition to Postgres", Some("@alice"))
+        );
+        assert_eq!(
+            (r.decisions[1].title.as_str(), r.decisions[1].owner.as_deref()),
+            ("Keep SQLite for personal edition", Some("sasha_dev"))
+        );
+        assert_eq!(r.actions.len(), 3);
+        assert_eq!((r.actions[0].owner.as_deref(), r.actions[0].task.as_str()), (Some("@team-infra"), "provision staging DB"));
+        assert_eq!((r.actions[1].owner.as_deref(), r.actions[1].task.as_str()), (Some("alice"), "draft migration checklist"));
+        // Plain lowercase word before colon in a bullet is NOT an owner.
+        assert_eq!((r.actions[2].owner.as_deref(), r.actions[2].task.as_str()), (None, "fix: broken lint rule"));
+    }
+
+    #[test]
+    fn owner_handles_and_lowercase_usernames() {
+        for (owner, want) in [
+            ("@alice", Some("@alice")),
+            ("@sasha_dev", Some("@sasha_dev")),
+            ("@team-infra", Some("@team-infra")),
+            ("alice", Some("alice")),
+            ("sasha_dev", Some("sasha_dev")),
+            ("team-infra", Some("team-infra")),
+            ("none", None),
+            ("tbd", None),
+            ("the issuer that holds the account", None),
+        ] {
+            let text = format!("# Decision: Test owner\n\n**Status:** Approved\n**Owner:** {owner}\n");
+            let r = parse_record(&text);
+            assert_eq!(r.decisions[0].owner.as_deref(), want, "owner={owner:?}");
+        }
     }
 }

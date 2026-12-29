@@ -100,6 +100,9 @@ pub struct Embedder {
     /// R46.12: fired when chunks were written outside a sync (a person's
     /// caption) — wakes the backfill so they don't wait for the tick.
     pub chunks_pending: Arc<tokio::sync::Notify>,
+    /// R51.11: in-memory cache of `embed_state.active_fp` so queries don't
+    /// re-open SQLite on every `embed_query` when the fingerprint is unchanged.
+    active_fp: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// R43.6: nomic-embed models expect task prefixes (`search_query: ` on
@@ -220,7 +223,12 @@ pub fn active_provider_for(settings: &SettingsService) -> Provider {
 
 impl Embedder {
     pub fn new(settings: Arc<SettingsService>) -> Self {
-        Self { settings, family_changed: Arc::new(tokio::sync::Notify::new()), chunks_pending: Arc::new(tokio::sync::Notify::new()) }
+        Self {
+            settings,
+            family_changed: Arc::new(tokio::sync::Notify::new()),
+            chunks_pending: Arc::new(tokio::sync::Notify::new()),
+            active_fp: Arc::new(std::sync::RwLock::new(None)),
+        }
     }
 
     fn embed_model_name(&self) -> String {
@@ -265,16 +273,26 @@ impl Embedder {
     /// Skipped (true) when the data dir is unpinned (unit tests), so nothing
     /// writes a stray `./data`.
     async fn record_query_fingerprint(&self, fp: String) -> bool {
-        let Some(dir) = self.settings.data_dir() else { return true };
+        // R51.11: fast path — once recorded in this process, unchanged query
+        // fingerprints skip the blocking SQLite open/read/write completely.
+        if self.active_fp.read().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(fp.as_str()) {
+            return true;
+        }
+        let Some(dir) = self.settings.data_dir() else {
+            *self.active_fp.write().unwrap_or_else(|p| p.into_inner()) = Some(fp);
+            return true;
+        };
         let db_path = crate::db::resolve_db_path(&dir.to_string_lossy());
+        let fp_for_db = fp.clone();
         let recorded = tokio::task::spawn_blocking(move || {
             let conn = crate::db::open_db(&db_path).map_err(|e| e.to_string())?;
-            record_active_fingerprint(&conn, &fp)
+            record_active_fingerprint(&conn, &fp_for_db)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         match recorded {
             Ok(changed) => {
+                *self.active_fp.write().unwrap_or_else(|p| p.into_inner()) = Some(fp);
                 if changed {
                     self.family_changed.notify_one();
                 }
@@ -310,12 +328,16 @@ impl Embedder {
     /// flight (R30.2); vectors come back in input order, and the first
     /// failed batch fails the call.
     pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+        self.embed_with_priority(texts, false).await
+    }
+
+    async fn embed_with_priority(&self, texts: Vec<String>, is_query: bool) -> Result<Vec<Vec<f32>>, String> {
         if texts.is_empty() {
             return Ok(vec![]);
         }
         refresh_ollama_serving(&self.settings).await;
         if self.active_provider() == Provider::Builtin {
-            return self.embed_builtin(texts).await;
+            return self.embed_builtin(texts, is_query).await;
         }
         self.embed_http(texts).await
     }
@@ -324,17 +346,23 @@ impl Embedder {
     /// R30.4: one blocking task per `BUILTIN_GROUP` texts, so a cancelled job
     /// (which drops this future) waits out at most one group, never the
     /// whole document.
-    async fn embed_builtin(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+    async fn embed_builtin(&self, texts: Vec<String>, is_query: bool) -> Result<Vec<Vec<f32>>, String> {
         let Some(dir) = self.builtin_dir().filter(|d| crate::model_store::ready(d)) else {
             return Err(degraded("built-in embedding model is not downloaded".to_string()));
         };
         let mut out = Vec::with_capacity(texts.len());
         for group in texts.chunks(BUILTIN_GROUP) {
             let (dir, group) = (dir.clone(), group.to_vec());
-            let part = tokio::task::spawn_blocking(move || crate::embed_local::embed_blocking(&dir, &group))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| degraded(format!("built-in embed failed: {e}")))?;
+            let part = tokio::task::spawn_blocking(move || {
+                if is_query {
+                    crate::embed_local::embed_query_blocking(&dir, &group)
+                } else {
+                    crate::embed_local::embed_blocking(&dir, &group)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| degraded(format!("built-in embed failed: {e}")))?;
             out.extend(part);
         }
         Ok(out)
@@ -365,7 +393,7 @@ impl Embedder {
     pub async fn embed_query(&self, text: &str) -> Option<Vec<f32>> {
         // R43.6: nomic-gated `search_query: ` prefix (no-op for non-nomic).
         let input = prefix_query_text(text, &self.embed_model_name());
-        let vector = match self.embed(vec![input]).await {
+        let vector = match self.embed_with_priority(vec![input], true).await {
             Ok(v) if !v.is_empty() => v.into_iter().next()?,
             _ => return None,
         };
@@ -428,19 +456,31 @@ impl Embedder {
         place_vectors(contents.len(), &embeddable_idx, vectors)
     }
 
-    /// Stamp `chunks.embed_fp` for a vector just written to `chunks.embedding`.
-    /// Every chunk-vector write path (ingest, re-embed job, backfill) calls
-    /// this right after its `UPDATE chunks SET embedding` (R45.5).
-    pub fn stamp_embed_fp(&self, conn: &rusqlite::Connection, chunk_id: i64, embedding: &[u8]) -> Result<(), String> {
-        if embedding.is_empty() {
+    /// Write `(chunk_id, packed_embedding)` pairs and their `embed_fp` family
+    /// stamps atomically in one `BEGIN IMMEDIATE` transaction (R50.15, R51.5).
+    /// Every chunk-vector write path (ingest, re-embed job, backfill) goes
+    /// through this helper so `embedding` and `embed_fp` are written together
+    /// in one `UPDATE` and any error rolls back the entire batch.
+    pub fn write_embeddings(&self, conn: &mut rusqlite::Connection, updates: &[(i64, Vec<u8>)]) -> Result<(), String> {
+        if updates.is_empty() {
             return Ok(());
         }
-        conn.execute(
-            "UPDATE chunks SET embed_fp = ?1 WHERE id = ?2",
-            rusqlite::params![self.fingerprint(embedding.len() / 4), chunk_id],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE chunks SET embedding = ?1, embed_fp = ?2 WHERE id = ?3")
+                .map_err(|e| e.to_string())?;
+            for (cid, blob) in updates {
+                if blob.is_empty() {
+                    return Err(format!("empty embedding for chunk {cid}"));
+                }
+                let fp = self.fingerprint(blob.len() / 4);
+                stmt.execute(rusqlite::params![blob, fp, cid]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 }
 
@@ -722,5 +762,90 @@ mod tests {
         std::env::remove_var("ANCHOR_EMBED_MODEL");
         let (_d3, default) = mk();
         assert_eq!(default.prefix_document("chunk text"), "search_document: chunk text", "default model is nomic");
+    }
+
+    #[test]
+    fn write_embeddings_batches_and_rolls_back_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::init_db(&dir.path().join("we.db")).unwrap();
+        conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
+        let sid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        let iid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1,'c1')", [iid]).unwrap();
+        let c1 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1,'c2')", [iid]).unwrap();
+        let c2 = conn.last_insert_rowid();
+
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = Arc::new(crate::settings::SettingsService::new(store));
+        svc.set_data_dir(dir.path());
+        let embedder = Embedder::new(svc);
+
+        // Empty blob on the second chunk must fail and roll back the first chunk's write.
+        let err = embedder
+            .write_embeddings(&mut conn, &[(c1, pack_single(&[1.0, 0.0])), (c2, vec![])])
+            .unwrap_err();
+        assert!(err.contains("empty embedding"), "{err}");
+        let (e1, fp1): (Option<Vec<u8>>, Option<String>) = conn
+            .query_row("SELECT embedding, embed_fp FROM chunks WHERE id=?1", [c1], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(e1.is_none() && fp1.is_none(), "first chunk must roll back on batch failure");
+
+        // Trigger failure on the second chunk must also roll back the first chunk's write.
+        conn.execute(
+            &format!("CREATE TRIGGER fail_c2 BEFORE UPDATE ON chunks WHEN NEW.id = {c2} BEGIN SELECT RAISE(ABORT, 'stamp failed'); END"),
+            [],
+        )
+        .unwrap();
+        let err = embedder
+            .write_embeddings(&mut conn, &[(c1, pack_single(&[1.0, 0.0])), (c2, pack_single(&[0.0, 1.0]))])
+            .unwrap_err();
+        assert!(err.contains("stamp failed"), "{err}");
+        let (e1, fp1): (Option<Vec<u8>>, Option<String>) = conn
+            .query_row("SELECT embedding, embed_fp FROM chunks WHERE id=?1", [c1], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(e1.is_none() && fp1.is_none(), "first chunk must roll back when trigger aborts second chunk");
+
+        // Happy path: both chunks receive embedding + embed_fp in one transaction.
+        conn.execute("DROP TRIGGER fail_c2", []).unwrap();
+        let v1 = pack_single(&[1.0, 0.0]);
+        let v2 = pack_single(&[0.0, 1.0]);
+        embedder.write_embeddings(&mut conn, &[(c1, v1.clone()), (c2, v2.clone())]).unwrap();
+        for (cid, expected) in [(c1, v1), (c2, v2)] {
+            let (blob, fp): (Vec<u8>, String) = conn
+                .query_row("SELECT embedding, embed_fp FROM chunks WHERE id=?1", [cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(blob, expected);
+            assert_eq!(fp, embedder.fingerprint(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn active_fp_cache_avoids_repeated_db_reads_and_updates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::db::resolve_db_path(dir.path().to_str().unwrap());
+        let conn = crate::db::init_db(&db_path).unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = Arc::new(crate::settings::SettingsService::new(store));
+        svc.set_data_dir(dir.path());
+        let embedder = Embedder::new(svc);
+
+        assert!(embedder.record_query_fingerprint("ollama:nomic-embed-text:768".to_string()).await);
+        assert_eq!(
+            crate::embed_fp::active_fingerprint(&conn).as_deref(),
+            Some("ollama:nomic-embed-text:768")
+        );
+        // Remove the DB row out-of-band: a repeat call with the same fp hits the in-memory cache.
+        conn.execute("DELETE FROM embed_state", []).unwrap();
+        assert!(embedder.record_query_fingerprint("ollama:nomic-embed-text:768".to_string()).await);
+        assert_eq!(crate::embed_fp::active_fingerprint(&conn), None, "unchanged fp must hit cache without writing DB");
+
+        // Changing the fingerprint bypasses the cache, writes the DB, and updates the cache.
+        assert!(embedder.record_query_fingerprint("ollama:mxbai-embed-large:1024".to_string()).await);
+        assert_eq!(
+            crate::embed_fp::active_fingerprint(&conn).as_deref(),
+            Some("ollama:mxbai-embed-large:1024")
+        );
     }
 }

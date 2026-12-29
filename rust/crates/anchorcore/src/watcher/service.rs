@@ -215,6 +215,7 @@ async fn trigger_sync(state: AppState, sid: i64) {
     let data_dir = state.data_dir.clone();
     let settings = state.settings.clone();
     let jobs = state.jobs.clone();
+    let embedder = state.embedder.clone();
     // Box pipeline future to reduce stack (huge `classify_and_store` future)
     tokio::spawn(Box::pin(async move {
         let db_path = crate::db::resolve_db_path(&data_dir);
@@ -229,7 +230,6 @@ async fn trigger_sync(state: AppState, sid: i64) {
             Err(_) => return,
         };
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
-        let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
         let pipeline = crate::pipeline::Pipeline::new(classifier, embedder, settings, data_dir, jobs.clone());
         // box inner future to keep stack bounded (8 MB test thread previously overflowed)
         Box::pin(pipeline.sync_source(sid, job_id, false)).await;

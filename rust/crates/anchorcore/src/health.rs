@@ -15,18 +15,23 @@ pub struct AppState {
 }
 
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
-    // R48.1: read-only, so an unopenable DB reports nothing here (the error is
-    // logged) rather than failing the whole health check.
-    let (failing_sources, pending_embeddings) = match crate::common::try_open_data_db(&state.data_dir) {
-        Ok(conn) => {
-            let failing = failing_sources(&conn);
-            let pending: i64 = conn
-                .query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0))
-                .unwrap_or(0);
-            (failing, pending)
+    // R48.1 + R51.11: read-only DB probe runs off the async executor; an
+    // unopenable DB reports nothing (logged) rather than failing /health.
+    let data_dir = state.data_dir.clone();
+    let (failing_sources, pending_embeddings) = tokio::task::spawn_blocking(move || {
+        match crate::common::try_open_data_db(&data_dir) {
+            Ok(conn) => {
+                let failing = failing_sources(&conn);
+                let pending: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0))
+                    .unwrap_or(0);
+                (failing, pending)
+            }
+            Err(_) => (Vec::new(), 0),
         }
-        Err(_) => (Vec::new(), 0),
-    };
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), 0));
 
     // Mirrors backend/app/status.py:19 ollama_reachable + answer_provider via SettingsService
     let readiness = crate::ollama::model_readiness(&state.settings).await;

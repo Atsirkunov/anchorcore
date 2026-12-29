@@ -280,14 +280,14 @@ async fn secret_placeholder_semantics() {
 
     assert_eq!(source_config(&srv, sid).await["token"], "***set***");
 
-    // The masked placeholder keeps the stored value (still set afterwards).
+    // The masked placeholder keeps the stored value when base_url is unchanged.
     let keep = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"base_url": "https://y.atlassian.net", "token": "***set***"}}))
+        .put(&format!("/sources/{sid}"), &json!({"config": {"email": "updated@x.com", "token": "***set***"}}))
         .await;
     assert_eq!(keep.status(), StatusCode::OK, "PUT placeholder");
     let kept = source_config(&srv, sid).await;
     assert_eq!(kept["token"], "***set***", "{kept}");
-    assert_eq!(kept["base_url"], "https://y.atlassian.net", "{kept}");
+    assert_eq!(kept["email"], "updated@x.com", "{kept}");
 
     // A real value replaces it (still masked on read, never plaintext).
     srv.put(&format!("/sources/{sid}"), &json!({"config": {"token": "new-token"}})).await;

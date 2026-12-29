@@ -108,7 +108,7 @@
                  verbatim from scripts/app-capture.json and quotes are verbatim from sample/ — both checked
                  by scripts/check-session-quotes.mjs. Re-capture rather than edit. -->
             <div class="ap" id="ap-hero">
-              <div class="ap-bar"><span class="ap-url">127.0.0.1:8000</span><span class="ap-nav"><b>Ask</b><span>Sources</span><span>Records</span></span><button class="ap-replay" type="button">Replay</button></div>
+              <div class="ap-bar"><span class="ap-url">127.0.0.1:8000</span><span class="ap-nav"><b>Ask</b><span>Library</span><span>Records</span><span>Agents</span><span>Settings</span></span><button class="ap-replay" type="button">Replay</button></div>
               <div class="ap-body">
                 <div class="ap-ask"><span class="ap-input"><span class="ap-q">Who owns the billing provider migration, and how do we roll it back?</span></span><span class="ap-btn">Ask</span></div>
                 <div class="ap-answer">
@@ -254,7 +254,7 @@
           <div class="qa"><h3>Do I need Ollama?</h3><p>No. Search by meaning uses the built-in embedder (a one-time model download, then it runs on your machine), and without any model you still get full-text search. In agent mode your coding agent writes the answer from AnchorCore's cited results. Add Ollama (one install, free models) to get answers inside the app.</p></div>
           <div class="qa"><h3>How is this different from NotebookLM or ChatGPT file search?</h3><p>Those are cloud uploads. AnchorCore runs on your machine, connects to folders, Drive, Jira, Linear, Miro and APIs, and keeps sources you marked sensitive away from AI you haven't approved. <a href="/vs/notebooklm">Full comparison with NotebookLM</a>.</p></div>
           <div class="qa"><h3>Does it stay fast as my library grows?</h3><p>It ranks the most relevant sections first via tags and summaries, and a full pass over every passage still runs alongside, so a match outside those sections is not lost. Searching by meaning compares against every passage today; on a 50k-passage test library that scan measured under 0.1 s on an M-series Mac (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md">notes</a>). Much larger libraries are projected, not yet measured.</p></div>
-          <div class="qa"><h3>Can I move to a new computer?</h3><p>Yes. System → Backup &amp; restore exports your whole index into one portable <code>.anchorcore-backup</code> file. Credentials stay behind unless you opt into the passphrase-encrypted bundle. <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/backup.md">Backup guide</a>.</p></div>
+          <div class="qa"><h3>Can I move to a new computer?</h3><p>Yes. Settings → Backup &amp; restore exports your whole index into one portable <code>.anchorcore-backup</code> file. Credentials stay behind unless you opt into the passphrase-encrypted bundle. <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/backup.md">Backup guide</a>.</p></div>
           <div class="qa"><h3>Is it open source?</h3><p>It is source-available: the repository is public, so you can read what the app does or build it yourself. Personal use is free; team and commercial use need a license. See <a href="https://github.com/Atsirkunov/anchorcore/blob/main/LICENSE.md">LICENSE.md</a>.</p></div>
         </div>
       </div>

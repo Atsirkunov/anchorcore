@@ -159,4 +159,57 @@ describe("RecordsTab R45.25 / R49.9 (Decisions + Actions)", () => {
     await act(async () => {});
     expect(api.listActions).toHaveBeenLastCalledWith({ owner: undefined, state: "all", disputed: true, overdue: false });
   });
+
+  it("renders https:// provenance as a safe external link, never links javascript:, and previews local items (R51.13)", async () => {
+    vi.spyOn(api, "listDecisions").mockResolvedValue({
+      decisions: [
+        {
+          entity_id: 10, record_id: "D0100", summary: "Use Jira link", status: "accepted", current: true, owner: "Sam",
+          supersedes: [], superseded_by: "", review_status: "unverified", created_at: "",
+          provenance: { item_id: 30, source_id: 2, path: "https://jira.example.com/browse/OPS-7", title: "OPS-7", chunk_id: null },
+        },
+        {
+          entity_id: 11, record_id: "D0101", summary: "Unsafe ref", status: "accepted", current: true, owner: "Sam",
+          supersedes: [], superseded_by: "", review_status: "unverified", created_at: "",
+          provenance: { item_id: 0, source_id: 2, path: "javascript:alert(1)", title: "bad", chunk_id: null },
+        },
+        {
+          entity_id: 12, record_id: "D0102", summary: "Local ADR", status: "accepted", current: true, owner: "Sam",
+          supersedes: [], superseded_by: "", review_status: "unverified", created_at: "",
+          provenance: { item_id: 31, source_id: 1, path: "adrs/001.md", title: "ADR 001", chunk_id: null },
+        },
+      ],
+      total: 3, blocked: 0, refusal: null,
+    });
+    const getItem = vi.spyOn(api, "item").mockResolvedValue({
+      id: 31,
+      source_id: 1,
+      title: "ADR 001",
+      path: "adrs/001.md",
+      sensitive_override: null,
+      content: "Decision: keep local preview",
+    });
+    vi.spyOn(api, "sections").mockResolvedValue([]);
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<RecordsTab />);
+    });
+    await act(async () => {});
+
+    const extLink = container.querySelector('a[target="_blank"]') as HTMLAnchorElement;
+    expect(extLink).toBeTruthy();
+    expect(extLink.getAttribute("href")).toBe("https://jira.example.com/browse/OPS-7");
+    expect(extLink.getAttribute("rel")).toBe("noopener noreferrer");
+
+    const allHrefs = Array.from(container.querySelectorAll("a")).map((a) => a.getAttribute("href") ?? "");
+    expect(allHrefs.some((h) => h.toLowerCase().startsWith("javascript:"))).toBe(false);
+
+    await act(async () => click(button(container!, "adrs/001.md")));
+    await act(async () => {});
+    expect(getItem).toHaveBeenCalledWith(31);
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("Decision: keep local preview");
+  });
 });

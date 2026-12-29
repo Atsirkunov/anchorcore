@@ -96,6 +96,263 @@ pub fn fts_match_query(question: &str) -> Option<String> {
     Some(expanded.iter().map(|t| format!("\"{}\"", t)).collect::<Vec<_>>().join(" OR "))
 }
 
+/// R51.1: per-call retrieval gate flags scoped via [`with_retrieval_gate`].
+#[derive(Clone, Copy, Default)]
+struct RetrievalGate {
+    exclude_sensitive_items: bool,
+    exclude_sensitive_vocab: bool,
+}
+
+thread_local! {
+    static RETRIEVAL_GATE: std::cell::Cell<RetrievalGate> = const {
+        std::cell::Cell::new(RetrievalGate { exclude_sensitive_items: false, exclude_sensitive_vocab: false })
+    };
+}
+
+/// R51.1: scope SQL exclusion of `sensitive_override = 1` items (under
+/// `public_only`, eliminating the `/qa/public` keyword existence oracle) and
+/// Sensitive-source/item vocabulary expansion (for gated callers / public
+/// scopes) to one synchronous retrieval call. Panic-safe via `Drop`.
+pub fn with_retrieval_gate<T>(exclude_sensitive_items: bool, exclude_sensitive_vocab: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(RetrievalGate);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RETRIEVAL_GATE.with(|g| g.set(self.0));
+        }
+    }
+    let prev = RETRIEVAL_GATE.with(|g| {
+        let p = g.get();
+        g.set(RetrievalGate { exclude_sensitive_items, exclude_sensitive_vocab });
+        p
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+fn exclude_sensitive_items() -> bool {
+    RETRIEVAL_GATE.with(|g| g.get().exclude_sensitive_items)
+}
+
+fn sensitive_items_clause() -> &'static str {
+    if exclude_sensitive_items() { " AND COALESCE(i.sensitive_override, 0) != 1" } else { "" }
+}
+
+fn exclude_sensitive_vocab() -> bool {
+    RETRIEVAL_GATE.with(|g| g.get().exclude_sensitive_vocab)
+}
+
+/// R51.9: SQL-pushed search filters (`path_prefix`, `kind`, `symbol`) scoped
+/// to one synchronous retrieval call via [`with_search_filters`]. Pushing
+/// these into the SQL legs prevents global top-50 post-filter starvation at
+/// 500× corpus scale.
+#[derive(Debug, Clone, Default)]
+pub struct SqlSearchFilter {
+    pub path_prefix: Option<String>,
+    pub kinds: Option<Vec<String>>,
+    pub symbol: Option<String>,
+}
+
+impl SqlSearchFilter {
+    fn is_empty(&self) -> bool {
+        self.path_prefix.is_none() && self.kinds.is_none() && self.symbol.is_none()
+    }
+}
+
+thread_local! {
+    static SEARCH_FILTERS: std::cell::RefCell<SqlSearchFilter> = std::cell::RefCell::new(SqlSearchFilter::default());
+}
+
+/// R51.9: scope SQL search filters (`path_prefix`, `kind`, `symbol`) to one
+/// synchronous retrieval call (`orchestrate_fusion`, `exact_search`, etc.).
+/// Panic-safe via `Drop`.
+pub fn with_search_filters<T>(filters: &SqlSearchFilter, f: impl FnOnce() -> T) -> T {
+    struct Reset(SqlSearchFilter);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SEARCH_FILTERS.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = SEARCH_FILTERS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), filters.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn active_search_filters() -> SqlSearchFilter {
+    SEARCH_FILTERS.with(|cell| cell.borrow().clone())
+}
+
+fn is_absolute_path_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    prefix.starts_with('/')
+        || prefix.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// R51.9: push `path_prefix` into SQL on alias `i` (`ingested_items`).
+/// Mirrors `items::item_under_prefix` for both relative and absolute prefixes.
+fn append_path_prefix_filter(
+    conn: &Connection,
+    sql: &mut String,
+    params: &mut Vec<rusqlite::types::Value>,
+    prefix: Option<&str>,
+) {
+    let Some(prefix) = prefix.map(str::trim).filter(|p| !p.is_empty()) else { return };
+    if !is_absolute_path_prefix(prefix) {
+        let norm = prefix.replace('\\', "/").to_lowercase();
+        let pat = format!("{}%", escape_like(&norm));
+        sql.push_str(" AND replace(lower(COALESCE(i.external_id, '')), '\\', '/') LIKE ? ESCAPE '\\'");
+        params.push(rusqlite::types::Value::Text(pat));
+        return;
+    }
+    let roots = crate::items::folder_roots(conn);
+    let remainders = crate::items::absolute_remainders(&roots, prefix, None);
+    if remainders.is_empty() {
+        sql.push_str(" AND 0");
+        return;
+    }
+    let mut parts = Vec::with_capacity(remainders.len());
+    for (sid, rel) in remainders {
+        match rel {
+            None => {
+                parts.push("i.source_id = ?".to_string());
+                params.push(rusqlite::types::Value::Integer(sid));
+            }
+            Some(r) => {
+                let pat = format!("{}%", escape_like(&r.to_lowercase()));
+                parts.push("(i.source_id = ? AND replace(lower(COALESCE(i.external_id, '')), '\\', '/') LIKE ? ESCAPE '\\')".to_string());
+                params.push(rusqlite::types::Value::Integer(sid));
+                params.push(rusqlite::types::Value::Text(pat));
+            }
+        }
+    }
+    sql.push_str(&format!(" AND ({})", parts.join(" OR ")));
+}
+
+/// R51.9: push leaf `kind` filter into SQL on alias `c` (`chunks`).
+/// Summary coarse-stage keeps its summary kinds so TOC still works when
+/// filtering leaf kinds (e.g. `kind=document`).
+fn append_leaf_kind_filter(
+    sql: &mut String,
+    params: &mut Vec<rusqlite::types::Value>,
+    kinds: Option<&[String]>,
+) {
+    let Some(ks) = kinds else {
+        sql.push_str(KindScope::Leaf.kind_clause());
+        return;
+    };
+    let leaf: Vec<&str> = ks
+        .iter()
+        .map(String::as_str)
+        .filter(|k| matches!(*k, "document" | "caption"))
+        .collect();
+    if leaf.is_empty() {
+        sql.push_str(" AND 0");
+        return;
+    }
+    sql.push_str(&format!(" AND c.kind IN ({})", placeholders(leaf.len())));
+    for k in leaf {
+        params.push(rusqlite::types::Value::Text(k.to_string()));
+    }
+}
+
+/// R51.9: push `symbol` filter into SQL on alias `s` (`sections`).
+fn append_symbol_filter(
+    sql: &mut String,
+    params: &mut Vec<rusqlite::types::Value>,
+    symbol: Option<&str>,
+) {
+    let Some(sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) else { return };
+    let lower = sym.to_lowercase();
+    sql.push_str(" AND (instr(lower(COALESCE(s.title, '')), ?) > 0 OR instr(lower(COALESCE(s.path, '')), ?) > 0)");
+    params.push(rusqlite::types::Value::Text(lower.clone()));
+    params.push(rusqlite::types::Value::Text(lower));
+}
+
+/// Expand one original query term with curated synonyms and scoped vocab
+/// expansions, deduped with the original term first.
+fn expand_one_term(
+    conn: &Connection,
+    term: &str,
+    source_ids: Option<&HashSet<i64>>,
+) -> Vec<String> {
+    let mut group = vec![term.to_string()];
+    if term.len() >= 4 && !term.ends_with("ss") {
+        if let Some(stem) = term.strip_suffix('s') {
+            group.push(stem.to_string());
+        }
+    }
+    for cluster in SYNONYM_CLUSTERS {
+        if !cluster.contains(&term) {
+            continue;
+        }
+        for syn in *cluster {
+            if !group.iter().any(|t| t == syn) {
+                group.push((*syn).to_string());
+            }
+        }
+    }
+    let single = [term.to_string()];
+    for extra in crate::vocab::vocab_expansion_terms_gated(conn, &single, source_ids, exclude_sensitive_vocab()) {
+        if !group.iter().any(|t| t == &extra) {
+            group.push(extra);
+        }
+    }
+    group
+}
+
+/// R51.7: per-original-term expanded FTS groups (deduped originals, preserving
+/// order). Used to construct multi-term `AND` queries before falling back to
+/// `OR`, and to compute query-term coverage for the relevance gate.
+fn fts_term_groups(
+    conn: &Connection,
+    question: &str,
+    source_ids: Option<&HashSet<i64>>,
+) -> Vec<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut groups = Vec::new();
+    for term in query_terms(question) {
+        if seen.insert(term.clone()) {
+            groups.push(expand_one_term(conn, &term, source_ids));
+        }
+    }
+    groups
+}
+
+/// R51.7: strict multi-term `AND` FTS expression over expanded term groups.
+/// Returns `None` for single-term queries (no difference from `OR`).
+fn fts_and_query(groups: &[Vec<String>]) -> Option<String> {
+    if groups.len() < 2 {
+        return None;
+    }
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|g| {
+            if g.len() == 1 {
+                format!("\"{}\"", g[0])
+            } else {
+                format!("({})", g.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+            }
+        })
+        .collect();
+    Some(parts.join(" AND "))
+}
+
+/// R51.7: quorum keyword match for the relevance gate — filters out thin
+/// single-word `OR`-flood noise on multi-term queries while keeping 1- and
+/// 2-term queries (exact codes, short lookups) and strong rare-term pairs
+/// (e.g. synonym-expanded `rfp-reversal-01`) passing.
+fn quorum_keyword_match(marked: &str, bm25mag: f64, q_terms: usize) -> bool {
+    let matched = marked_terms(marked).len();
+    if q_terms <= 2 {
+        matched >= 1
+    } else if q_terms <= 5 {
+        matched >= 2
+    } else {
+        let min_terms = (q_terms + 1) / 2;
+        matched >= min_terms || (matched >= 2 && bm25mag >= pierce_min_bm25().max(5.0))
+    }
+}
+
 /// R40.7/R45.13: FTS query with vocabulary expansion — curated synonyms
 /// (R40.6) plus project-scoped glossary/initialism pairs, deduped. Multiword
 /// expansions quote as FTS phrases.
@@ -104,14 +361,16 @@ pub fn fts_match_query_scoped(
     question: &str,
     source_ids: Option<&HashSet<i64>>,
 ) -> Option<String> {
-    let terms = query_terms(question);
-    if terms.is_empty() {
+    let groups = fts_term_groups(conn, question, source_ids);
+    if groups.is_empty() {
         return None;
     }
-    let mut expanded = expand_fts_terms(&terms);
-    for extra in crate::vocab::vocab_expansion_terms(conn, &terms, source_ids) {
-        if !expanded.iter().any(|t| t == &extra) {
-            expanded.push(extra);
+    let mut expanded = Vec::new();
+    for g in groups {
+        for t in g {
+            if !expanded.contains(&t) {
+                expanded.push(t);
+            }
         }
     }
     Some(expanded.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
@@ -551,32 +810,36 @@ fn make_hit(
 }
 
 /// Shared FTS tail: bm25 ranks → hydrated, scored, sorted hits.
-/// Rows carry their highlight column for the R47.1 evidence verdict.
+/// Rows carry their highlight column for the R47.1 evidence verdict and
+/// R51.7 quorum keyword gate.
 fn hits_from_ranks(
     conn: &Connection,
     rows: Vec<(i64, f64, String)>,
     source_ids: Option<&HashSet<i64>>,
     section_ids: Option<&HashSet<i64>>,
     qa_exclude_disputed: bool,
+    q_terms: usize,
 ) -> Vec<Hit> {
     if rows.is_empty() {
         return vec![];
     }
-    let by_id: HashMap<i64, (f64, bool)> = rows
+    let by_id: HashMap<i64, (f64, bool, bool)> = rows
         .into_iter()
         .map(|(id, rank, marked)| {
             let rich = rich_keyword_match(&marked, -rank);
-            (id, (rank, rich))
+            let kw_ok = quorum_keyword_match(&marked, -rank, q_terms);
+            (id, (rank, rich, kw_ok))
         })
         .collect();
     let ids: Vec<i64> = by_id.keys().cloned().collect();
     let hits = load_hits_filtered(conn, &ids, source_ids, section_ids, qa_exclude_disputed);
     let mut out = Vec::new();
     for mut h in hits {
-        if let Some((rank, rich)) = by_id.get(&h.chunk_id) {
+        if let Some((rank, rich, kw_ok)) = by_id.get(&h.chunk_id) {
             h.score = -rank;
-            // R39.3: an FTS row hit is a real BM25 match by construction.
-            h.keyword_matched = true;
+            // R39.3 / R51.7: quorum-gated BM25 match (single-word OR noise on
+            // long multi-term queries stays false so unanswerable queries abstain).
+            h.keyword_matched = *kw_ok;
             h.rich_match = *rich;
             out.push(h);
         }
@@ -592,10 +855,62 @@ thread_local! {
     static FLAT_KW_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Run one FTS5 MATCH query with source/section/kind/search filters pushed into SQL.
+fn run_fts_query(
+    conn: &Connection,
+    match_q: &str,
+    source_ids: Option<&HashSet<i64>>,
+    section_ids: Option<&HashSet<i64>>,
+    limit: i64,
+    scope: KindScope,
+) -> Vec<(i64, f64, String)> {
+    let filters = active_search_filters();
+    let use_symbol = matches!(scope, KindScope::Leaf) && filters.symbol.is_some();
+    let mut sql = String::from(
+        "SELECT c.id, bm25(chunks_fts) AS rank, highlight(chunks_fts, 0, '\x01', '\x02') AS marked FROM chunks_fts \
+         JOIN chunks c ON c.id=chunks_fts.rowid \
+         LEFT JOIN entities e ON e.id = c.entity_id \
+         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id)",
+    );
+    if use_symbol {
+        sql.push_str(" LEFT JOIN sections s ON s.id = c.section_id");
+    }
+    sql.push_str(" WHERE chunks_fts MATCH ?");
+    let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(match_q.to_string())];
+    append_source_filter(&mut sql, &mut params, source_ids);
+    if exclude_sensitive_items() {
+        sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
+    }
+    append_path_prefix_filter(conn, &mut sql, &mut params, filters.path_prefix.as_deref());
+    append_section_filter(&mut sql, &mut params, section_ids);
+    if matches!(scope, KindScope::Leaf) {
+        append_leaf_kind_filter(&mut sql, &mut params, filters.kinds.as_deref());
+        append_symbol_filter(&mut sql, &mut params, filters.symbol.as_deref());
+    } else {
+        sql.push_str(scope.kind_clause());
+    }
+    sql.push_str(" ORDER BY rank LIMIT ?");
+    params.push(rusqlite::types::Value::Integer(limit));
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => return crate::common::query_failed(e),
+    };
+    match stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .and_then(|m| m.collect())
+    {
+        Ok(v) => v,
+        Err(e) => crate::common::query_failed(e),
+    }
+}
+
 /// Single FTS implementation for every scope. Source/section filters are
 /// pushed into the SQL so `LIMIT` applies
 /// to the scoped candidate set, not the global BM25 ranking (F-04: the old
 /// fetch-then-filter order starved project/public/TOC-scoped searches).
+/// R51.7: multi-term queries try strict `AND` first and fall back to `OR`
+/// when `AND` yields fewer than `top_k * 2` rows, preventing high-frequency
+/// single-term `OR` flooding at 500× corpus scale.
 /// The in-memory pass in `hits_from_ranks` stays as the final authority.
 fn exec_fts_search(
     conn: &Connection,
@@ -610,42 +925,30 @@ fn exec_fts_search(
     if section_ids.is_none() && matches!(scope, KindScope::Leaf) {
         FLAT_KW_RUNS.with(|n| n.set(n.get() + 1));
     }
-    let Some(match_q) = fts_match_query_scoped(conn, query, source_ids) else { return vec![] };
+    let Some(or_q) = fts_match_query_scoped(conn, query, source_ids) else { return vec![] };
     if let Some(ids) = section_ids {
         if ids.is_empty() && scope.empty_section_is_empty() {
             return vec![];
         }
     }
+    let groups = fts_term_groups(conn, query, source_ids);
+    let q_terms = groups.len().max(1);
     let limit = (top_k * CANDIDATE_MULT) as i64;
-    // One row per FTS row (the LEFT JOINs
-    // can't multiply rows, so ORDER BY rank LIMIT stays correct).
-    // The highlight column rides along for the R47.1 evidence verdict
-    // (matched spans, FTS-accurate — FTS5 has no matchinfo).
-    let mut sql = String::from(
-        "SELECT c.id, bm25(chunks_fts) AS rank, highlight(chunks_fts, 0, '\x01', '\x02') AS marked FROM chunks_fts \
-         JOIN chunks c ON c.id=chunks_fts.rowid \
-         LEFT JOIN entities e ON e.id = c.entity_id \
-         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id) \
-         WHERE chunks_fts MATCH ?",
-    );
-    let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(match_q)];
-    append_source_filter(&mut sql, &mut params, source_ids);
-    append_section_filter(&mut sql, &mut params, section_ids);
-    sql.push_str(scope.kind_clause());
-    sql.push_str(" ORDER BY rank LIMIT ?");
-    params.push(rusqlite::types::Value::Integer(limit));
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => return crate::common::query_failed(e),
-    };
-    let rows: Vec<(i64, f64, String)> = match stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .and_then(|m| m.collect())
-    {
-        Ok(v) => v,
-        Err(e) => return crate::common::query_failed(e),
-    };
-    hits_from_ranks(conn, rows, source_ids, section_ids, qa_exclude_disputed)
+    let mut rows = fts_and_query(&groups)
+        .map(|and_q| run_fts_query(conn, &and_q, source_ids, section_ids, limit, scope))
+        .unwrap_or_default();
+    if rows.len() < top_k.saturating_mul(2).max(1) {
+        let mut seen: HashSet<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+        for row in run_fts_query(conn, &or_q, source_ids, section_ids, limit, scope) {
+            if seen.insert(row.0) {
+                rows.push(row);
+                if rows.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+    }
+    hits_from_ranks(conn, rows, source_ids, section_ids, qa_exclude_disputed, q_terms)
 }
 
 /// R43.9 slim scan: no sqlite-vec is linked, so the vector leg reads every
@@ -679,17 +982,27 @@ fn scan_vector_scores(
     source_ids: Option<&HashSet<i64>>,
     section_ids: Option<&HashSet<i64>>,
 ) -> Vec<(i64, f32)> {
+    let filters = active_search_filters();
     let mut sql = String::from("SELECT c.id, c.embedding FROM chunks c");
-    if source_ids.is_some() {
+    if source_ids.is_some() || exclude_sensitive_items() || filters.path_prefix.is_some() {
         // Same effective-item join as every leg (entity chunks resolve via e.item_id).
         sql.push_str(
             " LEFT JOIN entities e ON e.id = c.entity_id \
              LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id)",
         );
     }
-    sql.push_str(" WHERE c.embedding IS NOT NULL AND c.kind IN ('document','caption')");
+    if filters.symbol.is_some() {
+        sql.push_str(" LEFT JOIN sections s ON s.id = c.section_id");
+    }
+    sql.push_str(" WHERE c.embedding IS NOT NULL");
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    append_leaf_kind_filter(&mut sql, &mut params, filters.kinds.as_deref());
     append_source_filter(&mut sql, &mut params, source_ids);
+    if exclude_sensitive_items() {
+        sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
+    }
+    append_path_prefix_filter(conn, &mut sql, &mut params, filters.path_prefix.as_deref());
+    append_symbol_filter(&mut sql, &mut params, filters.symbol.as_deref());
     append_section_filter(&mut sql, &mut params, section_ids);
     append_vector_family_filter(conn, &mut sql, &mut params);
     let Ok(mut stmt) = conn.prepare(&sql) else { return vec![] };
@@ -788,8 +1101,9 @@ fn load_hits_filtered(
          FROM chunks c \
          LEFT JOIN entities e ON e.id = c.entity_id \
          LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id) \
-         WHERE c.id IN ({})",
-        placeholders(ids.len())
+         WHERE c.id IN ({}){}",
+        placeholders(ids.len()),
+        sensitive_items_clause()
     );
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
@@ -874,17 +1188,26 @@ pub fn exact_search(
     if needle.is_empty() {
         return vec![];
     }
-    // Same join shape as the FTS leg; the source filter is pushed into the
-    // SQL (F-04) with the in-memory pass in `hits_from_ordered_ids` final.
+    let filters = active_search_filters();
+    // Same join shape as the FTS leg; the source + R51.9 search filters are
+    // pushed into SQL so LIMIT applies to the filtered set.
     let mut sql = String::from(
         "SELECT c.id FROM chunks c \
          LEFT JOIN entities e ON e.id = c.entity_id \
-         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id) \
-         WHERE instr(c.content, ?) > 0",
+         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id)",
     );
+    if filters.symbol.is_some() {
+        sql.push_str(" LEFT JOIN sections s ON s.id = c.section_id");
+    }
+    sql.push_str(" WHERE instr(c.content, ?) > 0");
     let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(needle.to_string())];
     append_source_filter(&mut sql, &mut params, source_ids);
-    sql.push_str(KindScope::Leaf.kind_clause());
+    if exclude_sensitive_items() {
+        sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
+    }
+    append_path_prefix_filter(conn, &mut sql, &mut params, filters.path_prefix.as_deref());
+    append_leaf_kind_filter(&mut sql, &mut params, filters.kinds.as_deref());
+    append_symbol_filter(&mut sql, &mut params, filters.symbol.as_deref());
     sql.push_str(" ORDER BY COALESCE(c.item_id, e.item_id), c.id LIMIT ?");
     params.push(rusqlite::types::Value::Integer(top_k as i64));
     let mut stmt = match conn.prepare(&sql) {
@@ -1162,9 +1485,31 @@ fn toc_search_with_flat(
     qa_exclude_disputed: bool,
     flat_kw: Option<&[Hit]>,
 ) -> Vec<Hit> {
-    let tag_filter = matching_tag_sections(conn, query);
-    let mut summary_hits =
-        summary_keyword_search_filtered(conn, query, source_ids, tag_filter.as_ref(), TOC_SUMMARY_FETCH, qa_exclude_disputed);
+    // R51.7: tag matching is a soft RRF boost over unfiltered summaries, never
+    // a hard fence — one query word matching a distractor tag must not hide
+    // untagged documents from TOC coarse selection.
+    let unfiltered =
+        summary_keyword_search_filtered(conn, query, source_ids, None, TOC_SUMMARY_FETCH, qa_exclude_disputed);
+    let mut summary_hits = match matching_tag_sections(conn, query) {
+        Some(tag_secs) => {
+            let tagged = summary_keyword_search_filtered(
+                conn,
+                query,
+                source_ids,
+                Some(&tag_secs),
+                TOC_SUMMARY_FETCH,
+                qa_exclude_disputed,
+            );
+            if tagged.is_empty() {
+                unfiltered
+            } else if unfiltered.is_empty() {
+                tagged
+            } else {
+                rrf_fuse_multi(vec![unfiltered, tagged], vec![1.0, 0.35])
+            }
+        }
+        None => unfiltered,
+    };
     // Live sections must survive the diversity cut: fixture summaries win BM25
     // on length norm and would otherwise prune every live section.
     prefer_live_envs(conn, &mut summary_hits, query);
@@ -1199,13 +1544,21 @@ fn stamp_single_leg(hits: &mut [Hit], leg: &str) {
 
 /// Batched age decay (P1 4.7 — was N+1 per hit): multiplies each score by
 /// its factor and records the applied factor on the hit (R39.1).
+/// R51.8: uses real document modification time (`ingested_items.doc_updated_at`)
+/// when available, falling back to `chunks.created_at`.
 pub fn apply_age_decay(conn: &Connection, hits: &mut [Hit], halflife_days: f64) {
     if hits.is_empty() {
         return;
     }
     let now = Utc::now();
     let ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
-    let sql = format!("SELECT id, created_at FROM chunks WHERE id IN ({})", placeholders(ids.len()));
+    let sql = format!(
+        "SELECT c.id, COALESCE(i.doc_updated_at, c.created_at) FROM chunks c \
+         LEFT JOIN entities e ON e.id = c.entity_id \
+         LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id) \
+         WHERE c.id IN ({})",
+        placeholders(ids.len())
+    );
     let mut map: HashMap<i64, Option<DateTime<Utc>>> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(&sql) {
         if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
@@ -1299,13 +1652,85 @@ pub fn fuse_and_rank(
     hits
 }
 
+/// R51.8: sorted, deduped FNV-1a hashes of 3-word shingles for fast
+/// cross-document near-duplicate collapsing (multi-version PRDs/RFCs whose
+/// first line differs by revision number/date).
+fn content_shingles(content: &str) -> Vec<u64> {
+    let words: Vec<String> = content
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    if words.len() < 3 {
+        return Vec::new();
+    }
+    let mut hashes = Vec::with_capacity(words.len() - 2);
+    for win in words.windows(3) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (idx, w) in win.iter().enumerate() {
+            if idx > 0 {
+                h ^= 0x20;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            for b in w.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        hashes.push(h);
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+/// R51.8: Jaccard similarity over two sorted, deduped shingle sets.
+fn shingle_jaccard(a: &[u64], b: &[u64]) -> f64 {
+    if a.len() < 8 || b.len() < 8 {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 { 0.0 } else { inter as f64 / union as f64 }
+}
+
+const NEAR_DUP_JACCARD: f64 = 0.60;
+
+/// R51.8: true when `(sig, shingles)` matches an already-kept hit by exact
+/// normalized signature or by ≥ 0.60 3-word shingle Jaccard similarity.
+/// Empty signatures never match (synthetic/unpopulated hits stay distinct).
+fn is_near_duplicate(sig: &str, shingles: &[u64], kept: &[(String, Vec<u64>)]) -> bool {
+    if sig.is_empty() {
+        return false;
+    }
+    kept.iter().any(|(ksig, ksh)| ksig == sig || shingle_jaccard(shingles, ksh) >= NEAR_DUP_JACCARD)
+}
+
+/// R51.8: collapse identical and near-identical chunks *across* `item_id`s,
+/// keeping the highest-ranked (newest, post-age-decay) canonical copy so
+/// multi-version copies (`PRD-v1..v5`) occupy one top-k slot instead of 2–5.
 pub fn dedupe_similar(mut hits: Vec<Hit>) -> Vec<Hit> {
-    let mut seen: HashSet<(Option<i64>, String)> = HashSet::new();
-    let mut out = Vec::new();
+    let mut kept: Vec<(String, Vec<u64>)> = Vec::with_capacity(hits.len());
+    let mut out = Vec::with_capacity(hits.len());
     for h in hits.drain(..) {
-        let key = (h.item_id, content_signature(&h.content));
-        if seen.contains(&key) { continue; }
-        seen.insert(key);
+        let sig = content_signature(&h.content);
+        let shingles = content_shingles(&h.content);
+        if is_near_duplicate(&sig, &shingles, &kept) {
+            continue;
+        }
+        kept.push((sig, shingles));
         out.push(h);
     }
     out
@@ -1958,17 +2383,24 @@ pub fn prefer_authority_tiers(conn: &Connection, hits: &mut [Hit], query: &str) 
         return;
     }
     let live_first = !has_env_marker(query) && (0.0..1.0).contains(&test_env_factor());
+    let cos_floor = min_relevance_cosine();
     let ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
     let env = chunk_item_env(conn, &ids);
     hits.sort_by_key(|h| {
+        // R51.7: weak vector-only noise (no quorum keyword match and cosine
+        // below the relevance floor) must not use a higher authority tier
+        // (e.g. Spec) to bury an actual keyword/semantic match at 500× scale.
+        let weak_vec_only = u8::from(
+            !h.keyword_matched && !h.boosted && h.cosine.is_some_and(|c| c < cos_floor),
+        );
         let pierced = u8::from(!h.rich_match);
         match env.get(&h.chunk_id) {
             Some((path, head)) => {
                 let test = live_first && env_for_item(path, head) == "test";
-                (u8::from(test), pierced, authority_tier(path))
+                (u8::from(test), weak_vec_only, pierced, authority_tier(path))
             }
             // No marker evidence (unknown chunk) reads as live prose, not test.
-            None => (0, pierced, AuthorityTier::Prose),
+            None => (0, weak_vec_only, pierced, AuthorityTier::Prose),
         }
     });
 }
@@ -2033,19 +2465,55 @@ fn name_match_tier(name: &str, basename: &str, title: Option<&str>) -> u8 {
     }
 }
 
-/// R39.4: the one item a filename token names. Candidates come from the
-/// substring LIKE (unchanged recall), but the winner is ranked, not
-/// lowest-id: exact basename beats substring (`service.go` over
-/// `myservice.go`), and among substring matches the shortest path wins.
+/// R39.4 / R51.9: the one item a filename token names. Scope, sensitive
+/// exclusion, and `path_prefix` filter in SQL, and exact basename / suffix
+/// match tier is ranked BEFORE `LIMIT 25` so >30 similarly-named files
+/// (`legacy-router-policy.yml.bak` vs exact `router-policy.yml`) never
+/// truncate the exact match.
 fn best_item_for_name(conn: &Connection, name: &str, scope: Option<&HashSet<i64>>) -> Option<i64> {
-    let pat = format!("%{}%", escape_like(name));
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, external_id, title, source_id FROM ingested_items WHERE external_id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' ORDER BY id LIMIT 25",
-        )
-        .ok()?;
+    let filters = active_search_filters();
+    let esc = escape_like(name);
+    let pat = format!("%{esc}%");
+    let slash_pat = format!("%/{esc}");
+    let bslash_pat = format!("%\\{esc}");
+    let slash_exact = format!("/{name}");
+    let bslash_exact = format!("\\{name}");
+    let exact_suffix_len = (name.chars().count() + 1) as i64;
+    let mut sql = String::from(
+        "SELECT i.id, i.external_id, i.title, i.source_id FROM ingested_items i \
+         WHERE (i.external_id LIKE ? ESCAPE '\\' OR i.title LIKE ? ESCAPE '\\')",
+    );
+    let mut params: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(pat.clone()),
+        rusqlite::types::Value::Text(pat),
+    ];
+    append_source_filter(&mut sql, &mut params, scope);
+    if exclude_sensitive_items() {
+        sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
+    }
+    append_path_prefix_filter(conn, &mut sql, &mut params, filters.path_prefix.as_deref());
+    sql.push_str(
+        " ORDER BY CASE \
+             WHEN i.external_id = ? OR i.title = ? \
+               OR substr(i.external_id, -?) = ? OR substr(i.external_id, -?) = ? THEN 0 \
+             WHEN lower(i.external_id) = lower(?) OR lower(i.title) = lower(?) \
+               OR i.external_id LIKE ? ESCAPE '\\' OR i.external_id LIKE ? ESCAPE '\\' THEN 1 \
+             ELSE 2 \
+           END, length(i.external_id), i.id LIMIT 25",
+    );
+    params.push(rusqlite::types::Value::Text(name.to_string()));
+    params.push(rusqlite::types::Value::Text(name.to_string()));
+    params.push(rusqlite::types::Value::Integer(exact_suffix_len));
+    params.push(rusqlite::types::Value::Text(slash_exact));
+    params.push(rusqlite::types::Value::Integer(exact_suffix_len));
+    params.push(rusqlite::types::Value::Text(bslash_exact));
+    params.push(rusqlite::types::Value::Text(name.to_string()));
+    params.push(rusqlite::types::Value::Text(name.to_string()));
+    params.push(rusqlite::types::Value::Text(slash_pat));
+    params.push(rusqlite::types::Value::Text(bslash_pat));
+    let mut stmt = conn.prepare(&sql).ok()?;
     let rows: Vec<(i64, String, Option<String>, i64)> = stmt
-        .query_map(rusqlite::params![pat, pat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .ok()?
         .filter_map(crate::common::row_ok)
         .collect();
@@ -2183,27 +2651,29 @@ pub fn keyword_slots() -> usize {
     std::env::var("ANCHOR_KEYWORD_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
-/// R39.2: pull top floor-keyword hits locked out by fusion into reserved
-/// tail slots of the final top-k — via ordering, not weight changes. The
-/// TOC path fuses at TOC@1.0 vs floors@0.5, so a floor-only keyword match
-/// can never outrank a TOC hit and the fuse cut drops it; the reserved
-/// slots displace the lowest-ranked tail instead (the list is live-first,
-/// so tail eviction takes test hits before live ones). Decay applies to
-/// pulled hits like any fused hit; live-first + authority tiers (R39.7)
-/// re-partition after the insert, so env/tier ordering still holds.
-pub fn apply_keyword_slots(
+/// R51.7 / R43.27: reserved vector/semantic slots in the final top-k —
+/// `ANCHOR_VECTOR_SLOTS`, default 1, 0 disables. Prevents pure semantic /
+/// paraphrase hits (only in `floor_vec@0.5`) from being structurally locked
+/// out by `toc@1.0`.
+pub fn vector_slots() -> usize {
+    std::env::var("ANCHOR_VECTOR_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+}
+
+/// Shared tail-slot insertion for locked-out floor legs (`keyword` / `vector`).
+fn apply_floor_slots(
     conn: &Connection,
     hits: &mut Vec<Hit>,
-    floor_kw: &[Hit],
+    floor: &[Hit],
+    leg: &str,
+    slots: usize,
     top_k: usize,
     halflife_days: f64,
     query: &str,
 ) {
-    let slots = keyword_slots();
-    if slots == 0 || floor_kw.is_empty() || top_k == 0 {
+    if slots == 0 || floor.is_empty() || top_k == 0 {
         return;
     }
-    let mut take = select_slot_hits(hits, floor_kw, slots);
+    let mut take = select_slot_hits_for_leg(hits, floor, leg, slots);
     if take.is_empty() {
         return;
     }
@@ -2217,6 +2687,32 @@ pub fn apply_keyword_slots(
     // R39.7: the slot insert runs after the fuse cut, so the pulled hits
     // need the same (env, tier) order the cut list already has.
     prefer_authority_tiers(conn, hits, query);
+}
+
+/// R39.2: pull top floor-keyword hits locked out by fusion into reserved
+/// tail slots of the final top-k — via ordering, not weight changes.
+pub fn apply_keyword_slots(
+    conn: &Connection,
+    hits: &mut Vec<Hit>,
+    floor_kw: &[Hit],
+    top_k: usize,
+    halflife_days: f64,
+    query: &str,
+) {
+    apply_floor_slots(conn, hits, floor_kw, "keyword", keyword_slots(), top_k, halflife_days, query);
+}
+
+/// R51.7 / R43.27: pull top floor-vector hits locked out by TOC@1.0 fusion
+/// into a reserved tail slot of the final top-k.
+pub fn apply_vector_slots(
+    conn: &Connection,
+    hits: &mut Vec<Hit>,
+    floor_vec: &[Hit],
+    top_k: usize,
+    halflife_days: f64,
+    query: &str,
+) {
+    apply_floor_slots(conn, hits, floor_vec, "vector", vector_slots(), top_k, halflife_days, query);
 }
 
 /// R40.4: reserved per-doc-type slots in the final top-k —
@@ -2401,6 +2897,49 @@ fn boost_and_assemble(
     parent_return(conn, hits)
 }
 
+/// R51.9: `orchestrate_fusion` with SQL-pushed search filters (`path_prefix`,
+/// `kind`, `symbol`).
+#[allow(clippy::too_many_arguments)]
+pub fn orchestrate_fusion_filtered(
+    conn: &Connection,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    scope: Option<&HashSet<i64>>,
+    top_k: usize,
+    keyword_weight: f64,
+    halflife_days: f64,
+    max_per_source: usize,
+    qa_exclude_disputed: bool,
+    filters: &SqlSearchFilter,
+) -> Vec<Hit> {
+    if filters.is_empty() {
+        return orchestrate_fusion(
+            conn,
+            query,
+            query_embedding,
+            scope,
+            top_k,
+            keyword_weight,
+            halflife_days,
+            max_per_source,
+            qa_exclude_disputed,
+        );
+    }
+    with_search_filters(filters, || {
+        orchestrate_fusion(
+            conn,
+            query,
+            query_embedding,
+            scope,
+            top_k,
+            keyword_weight,
+            halflife_days,
+            max_per_source,
+            qa_exclude_disputed,
+        )
+    })
+}
+
 /// R39.12: the pure fusion path — TOC-or-flat legs → RRF fuse →
 /// `fuse_and_rank` → keyword slots → filename boost → `parent_return` →
 /// status re-filter → relevance gate. Everything `answer.rs::orchestrate`
@@ -2443,6 +2982,7 @@ pub fn orchestrate_fusion(
             let hits = vector_search(conn, emb, scope, top_k, qa_exclude_disputed);
             if hits.is_empty() { None } else { Some(hits) }
         });
+        let vec_slot_pool = floor_vec.clone().unwrap_or_default();
         let floor_kw = flat_kw;
         // R39.2: slot candidates — one clone per TOC-path query; fusion below consumes the original.
         let slot_pool = floor_kw.clone();
@@ -2462,10 +3002,11 @@ pub fn orchestrate_fusion(
             qa_exclude_disputed,
             query,
         );
-        // R39.2: reserved keyword slots pull locked-out floor hits into the
-        // cut list before boost/return-shape (boost detection still exact —
-        // the snapshot runs after the slots).
+        // R39.2 / R51.7: reserved keyword + vector slots pull locked-out floor
+        // hits into the cut list before boost/return-shape (boost detection
+        // still exact — the snapshot runs after the slots).
         apply_keyword_slots(conn, &mut cut, &slot_pool, top_k, halflife_days, query);
+        apply_vector_slots(conn, &mut cut, &vec_slot_pool, top_k, halflife_days, query);
         boost_and_assemble(conn, cut, query, qa_exclude_disputed, scope)
     } else {
         // R8.1: hybrid search — vector + keyword
@@ -2511,22 +3052,33 @@ pub fn orchestrate_fusion(
     }
 }
 
-/// Top floor-keyword hits (keyword-rank order) missing from the fused list,
-/// stamped with their keyword rank — they bypassed fusion, but unlike
-/// boosted hits their rank is real.
-fn select_slot_hits(hits: &[Hit], floor_kw: &[Hit], slots: usize) -> Vec<Hit> {
+/// Top floor hits (leg-rank order) missing from the fused list, stamped with
+/// their leg rank and floor RRF score. R51.8: also skips cross-document
+/// near-duplicates of hits already in `hits` (or already selected) so
+/// collapsed multi-version copies never sneak back in via reserved slots.
+fn select_slot_hits_for_leg(hits: &[Hit], floor: &[Hit], leg: &str, slots: usize) -> Vec<Hit> {
     let present: HashSet<i64> = hits.iter().map(|h| h.chunk_id).collect();
+    let mut kept: Vec<(String, Vec<u64>)> = hits
+        .iter()
+        .map(|h| (content_signature(&h.content), content_shingles(&h.content)))
+        .collect();
     let mut take = Vec::new();
-    for (i, h) in floor_kw.iter().enumerate() {
+    for (i, h) in floor.iter().enumerate() {
         if take.len() >= slots {
             break;
         }
         if present.contains(&h.chunk_id) {
             continue;
         }
+        let sig = content_signature(&h.content);
+        let shingles = content_shingles(&h.content);
+        if is_near_duplicate(&sig, &shingles, &kept) {
+            continue;
+        }
+        kept.push((sig, shingles));
         let mut h = h.clone();
-        h.provenance = vec![LegMatch { leg: "keyword".to_string(), rank: i + 1 }];
-        // R40.2: rescale into RRF range — the raw BM25 score (~14) would sit
+        h.provenance = vec![LegMatch { leg: leg.to_string(), rank: i + 1 }];
+        // R40.2: rescale into RRF range — the raw BM25/cosine score would sit
         // next to fused scores (~0.01) and lie to score-reading agents
         // (1.0.29 live report). The value is the RRF contribution the floor
         // leg (weight 0.5) would have given this rank; order is unaffected
@@ -2535,6 +3087,11 @@ fn select_slot_hits(hits: &[Hit], floor_kw: &[Hit], slots: usize) -> Vec<Hit> {
         take.push(h);
     }
     take
+}
+
+#[cfg(test)]
+fn select_slot_hits(hits: &[Hit], floor_kw: &[Hit], slots: usize) -> Vec<Hit> {
+    select_slot_hits_for_leg(hits, floor_kw, "keyword", slots)
 }
 
 #[cfg(test)]
@@ -5333,5 +5890,194 @@ status: None, content_truncated: false,
         assert_eq!((a, c), (b, d));
         eprintln!("R43.9 50k unscoped: legacy {old_all:.1} ms -> slim {new_all:.1} ms ({:.1}x)", old_all / new_all);
         eprintln!("R43.9 50k one source: legacy {old_one:.1} ms -> slim {new_one:.1} ms ({:.1}x)", old_one / new_one);
+    }
+
+    // --- R51.7 / R51.8 / R51.9 regression tests ---
+
+    #[test]
+    fn r51_7_toc_tag_match_boosts_without_hiding_untagged_docs() {
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "s_tag_poison", "internal");
+        // Untagged golden doc matching all query terms
+        let iid_gold = insert_item(&conn, sid, "deploy-runbook");
+        conn.execute(
+            "INSERT INTO sections (item_id, level, title, path, summary) VALUES (?1, 0, 'Deploy', 'Deploy', 'Production deploy rollback runbook steps')",
+            [iid_gold],
+        )
+        .unwrap();
+        let sec_gold = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, section_id, content, source_ref) VALUES (?1, 'section_summary', ?2, 'Production deploy rollback runbook steps', 'ref')",
+            rusqlite::params![iid_gold, sec_gold],
+        )
+        .unwrap();
+        let leaf_gold = conn
+            .execute(
+                "INSERT INTO chunks (item_id, kind, section_id, content, source_ref) VALUES (?1, 'document', ?2, 'How to roll back a production deploy safely using the rollback script.', 'ref')",
+                rusqlite::params![iid_gold, sec_gold],
+            )
+            .map(|_| conn.last_insert_rowid())
+            .unwrap();
+        // Tagged distractor matching only "deploy"
+        let iid_dist = insert_item(&conn, sid, "digest");
+        conn.execute(
+            "INSERT INTO sections (item_id, level, title, path, summary) VALUES (?1, 0, 'Digest', 'Digest', 'Quarterly deploy backlog digest')",
+            [iid_dist],
+        )
+        .unwrap();
+        let sec_dist = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, section_id, content, source_ref) VALUES (?1, 'section_summary', ?2, 'Quarterly deploy backlog digest', 'ref')",
+            rusqlite::params![iid_dist, sec_dist],
+        )
+        .unwrap();
+        let leaf_dist = conn
+            .execute(
+                "INSERT INTO chunks (item_id, kind, section_id, content, source_ref) VALUES (?1, 'document', ?2, 'Quarterly deploy metrics notes.', 'ref')",
+                rusqlite::params![iid_dist, sec_dist],
+            )
+            .map(|_| conn.last_insert_rowid())
+            .unwrap();
+        conn.execute("INSERT INTO tags (name) VALUES ('deploy')", []).unwrap();
+        let tag_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1, ?2)", rusqlite::params![leaf_dist, tag_id])
+            .unwrap();
+
+        let hits = toc_search(&conn, "how do I roll back a production deploy", None, None, 5, true);
+        assert!(
+            hits.iter().any(|h| h.chunk_id == leaf_gold),
+            "untagged golden doc must not be hidden by distractor tag match"
+        );
+    }
+
+    #[test]
+    fn r51_8_dedupe_collapses_cross_item_near_duplicates_and_keeps_companion() {
+        let shared = "Phoenix ledger merchant payout settlement cutoffs run daily at 16:00 UTC for domestic rails and 14:00 UTC for international wires. \
+            The phoenix ledger PRD specifies cutoff validation, batch queuing, holiday calendar adjustments, and merchant payout reconciliation hooks.";
+        let mut v5 = blank_hit(5);
+        v5.item_id = Some(5);
+        v5.score = 0.030;
+        v5.content = format!("# Phoenix Ledger PRD (v5)\nRevision 5 — updated 2026-05-15.\n{shared}\nAppendix 5.");
+        let mut v4 = blank_hit(4);
+        v4.item_id = Some(4);
+        v4.score = 0.029;
+        v4.content = format!("# Phoenix Ledger PRD (v4)\nRevision 4 — updated 2026-04-15.\n{shared}\nAppendix 4.");
+        let mut sla = blank_hit(6);
+        sla.item_id = Some(6);
+        sla.score = 0.025;
+        sla.content = "Phoenix Ledger SLA Companion: automated failover routes payouts through the secondary clearing house within 45 minutes.".to_string();
+
+        let out = dedupe_similar(vec![v5, v4, sla]);
+        let ids: Vec<i64> = out.iter().map(|h| h.chunk_id).collect();
+        assert_eq!(ids, vec![5, 6], "v4 collapses into v5 across items, distinct companion survives");
+    }
+
+    #[test]
+    fn r51_8_age_decay_prefers_doc_updated_at_over_chunk_created_at() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("ANCHOR_DECAY_FLOOR", "0");
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "s_age", "internal");
+        let iid_old = insert_item(&conn, sid, "old-doc");
+        let iid_new = insert_item(&conn, sid, "new-doc");
+        conn.execute(
+            "UPDATE ingested_items SET doc_updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [iid_old],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET doc_updated_at = datetime('now') WHERE id = ?1",
+            [iid_new],
+        )
+        .unwrap();
+        // Both chunks have fresh chunks.created_at = datetime('now')
+        let c_old = insert_chunk(&conn, Some(iid_old), None, "old document body");
+        let c_new = insert_chunk(&conn, Some(iid_new), None, "new document body");
+        let mut hits = vec![blank_hit(c_old), blank_hit(c_new)];
+        hits[0].score = 1.0;
+        hits[1].score = 1.0;
+        apply_age_decay(&conn, &mut hits, 365.0);
+        assert!(hits[0].decay < 0.2, "old doc_updated_at must decay even with fresh chunk.created_at, got {}", hits[0].decay);
+        assert!(hits[1].decay > 0.99, "fresh doc_updated_at must stay near 1.0, got {}", hits[1].decay);
+        std::env::remove_var("ANCHOR_DECAY_FLOOR");
+    }
+
+    #[test]
+    fn r51_9_best_item_for_name_survives_more_than_30_prefix_matches() {
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "s_names", "internal");
+        // Insert 35 backup files BEFORE the exact match so old `ORDER BY id LIMIT 25` would drop it.
+        for i in 1..=35 {
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1, ?2, ?3, '', ?4)",
+                rusqlite::params![
+                    sid,
+                    format!("services/svc-{i:02}/legacy-router-policy.yml.bak"),
+                    format!("legacy router {i:02}"),
+                    format!("h-{i}")
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1, 'services/edge/prod/router-policy.yml', 'router-policy.yml', '', 'h-exact')",
+            [sid],
+        )
+        .unwrap();
+        let exact_id = conn.last_insert_rowid();
+        let scope: HashSet<i64> = [sid].into_iter().collect();
+        assert_eq!(best_item_for_name(&conn, "router-policy.yml", Some(&scope)), Some(exact_id));
+    }
+
+    #[test]
+    fn r51_9_path_prefix_sql_filter_survives_heavy_distractors() {
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "s_pref", "internal");
+        // Target deep in subtree
+        conn.execute(
+            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1, 'org/payments/ledger/reconciliation-guide.md', 'Guide', '', 'h-target')",
+            [sid],
+        )
+        .unwrap();
+        let target_iid = conn.last_insert_rowid();
+        let target_cid = insert_chunk(
+            &conn,
+            Some(target_iid),
+            None,
+            "Overnight settlement variance triggers a suspense entry in ledger reconciliation.",
+        );
+        // 80 higher-TF distractors outside the subtree (would crowd out global top-50)
+        for i in 0..80 {
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1, ?2, 'Dist', '', ?3)",
+                rusqlite::params![sid, format!("archive/ops/reconciliation-{i:03}.md"), format!("h-d-{i}")],
+            )
+            .unwrap();
+            let diid = conn.last_insert_rowid();
+            insert_chunk(
+                &conn,
+                Some(diid),
+                None,
+                "Overnight settlement variance ledger reconciliation overnight settlement variance ledger reconciliation.",
+            );
+        }
+        let filter = SqlSearchFilter {
+            path_prefix: Some("org/payments/ledger/".to_string()),
+            ..Default::default()
+        };
+        let hits = orchestrate_fusion_filtered(
+            &conn,
+            "overnight settlement variance ledger reconciliation",
+            None,
+            None,
+            5,
+            1.0,
+            365.0,
+            3,
+            true,
+            &filter,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, target_cid);
     }
 }

@@ -68,6 +68,7 @@ pub struct ListQuery {
     pub source_id: Option<i64>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub public_only: Option<bool>,
 }
 
 fn caption_uid(asset_uid: &str) -> String {
@@ -361,14 +362,44 @@ pub fn get(conn: &Connection, uid: &str) -> Result<Option<Value>, PatchError> {
     Ok(conn.query_row(&sql, [uid], |r| list_row(conn, r)).optional()?)
 }
 
+fn blocked_media_reasons(conn: &Connection, attribution: &str, source_id: Option<i64>) -> Result<Vec<String>, String> {
+    let sql = format!(
+        "SELECT s.label, i.sensitive_override {LIST_FROM} \
+         WHERE (?1 = 'all' OR a.attribution = ?1) AND (?2 IS NULL OR i.source_id = ?2) \
+         AND {}",
+        crate::common::effective_sensitive_sql("i", "s.label")
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![attribution, source_id], |r| {
+            Ok((crate::common::gate_label(r, 0), crate::common::gate_marked(r, 1)))
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .flatten()
+        .filter_map(|(label, marked)| crate::common::cloud_gate_reason(&label, marked))
+        .collect())
+}
+
 /// `GET /media`: one attribution (default `none`, `all` for every asset),
 /// optional source, newest first. `total` is the unpaged count (the badge).
-pub fn list(conn: &Connection, q: &ListQuery) -> Result<Value, String> {
+/// R51.1: gated callers lose Sensitive images (with audit reasons);
+/// `public_only` drops non-public and Sensitive-marked images.
+pub fn list_gated(conn: &Connection, q: &ListQuery, open: bool) -> Result<(Value, Vec<String>), String> {
     let attribution = q.attribution.as_deref().unwrap_or("none").trim().to_ascii_lowercase();
     if attribution != "all" && !ATTRIBUTIONS.contains(&attribution.as_str()) {
         return Err(format!("attribution must be one of {} or all", ATTRIBUTIONS.join(", ")));
     }
-    let filter = "WHERE (?1 = 'all' OR a.attribution = ?1) AND (?2 IS NULL OR i.source_id = ?2)";
+    let public_only = q.public_only.unwrap_or(false);
+    let (scope_cond, blocked) = if public_only {
+        (" AND s.label = 'public' AND COALESCE(i.sensitive_override, 0) != 1", Vec::new())
+    } else if !open {
+        let reasons = blocked_media_reasons(conn, &attribution, q.source_id)?;
+        (" AND s.label != 'sensitive' AND COALESCE(i.sensitive_override, 0) != 1", reasons)
+    } else {
+        ("", Vec::new())
+    };
+    let filter = format!("WHERE (?1 = 'all' OR a.attribution = ?1) AND (?2 IS NULL OR i.source_id = ?2){scope_cond}");
     let total: i64 = conn
         .query_row(&format!("SELECT COUNT(*) {LIST_FROM} {filter}"), params![attribution, q.source_id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
@@ -380,5 +411,10 @@ pub fn list(conn: &Connection, q: &ListQuery) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
-    Ok(json!({"items": rows, "total": total, "limit": limit, "offset": offset}))
+    Ok((json!({"items": rows, "total": total, "limit": limit, "offset": offset}), blocked))
+}
+
+#[allow(dead_code)]
+pub fn list(conn: &Connection, q: &ListQuery) -> Result<Value, String> {
+    list_gated(conn, q, true).map(|(v, _)| v)
 }

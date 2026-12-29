@@ -925,6 +925,17 @@ fn sweep_old_exports(data_dir: &Path) {
     }
 }
 
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Build `.anchorcore-backup` into `data_dir/exports/` and return where it is.
 /// The caller streams the file; the sweep removes stragglers after an hour.
 pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportResult, String> {
@@ -943,7 +954,7 @@ pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportRes
         ARCHIVE_SUFFIX
     );
     let path = exports_dir.join(&filename);
-    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let file = create_private_file(&path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(BufWriter::new(file));
     let store = SecretStore::new(data_dir.join("secrets.enc"));
 
@@ -1000,7 +1011,9 @@ fn record_export_event(conn: &Connection, level: &str, detail: &str) {
 // ---------------------------------------------------------------------------
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DATA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// R51.16: bound total uncompressed bytes and single-line length read from `data.jsonl`.
+const MAX_DATA_JSONL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DATA_JSONL_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 /// A zip entry whose uncompressed size dwarfs its compressed size is a bomb.
 const MAX_COMPRESSION_RATIO: u64 = 2000;
@@ -2006,6 +2019,56 @@ fn apply_record(ctx: &mut ImportCtx, rec: &Value, counts: &mut BTreeMap<String, 
     apply_core_record(ctx, rec)
 }
 
+/// Read one newline-delimited line up to `max_line` bytes so a runaway line
+/// cannot OOM the server. Returns `Ok(None)` at EOF, or `Ok(Some((line, raw_bytes)))`.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_line: usize) -> Result<Option<(String, usize)>, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_line + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("data.jsonl: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_line {
+        return Err(format!("data.jsonl line exceeds {max_line} byte limit"));
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    let line = String::from_utf8(buf).map_err(|e| format!("data.jsonl: invalid utf-8: {e}"))?;
+    Ok(Some((line, n)))
+}
+
+fn import_stream_with_limits<R: std::io::Read>(
+    reader: R,
+    ctx: &mut ImportCtx,
+    counts: &mut BTreeMap<String, u64>,
+    max_total_bytes: u64,
+    max_line_bytes: usize,
+) -> Result<(), String> {
+    let mut buf_reader = std::io::BufReader::new(reader.take(max_total_bytes.saturating_add(1)));
+    let mut total_bytes: u64 = 0;
+    let mut line_no: usize = 0;
+    while let Some((line, n)) = read_bounded_line(&mut buf_reader, max_line_bytes)? {
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_total_bytes {
+            return Err(format!("data.jsonl exceeds {max_total_bytes} byte limit"));
+        }
+        line_no += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: Value = serde_json::from_str(&line).map_err(|e| format!("data.jsonl line {line_no}: {e}"))?;
+        apply_record(ctx, &rec, counts).map_err(|e| format!("data.jsonl line {line_no}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Stream `data.jsonl`, validating and applying each record in file order (the
 /// exporter writes parents before children).
 fn import_stream<R: std::io::Read>(
@@ -2013,16 +2076,7 @@ fn import_stream<R: std::io::Read>(
     ctx: &mut ImportCtx,
     counts: &mut BTreeMap<String, u64>,
 ) -> Result<(), String> {
-    for (idx, line) in std::io::BufReader::new(reader).lines().enumerate() {
-        let line = line.map_err(|e| format!("data.jsonl: {e}"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let line_no = idx + 1;
-        let rec: Value = serde_json::from_str(&line).map_err(|e| format!("data.jsonl line {line_no}: {e}"))?;
-        apply_record(ctx, &rec, counts).map_err(|e| format!("data.jsonl line {line_no}: {e}"))?;
-    }
-    Ok(())
+    import_stream_with_limits(reader, ctx, counts, MAX_DATA_JSONL_BYTES, MAX_DATA_JSONL_LINE_BYTES)
 }
 
 // --- archive plumbing ------------------------------------------------------
@@ -2151,7 +2205,9 @@ fn apply_secrets_bundle(
             ctx.warnings.push(format!("secret {key}: source is not in this archive — skipped"));
             continue;
         };
-        store.set(&crate::secrets::source_secret_key(source_id, &field), &value);
+        store
+            .try_set(&crate::secrets::source_secret_key(source_id, &field), &value)
+            .map_err(|e| format!("failed to store imported secret ({key}): {e}"))?;
         report.secrets_imported += 1;
     }
     Ok(())
@@ -2213,7 +2269,7 @@ fn import_data(
 ) -> Result<(), String> {
     {
         let entry = zip.by_name("data.jsonl").map_err(|_| "archive has no data.jsonl".to_string())?;
-        entry_within_caps(entry.size(), entry.compressed_size(), MAX_DATA_BYTES, "data.jsonl")?;
+        entry_within_caps(entry.size(), entry.compressed_size(), MAX_DATA_JSONL_BYTES, "data.jsonl")?;
     }
     if opts.mode == ImportMode::Replace && ctx.write {
         clear_data(conn)?;
@@ -2342,10 +2398,101 @@ fn record_import_event(conn: &Connection, report: &ImportReport) {
     );
 }
 
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_remap_path(path: &Path) -> PathBuf {
+    let lex = normalize_path_lexical(path);
+    if let Ok(canon) = std::fs::canonicalize(&lex) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    lex
+}
+
+fn parse_allowed_folder_roots() -> Option<Vec<PathBuf>> {
+    let raw = std::env::var("ANCHOR_ALLOWED_FOLDER_ROOTS").ok()?;
+    let roots: Vec<PathBuf> = std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if roots.is_empty() {
+        None
+    } else {
+        Some(roots)
+    }
+}
+
+/// R51.16: enforce `ANCHOR_ALLOWED_FOLDER_ROOTS` and deny `/data` by default
+/// in Team edition on folder remap targets during backup import.
+fn validate_remap_path_with(raw: &str, allowed_roots: Option<&[PathBuf]>, is_team: bool) -> Result<(), String> {
+    if allowed_roots.is_none() && !is_team {
+        return Ok(());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("remap path must not be empty".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err(format!("remap path '{raw}' must be an absolute path"));
+    }
+    let resolved = resolve_remap_path(p);
+    if let Some(roots) = allowed_roots {
+        let allowed = roots.iter().any(|root| resolved.starts_with(resolve_remap_path(root)));
+        if !allowed {
+            return Err(format!("remap path '{raw}' is outside ANCHOR_ALLOWED_FOLDER_ROOTS"));
+        }
+        return Ok(());
+    }
+    let team_data = resolve_remap_path(Path::new("/data"));
+    if resolved.starts_with(Path::new("/data")) || resolved.starts_with(&team_data) {
+        return Err(format!("remap path '{raw}' is denied in Team edition (/data is restricted)"));
+    }
+    Ok(())
+}
+
+fn validate_remap_paths(remap: &BTreeMap<String, String>) -> Result<(), String> {
+    if remap.is_empty() {
+        return Ok(());
+    }
+    let allowed_roots = parse_allowed_folder_roots();
+    let is_team = std::env::var("ANCHOR_EDITION").as_deref() == Ok(crate::license::TEAM_EDITION);
+    for path in remap.values() {
+        validate_remap_path_with(path, allowed_roots.as_deref(), is_team)?;
+    }
+    Ok(())
+}
+
 /// Import an archive (merge or replace). Returns the dry-run report too, so the
 /// same call powers "show me what would happen" and the real import.
 pub fn import_archive(data_dir: &Path, archive_path: &Path, opts: &ImportOptions) -> Result<ImportReport, String> {
     opts.validate()?;
+    validate_remap_paths(&opts.remap)?;
     let db_path = crate::db::resolve_db_path(&data_dir.to_string_lossy());
     let conn = crate::db::init_db(&db_path).map_err(|e| e.to_string())?;
     let _ = crate::db::backfill_uids(&conn);
@@ -2395,8 +2542,15 @@ use crate::health::AppState;
 
 pub async fn export_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(opts): Json<ExportOptions>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    if !crate::read_gate::caller_is_ui(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "backup export is only available from the AnchorCore UI"})),
+        ));
+    }
     if let Err(msg) = opts.validate() {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": msg}))));
     }
@@ -2466,28 +2620,51 @@ async fn parse_options_field(field: axum::extract::multipart::Field<'_>) -> Resu
     serde_json::from_str(&text).map_err(|e| bad_request(format!("options: {e}")))
 }
 
-async fn save_upload(data_dir: &Path, mut field: axum::extract::multipart::Field<'_>) -> Result<PathBuf, (StatusCode, Json<Value>)> {
+/// R51.16: RAII guard that removes a temporary upload file on drop so aborted
+/// or failed multipart imports never leave orphan archives on disk.
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn save_upload(data_dir: &Path, mut field: axum::extract::multipart::Field<'_>) -> Result<TempFileGuard, (StatusCode, Json<Value>)> {
     let path = data_dir
         .join(EXPORT_DIR)
         .join(format!("import-{:08x}{}", rand::random::<u32>(), ARCHIVE_SUFFIX));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(internal_error)?;
     }
-    let mut file = tokio::fs::File::create(&path).await.map_err(internal_error)?;
+    let guard = TempFileGuard(path);
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(guard.path()).await.map_err(internal_error)?;
     while let Some(chunk) = field.chunk().await.map_err(bad_request)? {
         file.write_all(&chunk).await.map_err(internal_error)?;
     }
     file.flush().await.map_err(internal_error)?;
-    Ok(path)
+    Ok(guard)
 }
 
 /// Read `options` (JSON, optional) and `file` (the archive) out of the request.
 async fn collect_import_parts(
     data_dir: &Path,
     mut multipart: Multipart,
-) -> Result<(ImportOptions, Option<PathBuf>), (StatusCode, Json<Value>)> {
+) -> Result<(ImportOptions, Option<TempFileGuard>), (StatusCode, Json<Value>)> {
     let mut opts = ImportOptions::default();
-    let mut archive: Option<PathBuf> = None;
+    let mut archive: Option<TempFileGuard> = None;
     while let Some(field) = multipart.next_field().await.map_err(bad_request)? {
         match field.name() {
             Some("options") => opts = parse_options_field(field).await?,
@@ -2507,13 +2684,13 @@ pub async fn import_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = PathBuf::from(&state.data_dir);
     let (opts, archive) = collect_import_parts(&data_dir, multipart).await?;
-    let Some(archive_path) = archive else {
+    let Some(archive_guard) = archive else {
         return Err(bad_request("multipart field `file` is required"));
     };
     let data_dir_clone = data_dir.clone();
-    let path_for_task = archive_path.clone();
+    let path_for_task = archive_guard.path().to_path_buf();
     let result = tokio::task::spawn_blocking(move || import_archive(&data_dir_clone, &path_for_task, &opts)).await;
-    let _ = std::fs::remove_file(&archive_path);
+    drop(archive_guard);
     let report = match result {
         Ok(Ok(report)) => report,
         Ok(Err(msg)) => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": msg})))),
@@ -2522,6 +2699,7 @@ pub async fn import_handler(
     let job_ids = if report.dry_run {
         Vec::new()
     } else {
+        state.settings.invalidate_all();
         enqueue_reembed(&state, &report.reembed_source_ids)
     };
     let mut value = serde_json::to_value(&report).map_err(internal_error)?;
@@ -3428,5 +3606,66 @@ mod tests {
         assert_eq!(report.remap_applied.len(), 1);
         let cfg: String = one(&db(dst.path()), "SELECT config FROM sources");
         assert!(cfg.contains("D:\\\\Docs\\\\payments"), "{cfg}");
+    }
+
+    #[test]
+    fn import_stream_enforces_line_and_total_byte_caps() {
+        let dir = tempdir().unwrap();
+        let conn = db(dir.path());
+        let mut ctx = ImportCtx::new(&conn, false, BTreeMap::new());
+        let mut counts = BTreeMap::new();
+        let long_line = format!("{{\"type\":\"ops_jobs\",\"pad\":\"{}\"}}\n", "x".repeat(200));
+        let err = import_stream_with_limits(long_line.as_bytes(), &mut ctx, &mut counts, 10_000, 64).unwrap_err();
+        assert!(err.contains("line exceeds 64 byte limit"), "{err}");
+
+        let two_lines = "{\"type\":\"ops_jobs\"}\n{\"type\":\"ops_jobs\"}\n";
+        let err = import_stream_with_limits(two_lines.as_bytes(), &mut ctx, &mut counts, 25, 1024).unwrap_err();
+        assert!(err.contains("exceeds 25 byte limit"), "{err}");
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_on_drop() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("upload.anchorcore-backup");
+        std::fs::write(&path, b"partial").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempFileGuard(path.clone());
+            assert!(path.exists());
+        }
+        assert!(!path.exists(), "TempFileGuard must delete temp file on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_archive_created_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = EnvGuard::file_only();
+        let dir = tempdir().unwrap();
+        seed(dir.path());
+        let res = export_to_file(dir.path(), &ExportOptions::default()).unwrap();
+        let mode = std::fs::metadata(&res.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "export archive mode {mode:o}");
+    }
+
+    #[test]
+    fn remap_path_validation_enforces_roots_and_team_data_denial() {
+        let root = tempdir().unwrap();
+        let allowed_child = root.path().join("docs");
+        let roots = vec![root.path().to_path_buf()];
+        // Unrestricted personal mode allows arbitrary remap strings.
+        assert!(validate_remap_path_with("/data/secret", None, false).is_ok());
+        // Team edition denies /data by default.
+        let err = validate_remap_path_with("/data", None, true).unwrap_err();
+        assert!(err.contains("/data"), "{err}");
+        let err = validate_remap_path_with("/data/sub", None, true).unwrap_err();
+        assert!(err.contains("/data"), "{err}");
+        assert!(validate_remap_path_with(allowed_child.to_str().unwrap(), None, true).is_ok());
+        // ANCHOR_ALLOWED_FOLDER_ROOTS restricts remap targets to listed roots.
+        assert!(validate_remap_path_with(allowed_child.to_str().unwrap(), Some(&roots), false).is_ok());
+        let err = validate_remap_path_with("/etc/passwd", Some(&roots), false).unwrap_err();
+        assert!(err.contains("ANCHOR_ALLOWED_FOLDER_ROOTS"), "{err}");
+        let traversal = format!("{}/../etc", root.path().display());
+        assert!(validate_remap_path_with(&traversal, Some(&roots), false).is_err());
     }
 }

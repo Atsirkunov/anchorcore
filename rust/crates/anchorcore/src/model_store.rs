@@ -135,9 +135,22 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// The file at `path` is exactly the pinned upstream file.
-fn verified(path: &Path, file: &ModelFile) -> bool {
+fn verified_fields(path: &Path, bytes: u64, sha: &str) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
-    meta.len() == file.bytes && sha256_file(path).map(|h| h == file.sha256).unwrap_or(false)
+    meta.len() == bytes && sha256_file(path).map(|h| h == sha).unwrap_or(false)
+}
+
+#[cfg(test)]
+fn verified(path: &Path, file: &ModelFile) -> bool {
+    verified_fields(path, file.bytes, file.sha256)
+}
+
+/// R51.11: offload the 547 MB SHA-256 read/hash to a blocking worker thread.
+async fn verified_async(path: PathBuf, file: &ModelFile) -> bool {
+    let (bytes, sha) = (file.bytes, file.sha256.to_string());
+    tokio::task::spawn_blocking(move || verified_fields(&path, bytes, &sha))
+        .await
+        .unwrap_or(false)
 }
 
 /// Download `file` into `dir`, resuming a `.part` left by an earlier run.
@@ -177,7 +190,7 @@ async fn download(dir: &Path, file: &ModelFile, done_before: u64) -> Result<(), 
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
-    if !verified(&part, file) {
+    if !verified_async(part.clone(), file).await {
         let _ = std::fs::remove_file(&part);
         return Err(format!("{}: size or SHA-256 mismatch — removed, download again", file.name));
     }
@@ -192,7 +205,7 @@ async fn fetch_files(dir: &Path, allow_network: bool) -> Result<(), String> {
         let path = dir.join(file.name);
         let skip = file.name == WEIGHTS_F32 && dir.join(WEIGHTS_F16).is_file() && !path.exists();
         set_progress(|p| p.file = Some(file.name.to_string()));
-        if skip || verified(&path, file) {
+        if skip || verified_async(path.clone(), file).await {
             done += file.bytes;
             set_progress(|p| p.done_bytes = done);
             continue;

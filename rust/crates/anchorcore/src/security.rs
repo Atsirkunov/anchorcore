@@ -51,17 +51,35 @@ fn url_authority(url: &str) -> &str {
     after_scheme.split('/').next().unwrap_or(after_scheme)
 }
 
-/// Loopback plus `ANCHOR_CORS_ORIGINS`, read from the environment once.
+/// Loopback (bound to the listening port when known) plus `ANCHOR_CORS_ORIGINS`.
 struct AllowList {
     hosts: HashSet<String>,
     origins: Vec<String>,
 }
 
 impl AllowList {
-    fn from_env_value(env_val: Option<&str>) -> Self {
+    fn from_env_value(env_val: Option<&str>, port: Option<u16>) -> Self {
         let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].iter().map(|h| h.to_string()).collect();
-        let mut origins: Vec<String> =
-            ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().map(|o| o.to_string()).collect();
+        let mut origins: Vec<String> = match port {
+            Some(80) => vec![
+                "http://localhost".into(),
+                "http://127.0.0.1".into(),
+                "http://[::1]".into(),
+                "http://localhost:80".into(),
+                "http://127.0.0.1:80".into(),
+                "http://[::1]:80".into(),
+            ],
+            Some(p) => vec![
+                format!("http://localhost:{p}"),
+                format!("http://127.0.0.1:{p}"),
+                format!("http://[::1]:{p}"),
+            ],
+            None => vec![
+                "http://localhost".into(),
+                "http://127.0.0.1".into(),
+                "http://[::1]".into(),
+            ],
+        };
         for part in env_val.unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()) {
             hosts.insert(authority_host(url_authority(part)));
             origins.push(part.trim_end_matches('/').to_string());
@@ -73,21 +91,29 @@ impl AllowList {
         host.is_empty() || self.hosts.contains(&authority_host(host))
     }
 
+    /// R51.2: exact origin match (no port wildcarding), after trimming trailing `/`.
     fn origin_allowed(&self, origin: &str) -> bool {
         let origin = origin.trim().trim_end_matches('/');
-        origin.is_empty()
-            || self.origins.iter().any(|prefix| {
-                origin
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
-            })
+        origin.is_empty() || self.origins.iter().any(|allowed| origin.eq_ignore_ascii_case(allowed))
     }
 }
 
+static LISTEN_PORT: OnceLock<u16> = OnceLock::new();
 static ALLOW_LIST: OnceLock<AllowList> = OnceLock::new();
 
+/// R51.2: bind loopback origins to the server's actual listening port.
+/// Call right after the TCP listener binds, before serving requests.
+pub fn set_listen_port(port: u16) {
+    let _ = LISTEN_PORT.set(port);
+}
+
 fn allow_list() -> &'static AllowList {
-    ALLOW_LIST.get_or_init(|| AllowList::from_env_value(std::env::var("ANCHOR_CORS_ORIGINS").ok().as_deref()))
+    ALLOW_LIST.get_or_init(|| {
+        AllowList::from_env_value(
+            std::env::var("ANCHOR_CORS_ORIGINS").ok().as_deref(),
+            LISTEN_PORT.get().copied(),
+        )
+    })
 }
 
 /// A missing Host is allowed (non-browser clients: curl, tests).
@@ -211,25 +237,38 @@ mod tests {
     }
 
     #[test]
-    fn origin_allowed() {
-        assert!(is_origin_allowed("http://localhost:8123"));
-        assert!(is_origin_allowed("http://127.0.0.1:8123"));
-        assert!(is_origin_allowed("http://localhost"));
-        assert!(is_origin_allowed("http://[::1]:8123"));
-        assert!(!is_origin_allowed("https://evil.com"));
-        assert!(!is_origin_allowed("http://evil.com"));
-        assert!(!is_origin_allowed("http://localhost.evil.com"));
-        assert!(is_origin_allowed("")); // missing
+    fn origin_allowed_port_bound() {
+        let list = AllowList::from_env_value(None, Some(8000));
+        assert!(list.origin_allowed("http://localhost:8000"));
+        assert!(list.origin_allowed("http://127.0.0.1:8000"));
+        assert!(list.origin_allowed("http://[::1]:8000"));
+        assert!(list.origin_allowed("http://localhost:8000/"));
+        assert!(list.origin_allowed("")); // missing
+        // R51.2: cross-port loopback origins are refused.
+        assert!(!list.origin_allowed("http://localhost:9999"));
+        assert!(!list.origin_allowed("http://127.0.0.1:9999"));
+        assert!(!list.origin_allowed("http://[::1]:9999"));
+        assert!(!list.origin_allowed("http://localhost"));
+        assert!(!list.origin_allowed("https://evil.com"));
+        assert!(!list.origin_allowed("http://evil.com"));
+        assert!(!list.origin_allowed("http://localhost.evil.com"));
     }
 
     #[test]
     fn origin_allowlist_env() {
-        let list = AllowList::from_env_value(Some("https://app.example.com/, http://localhost:3000, [fd00::5]:9000"));
-        assert!(list.origin_allowed("https://app.example.com"));
-        assert!(list.origin_allowed("https://app.example.com:443"));
-        assert!(!list.origin_allowed("https://app.example.com.evil.net"));
-        assert!(list.host_allowed("app.example.com"));
-        assert!(list.host_allowed("APP.example.com:8443"));
+        let list = AllowList::from_env_value(
+            Some("https://app.example/, http://localhost:3000, [fd00::5]:9000"),
+            Some(8000),
+        );
+        assert!(list.origin_allowed("https://app.example"));
+        assert!(list.origin_allowed("http://localhost:3000"));
+        assert!(list.origin_allowed("http://localhost:8000"));
+        // R51.2: no port wildcarding on ANCHOR_CORS_ORIGINS entries either.
+        assert!(!list.origin_allowed("https://app.example:8443"));
+        assert!(!list.origin_allowed("https://app.example.evil.net"));
+        assert!(!list.origin_allowed("http://localhost:9999"));
+        assert!(list.host_allowed("app.example"));
+        assert!(list.host_allowed("APP.example:8443"));
         assert!(list.host_allowed("[fd00::5]:8000"));
         assert!(!list.host_allowed("example.com"));
         assert!(list.host_allowed("localhost:3000"));

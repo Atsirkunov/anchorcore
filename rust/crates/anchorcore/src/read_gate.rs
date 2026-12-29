@@ -25,19 +25,46 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 pub type ApiError = (StatusCode, Json<Value>);
 
-/// The SPA identifies itself on every `api.ts request()` (R35.5). Agents
-/// (MCP, skill, curl) send no such header and stay gated. The value match is
-/// exact but case-insensitive; anything else (absent included) is an agent.
+/// The SPA identifies itself on every `api.ts send()` (R35.5) and proves it
+/// loaded the served shell with the per-boot capability token (R51.2). Agents
+/// (MCP, skill, curl) send no such headers and stay gated.
 pub const UI_CLIENT_HEADER: &str = "x-anchor-client";
 pub const UI_CLIENT_VALUE: &str = "ui";
+pub const UI_TOKEN_HEADER: &str = "x-anchor-ui-token";
+
+static UI_CAPABILITY_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// R51.2: per-boot 32-byte random hex token injected into served `index.html`.
+pub fn ui_capability_token() -> &'static str {
+    UI_CAPABILITY_TOKEN.get_or_init(|| {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    })
+}
+
+/// Headers identifying the real UI caller (for unit tests).
+pub fn ui_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(UI_CLIENT_HEADER, UI_CLIENT_VALUE.parse().unwrap());
+    h.insert(UI_TOKEN_HEADER, ui_capability_token().parse().unwrap());
+    h
+}
 
 pub fn caller_is_ui(headers: &HeaderMap) -> bool {
-    headers
+    let client_ok = headers
         .get(UI_CLIENT_HEADER)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(UI_CLIENT_VALUE.as_bytes()))
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(UI_CLIENT_VALUE.as_bytes()));
+    let token_ok = headers
+        .get(UI_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::common::ct_eq(v, ui_capability_token()));
+    client_ok && token_ok
 }
 
 /// Why a read was refused. `Gated` carries the label for the audit event,
@@ -133,17 +160,25 @@ mod tests {
     }
 
     #[test]
-    fn ui_header_match_is_exact_and_case_insensitive() {
-        let mut ui = HeaderMap::new();
-        ui.insert(UI_CLIENT_HEADER, "ui".parse().unwrap());
-        assert!(caller_is_ui(&ui));
+    fn ui_header_requires_client_and_capability_token() {
+        assert!(caller_is_ui(&ui_headers()));
         let mut shout = HeaderMap::new();
         shout.insert(UI_CLIENT_HEADER, "UI".parse().unwrap());
-        assert!(caller_is_ui(&shout), "value case folds");
+        shout.insert(UI_TOKEN_HEADER, ui_capability_token().parse().unwrap());
+        assert!(caller_is_ui(&shout), "client value case folds");
+        // R51.2: spoofed X-Anchor-Client: ui without or with wrong token is rejected.
+        let mut no_tok = HeaderMap::new();
+        no_tok.insert(UI_CLIENT_HEADER, "ui".parse().unwrap());
+        assert!(!caller_is_ui(&no_tok), "missing token must not pass");
+        let mut wrong_tok = HeaderMap::new();
+        wrong_tok.insert(UI_CLIENT_HEADER, "ui".parse().unwrap());
+        wrong_tok.insert(UI_TOKEN_HEADER, "deadbeef".parse().unwrap());
+        assert!(!caller_is_ui(&wrong_tok), "wrong token must not pass");
         let mut agent = HeaderMap::new();
         agent.insert(UI_CLIENT_HEADER, "agent".parse().unwrap());
+        agent.insert(UI_TOKEN_HEADER, ui_capability_token().parse().unwrap());
         assert!(!caller_is_ui(&agent));
-        assert!(!caller_is_ui(&HeaderMap::new()), "absent header is an agent");
+        assert!(!caller_is_ui(&HeaderMap::new()), "absent headers are an agent");
     }
 
     #[test]

@@ -138,16 +138,31 @@ export const createFirstAccount = (email: string, password: string) => authForm(
 /** Tokens are stateless on the server: signing out forgets this browser's copy. */
 export const signOut = () => setAuthToken(null);
 
-/** Every call to the app goes through here: the UI client header (R35.5),
- *  the Bearer token when signed in (R50.3), the CSRF token on mutations
- *  (R7.1, refreshed once when stale) and the timeout. A 401 drops the token. */
+// R51.2: per-boot UI capability token injected into index.html <head>.
+let uiToken: string | null | undefined;
+function getUiToken(): string | null {
+  if (uiToken === undefined) {
+    uiToken =
+      typeof document !== "undefined"
+        ? document.querySelector('meta[name="anchor-ui-token"]')?.getAttribute("content") ?? null
+        : null;
+  }
+  return uiToken;
+}
+
+/** Every call to the app goes through here: the UI client header + per-boot
+ *  capability token (R35.5, R51.2), the Bearer token when signed in (R50.3),
+ *  the CSRF token on mutations (R7.1, refreshed once when stale) and the
+ *  timeout. A 401 drops the token. */
 async function send(path: string, init: RequestInit = {}, timeoutMs: number | null = REQUEST_TIMEOUT_MS): Promise<Response> {
   const mutating = MUTATING.has((init.method ?? "GET").toUpperCase()) && path !== "/csrf";
   const attempt = async () => {
     const token = mutating ? await getCsrfToken() : null;
     const bearer = getAuthToken();
+    const uiCap = getUiToken();
     const headers: Record<string, string> = {
       "X-Anchor-Client": "ui",
+      ...(uiCap ? { "X-Anchor-UI-Token": uiCap } : {}),
       ...(init.headers as Record<string, string> | undefined),
       ...(token ? { "X-CSRF-Token": token } : {}),
       ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
@@ -313,6 +328,12 @@ export const api = {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ is_glossary: isGlossary }),
+    }),
+  setItemSensitive: (itemId: number, sensitiveOverride: boolean | null) =>
+    request<{ id: number; sensitive_override: boolean | null; effective_sensitive?: boolean }>(`/items/${itemId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sensitive_override: sensitiveOverride }),
     }),
 
   ask: (question: string, history: AskTurn[] = [], projectId?: number, signal?: AbortSignal, publicOnly = false) =>

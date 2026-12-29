@@ -62,6 +62,30 @@ export function SkillChannel() {
     }
   }
 
+  async function download() {
+    setBusy(true);
+    setNote(null);
+    try {
+      const text = await api.fetchSkill(SKILL);
+      const url = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "ask-docs-SKILL.md";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      try {
+        a.click();
+      } finally {
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (e) {
+      setNote(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div style={styles.note}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>REST skill (ask-docs)</div>
@@ -87,9 +111,9 @@ export function SkillChannel() {
           <button style={{ ...styles.button, ...styles.secondary }} onClick={copy}>
             {copied ? "Copied!" : "Copy skill"}
           </button>
-          <a href={api.skillUrl(SKILL)} download="ask-docs-SKILL.md" style={{ fontSize: 13, color: theme.accentAlt }}>
+          <button type="button" style={{ ...styles.button, ...styles.secondary }} disabled={busy} onClick={download}>
             Download SKILL.md
-          </a>
+          </button>
         </div>
       )}
       {confirming && target && client && (

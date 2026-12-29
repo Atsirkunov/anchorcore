@@ -37,6 +37,64 @@ mkdir -p "$ROOT/dist/AnchorCore.app/Contents/MacOS"
 mkdir -p "$ROOT/dist/AnchorCore.app/Contents/Resources"
 cp "$ROOT/rust/target/release/anchorcore" "$ROOT/dist/AnchorCore.app/Contents/MacOS/AnchorCore"
 chmod +x "$ROOT/dist/AnchorCore.app/Contents/MacOS/AnchorCore"
+
+# R51.19: generate AppIcon.icns (Stone & Sage mark matching frontend/public/favicon.svg)
+# and bundle it into Contents/Resources/ so Finder/Dock show the AnchorCore icon.
+ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/anchorcore-icon.XXXXXX")"
+python3 - "$ICON_TMP/icon_512.png" <<'PY'
+import math, struct, sys, zlib
+N = 512
+S = N / 64.0
+TAUPE, PINE, CLEAR = (0x9A, 0x8B, 0x7A, 0xFF), (0x4A, 0x5A, 0x52, 0xFF), bytes((0, 0, 0, 0))
+def sdf(px, py, x0, y0, w, h, r):
+    dx = abs(px - (x0 + w * 0.5)) - (w * 0.5 - r)
+    dy = abs(py - (y0 + h * 0.5)) - (h * 0.5 - r)
+    return math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0) - r
+def blend(dst, src, a):
+    if a <= 0.0: return dst
+    if a >= 1.0: return bytes(src)
+    ia = 1.0 - a
+    return bytes(int(src[i] * a + dst[i] * ia + 0.5) for i in range(4))
+rows = bytearray()
+shapes = ((16, 12, 10, 40, 3, PINE), (32, 17, 16, 6, 3, TAUPE), (32, 29, 12, 6, 3, TAUPE), (32, 41, 16, 6, 3, TAUPE))
+for y in range(N):
+    rows.append(0)
+    py = (y + 0.5) / S
+    for x in range(N):
+        px = (x + 0.5) / S
+        d0 = sdf(px, py, 2, 2, 60, 60, 14)
+        if d0 > 2.2:
+            rows.extend(CLEAR)
+            continue
+        a0 = max(0.0, min(1.0, 0.5 - d0 * S))
+        c = bytes((0xF2, 0xF0, 0xEB, int(255 * a0 + 0.5))) if a0 > 0.0 else CLEAR
+        for rx, ry, rw, rh, rr, col in shapes:
+            a = max(0.0, min(1.0, 0.5 - sdf(px, py, rx, ry, rw, rh, rr) * S))
+            if a > 0.0:
+                c = blend(c, col, a)
+        a_s = max(0.0, min(1.0, 0.5 - (abs(d0) - 2.0) * S))
+        if a_s > 0.0:
+            c = blend(c, TAUPE, a_s)
+        rows.extend(c)
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+ihdr = struct.pack(">IIBBBBB", N, N, 8, 6, 0, 0, 0)
+with open(sys.argv[1], "wb") as f:
+    f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+PY
+ICONSET="$ICON_TMP/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for SZ in 16 32 128 256 512; do
+  sips -s format png -z "$SZ" "$SZ" "$ICON_TMP/icon_512.png" --out "$ICONSET/icon_${SZ}x${SZ}.png" >/dev/null
+  SZ2=$((SZ * 2))
+  sips -s format png -z "$SZ2" "$SZ2" "$ICON_TMP/icon_512.png" --out "$ICONSET/icon_${SZ}x${SZ}@2x.png" >/dev/null
+done
+if ! iconutil -c icns "$ICONSET" -o "$ROOT/dist/AnchorCore.app/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+  sips -s format icns "$ICON_TMP/icon_512.png" --out "$ROOT/dist/AnchorCore.app/Contents/Resources/AppIcon.icns" >/dev/null
+fi
+rm -rf "$ICON_TMP"
+[ -s "$ROOT/dist/AnchorCore.app/Contents/Resources/AppIcon.icns" ] || { echo "FAULT: AppIcon.icns was not generated" >&2; exit 1; }
+
 # R20.8: `anchorcore mcp` is a mode of the same binary — nothing else to bundle.
 cat > "$ROOT/dist/AnchorCore.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

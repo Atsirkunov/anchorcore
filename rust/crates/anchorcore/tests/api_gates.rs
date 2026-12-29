@@ -45,7 +45,7 @@ async fn source_label_plumbed_through_api() {
     assert_eq!(legacy_update.status(), StatusCode::BAD_REQUEST, "pii relabel must 400");
 
     let updated: Value = srv
-        .put(&format!("/sources/{sid}"), &json!({"label": "public"}))
+        .put_ui(&format!("/sources/{sid}"), &json!({"label": "public"}))
         .await
         .json()
         .await
@@ -253,7 +253,7 @@ async fn sensitive_override_roundtrip() {
     let fetched: Value = srv.get_ui(&format!("/items/{item_id}")).await.json().await.expect("item");
     assert_eq!(fetched["sensitive_override"], true, "{fetched}");
 
-    let cleared = srv.patch(&format!("/items/{item_id}"), &json!({"sensitive_override": Value::Null})).await;
+    let cleared = srv.patch_ui(&format!("/items/{item_id}"), &json!({"sensitive_override": Value::Null})).await;
     assert_eq!(cleared.status(), StatusCode::OK);
     assert!(cleared.json::<Value>().await.expect("clear")["sensitive_override"].is_null());
 

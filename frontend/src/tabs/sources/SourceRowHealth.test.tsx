@@ -31,14 +31,14 @@ function mkJob(kind: Job["kind"], status: Job["status"]): Job {
   return { id: 1, source_id: 7, kind, status, total: 0, processed: 0, result: {}, error: null, created_at: "2026-11-10 10:00:00", started_at: null, finished_at: null };
 }
 
-async function renderRow(source: Source, jobs: Job[] = []) {
+async function renderRow(source: Source, jobs: Job[] = [], config: Record<string, string> = { path: "/tmp/docs" }) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
     root!.render(
       <QueryClientProvider client={new QueryClient()}>
-        <SourceRow source={source} config={{ path: "/tmp/docs" }} jobs={jobs} onChanged={() => {}} />
+        <SourceRow source={source} config={config} jobs={jobs} onChanged={() => {}} />
       </QueryClientProvider>,
     );
   });
@@ -104,5 +104,46 @@ describe("Library row (R50.39)", () => {
     expect(del).toBeTruthy();
     expect(sync).toBeTruthy();
     expect(del!.parentElement).not.toBe(sync!.parentElement);
+  });
+});
+
+describe("SourceRow configSummary (R51.6)", () => {
+  it("formats linear sources without falling back to Jira", async () => {
+    vi.spyOn(api, "listItems").mockResolvedValue({ items: [], total: 2 });
+    const withTeam = await renderRow(mkSource({ connector: "linear", name: "Eng Linear" }), [], { team: "ENG,PM" });
+    expect(withTeam.textContent).toContain("Linear: ENG,PM");
+    expect(withTeam.textContent).not.toContain("Jira source");
+
+    await act(async () => {
+      root!.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+
+    const empty = await renderRow(mkSource({ connector: "linear", name: "Eng Linear" }), [], {});
+    expect(empty.textContent).toContain("Linear source");
+    expect(empty.textContent).not.toContain("Jira source");
+  });
+
+  it("formats miro sources without falling back to Jira", async () => {
+    vi.spyOn(api, "listItems").mockResolvedValue({ items: [], total: 4 });
+    const withBoards = await renderRow(mkSource({ connector: "miro", name: "Product Boards" }), [], {
+      boards: "uXjV1,uXjV2",
+      team_id: "t42",
+    });
+    expect(withBoards.textContent).toContain("Miro: boards: uXjV1,uXjV2 · team: t42");
+    expect(withBoards.textContent).not.toContain("Jira source");
+
+    await act(async () => {
+      root!.unmount();
+    });
+    container?.remove();
+    root = null;
+    container = null;
+
+    const empty = await renderRow(mkSource({ connector: "miro", name: "Product Boards" }), [], {});
+    expect(empty.textContent).toContain("Miro source");
+    expect(empty.textContent).not.toContain("Jira source");
   });
 });

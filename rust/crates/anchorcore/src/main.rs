@@ -181,6 +181,7 @@ mod logging_tests {
         let mut w = RotatingLogWriter::new(path.clone());
         w.write_all(b"hello\n").unwrap();
         w.write_all(b"world\n").unwrap();
+        w.flush().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld\n");
     }
 }
@@ -322,32 +323,87 @@ fn ensure_log_file(data_dir: &std::path::Path) {
 
 /// R28.3: size-rotating log file — `anchorcore.log` (+ `.1`..`.3` backups),
 /// 10 MB per file, mirroring the Python `RotatingFileHandler`.
+/// R51.11: non-blocking bounded channel to a dedicated writer thread so log
+/// lines never block Tokio worker threads on synchronous file I/O.
 const LOG_MAX_BYTES: u64 = 10_000_000;
 const LOG_BACKUPS: usize = 3;
+const LOG_CHANNEL_CAP: usize = 4096;
 
+enum LogMsg {
+    Bytes(Vec<u8>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+#[derive(Clone)]
 struct RotatingLogWriter {
-    path: PathBuf,
+    tx: std::sync::mpsc::SyncSender<LogMsg>,
 }
 
 impl RotatingLogWriter {
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAP);
+        let _ = std::thread::Builder::new()
+            .name("anchor-log-writer".into())
+            .spawn(move || log_writer_loop(path, rx));
+        Self { tx }
+    }
+}
+
+fn write_log_chunk(path: &std::path::Path, file: &mut Option<std::fs::File>, written: &mut u64, buf: &[u8]) {
+    if *written >= LOG_MAX_BYTES {
+        *file = None;
+        rotate_log(path, LOG_MAX_BYTES, LOG_BACKUPS);
+        *written = 0;
+    }
+    if file.is_none() {
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            *written = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if *written >= LOG_MAX_BYTES {
+                drop(f);
+                rotate_log(path, LOG_MAX_BYTES, LOG_BACKUPS);
+                *written = 0;
+                *file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+            } else {
+                *file = Some(f);
+            }
+        }
+    }
+    if let Some(f) = file.as_mut() {
+        if std::io::Write::write_all(f, buf).is_ok() {
+            *written += buf.len() as u64;
+        } else {
+            *file = None;
+        }
+    }
+}
+
+fn log_writer_loop(path: PathBuf, rx: std::sync::mpsc::Receiver<LogMsg>) {
+    let mut file: Option<std::fs::File> = None;
+    let mut written: u64 = 0;
+    for msg in rx {
+        match msg {
+            LogMsg::Bytes(buf) => write_log_chunk(&path, &mut file, &mut written, &buf),
+            LogMsg::Flush(ack) => {
+                if let Some(f) = file.as_mut() {
+                    let _ = std::io::Write::flush(f);
+                }
+                let _ = ack.send(());
+            }
+        }
     }
 }
 
 impl std::io::Write for RotatingLogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
-        // rotate before writing the line that would cross the cap
-        if f.metadata().map(|m| m.len() >= LOG_MAX_BYTES).unwrap_or(false) {
-            drop(f);
-            rotate_log(&self.path, LOG_MAX_BYTES, LOG_BACKUPS);
-            f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
-        }
-        std::io::Write::write_all(&mut f, buf)?;
+        // Non-blocking: drop on full queue rather than stalling an async worker.
+        let _ = self.tx.try_send(LogMsg::Bytes(buf.to_vec()));
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
         Ok(())
     }
 }
@@ -377,9 +433,10 @@ fn init_logging(data_dir: &std::path::Path) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
     let log_path = data_dir.join("anchorcore.log");
+    let log_writer = RotatingLogWriter::new(log_path);
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
-        .with_writer(move || RotatingLogWriter::new(log_path.clone()));
+        .with_writer(move || log_writer.clone());
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(stdout_layer)
@@ -549,6 +606,9 @@ fn main() {
         build_runtime().block_on(mcp::run());
         return;
     }
+    // R51.19: attach to parent terminal on Windows release builds before clap
+    // parses so `--help`/`--version` and CLI errors print in PowerShell/cmd.
+    cli::attach_parent_console();
     // Parse first so `--help`/`--version` work (clap exits before logging;
     // the Team image license gate below logs to the file too).
     let args = Args::parse();
@@ -586,6 +646,39 @@ fn run_with_tray(rt: tokio::runtime::Runtime, args: Args) {
     }
 }
 
+fn enforce_auth_and_bind_gates(host: &str) {
+    // Refuse weak ANCHOR_AUTH_SECRET values (< 32 chars) at boot.
+    if let Err(msg) = auth::validate_auth_secret() {
+        tracing::error!("{}", msg);
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+    let auth_enabled = auth::auth_enabled();
+    if std::env::var("ANCHOR_EDITION").as_deref() == Ok(license::TEAM_EDITION) {
+        if let Err(msg) = team_auth_gate(true, host, auth_enabled) {
+            tracing::error!("{}", msg);
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    // Personal edition fails closed on LAN binds without auth; containers warn.
+    let lan_no_auth = std::env::var("ANCHOR_LAN_NO_AUTH").as_deref() == Ok("1");
+    let in_container = running_in_container();
+    if let Err(msg) = lan_bind_gate(host, auth_enabled, lan_no_auth, in_container) {
+        tracing::error!("{}", msg);
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+    if in_container && !auth_enabled && !lan_no_auth && !is_loopback_host(host) {
+        let msg = format!(
+            "binding {host} without ANCHOR_AUTH_SECRET inside a container (no login): LAN visibility is controlled by the host's port mapping — use -p 127.0.0.1:<port>:8000 to keep it local, or set ANCHOR_AUTH_SECRET"
+        );
+        tracing::warn!("{}", msg);
+        eprintln!("{msg}");
+    }
+}
+
 async fn serve(args: Args, tray_handoff: Option<TrayHandoff>) {
     let data_dir = resolve_data_dir(&args.data_dir);
     std::fs::create_dir_all(&data_dir).ok();
@@ -610,34 +703,7 @@ async fn serve(args: Args, tray_handoff: Option<TrayHandoff>) {
         };
         std::process::exit(code);
     }
-    // F-01: Team fails closed on LAN binds without auth (mirrors the license
-    // gate above; CLI export/import already exited — they serve nothing).
-    if std::env::var("ANCHOR_EDITION").as_deref() == Ok(license::TEAM_EDITION) {
-        if let Err(msg) = team_auth_gate(true, &resolve_host(&args.host), auth::auth_enabled()) {
-            tracing::error!("{}", msg);
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    } else {
-        // R43.8: personal edition fails closed on LAN binds without auth
-        // too (was F-01 team-only). Explicit opt-out for trusted LANs.
-        // R43.29: containers warn instead of refusing (see lan_bind_gate).
-        let lan_no_auth = std::env::var("ANCHOR_LAN_NO_AUTH").as_deref() == Ok("1");
-        let host = resolve_host(&args.host);
-        let auth_enabled = auth::auth_enabled();
-        if let Err(msg) = lan_bind_gate(&host, auth_enabled, lan_no_auth, running_in_container()) {
-            tracing::error!("{}", msg);
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-        if running_in_container() && !auth_enabled && !lan_no_auth && !is_loopback_host(&host) {
-            let msg = format!(
-                "binding {host} without ANCHOR_AUTH_SECRET inside a container (no login): LAN visibility is controlled by the host's port mapping — use -p 127.0.0.1:<port>:8000 to keep it local, or set ANCHOR_AUTH_SECRET"
-            );
-            tracing::warn!("{}", msg);
-            eprintln!("{msg}");
-        }
-    }
+    enforce_auth_and_bind_gates(&resolve_host(&args.host));
     install_panic_hook(&data_dir);
     ensure_log_file(&data_dir);
     let db_path = db::resolve_db_path(&data_dir.to_string_lossy());
@@ -665,6 +731,9 @@ async fn serve(args: Args, tray_handoff: Option<TrayHandoff>) {
             std::process::exit(1);
         }
     };
+    if let Ok(local) = std_listener.local_addr() {
+        security::set_listen_port(local.port());
+    }
     let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
     // R41.5: with a tray the main thread builds it (`run_with_tray`); without
     // one this only logs why it is off.

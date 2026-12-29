@@ -1,6 +1,6 @@
-//! R20.9 — connect the shipped `anchorcore mcp` stdio mode into local MCP
-//! clients (Claude Code, Claude Desktop, Cursor, opencode, Codex) from the
-//! UI / onboarding wizard.
+//! R20.9 + R51.19 — connect the shipped `anchorcore mcp` stdio mode into local
+//! MCP clients (Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf,
+//! VS Code, Zed, opencode, Codex) from the UI / onboarding wizard.
 //!
 //! Every write is behind an explicit button: config files are backed up and
 //! merged (never clobbered), CLI-managed clients are driven through their own
@@ -39,6 +39,38 @@ fn claude_desktop_path() -> Option<PathBuf> {
 
 fn cursor_path() -> Option<PathBuf> {
     Some(home_dir()?.join(".cursor").join("mcp.json"))
+}
+
+fn antigravity_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".gemini").join("antigravity").join("mcp_config.json"))
+}
+
+fn windsurf_path() -> Option<PathBuf> {
+    Some(home_dir()?.join(".codeium").join("windsurf").join("mcp_config.json"))
+}
+
+fn vscode_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var("APPDATA")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|a| PathBuf::from(a).join("Code").join("User").join("mcp.json"));
+    }
+    let home = home_dir()?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library").join("Application Support").join("Code").join("User").join("mcp.json"));
+    }
+    Some(home.join(".config").join("Code").join("User").join("mcp.json"))
+}
+
+fn zed_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var("APPDATA")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|a| PathBuf::from(a).join("Zed").join("settings.json"));
+    }
+    Some(home_dir()?.join(".config").join("zed").join("settings.json"))
 }
 
 fn opencode_path() -> Option<PathBuf> {
@@ -190,6 +222,69 @@ fn json_server_connected(path: &Path, exe: &str) -> bool {
         == Some(exe)
 }
 
+// --- VS Code: `servers.<name>` with `type: "stdio"` ---
+
+fn set_vscode_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut doc = read_json(path)?.unwrap_or_else(|| json!({}));
+    let obj = doc.as_object_mut().ok_or_else(|| format!("{}: top level is not a JSON object", path.display()))?;
+    let servers = obj.entry("servers").or_insert_with(|| json!({}));
+    let servers = servers.as_object_mut().ok_or_else(|| format!("{}: servers is not a JSON object", path.display()))?;
+    servers.insert("anchorcore".to_string(), json!({"type": "stdio", "command": exe, "args": args}));
+    write_json_with_backup(path, &doc)
+}
+
+fn remove_vscode_server(path: &Path) -> Result<bool, String> {
+    let Some(mut doc) = read_json(path)? else { return Ok(false) };
+    let removed = doc.get_mut("servers").and_then(|s| s.as_object_mut()).and_then(|s| s.remove("anchorcore")).is_some();
+    if removed {
+        write_json_with_backup(path, &doc)?;
+    }
+    Ok(removed)
+}
+
+fn vscode_server_connected(path: &Path, exe: &str) -> bool {
+    let Ok(Some(doc)) = read_json(path) else { return false };
+    doc.get("servers")
+        .and_then(|s| s.get("anchorcore"))
+        .and_then(|v| v.get("command"))
+        .and_then(|c| c.as_str())
+        == Some(exe)
+}
+
+// --- Zed: `context_servers.<name>` with `command: {path, args}` ---
+
+fn set_zed_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut doc = read_json(path)?.unwrap_or_else(|| json!({}));
+    let obj = doc.as_object_mut().ok_or_else(|| format!("{}: top level is not a JSON object", path.display()))?;
+    let servers = obj.entry("context_servers").or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| format!("{}: context_servers is not a JSON object", path.display()))?;
+    servers.insert("anchorcore".to_string(), json!({"command": {"path": exe, "args": args}}));
+    write_json_with_backup(path, &doc)
+}
+
+fn remove_zed_server(path: &Path) -> Result<bool, String> {
+    let Some(mut doc) = read_json(path)? else { return Ok(false) };
+    let removed = doc
+        .get_mut("context_servers")
+        .and_then(|s| s.as_object_mut())
+        .and_then(|s| s.remove("anchorcore"))
+        .is_some();
+    if removed {
+        write_json_with_backup(path, &doc)?;
+    }
+    Ok(removed)
+}
+
+fn zed_server_connected(path: &Path, exe: &str) -> bool {
+    let Ok(Some(doc)) = read_json(path) else { return false };
+    let Some(cmd) = doc.get("context_servers").and_then(|s| s.get("anchorcore")).and_then(|v| v.get("command")) else {
+        return false;
+    };
+    cmd.as_str() == Some(exe) || cmd.get("path").and_then(|p| p.as_str()) == Some(exe)
+}
+
 // --- opencode V2: `mcp.servers.<name>` with `type: local` + `command` array ---
 
 fn set_opencode_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<PathBuf>, String> {
@@ -295,13 +390,27 @@ fn remove_codex_section(path: &Path) -> Result<bool, String> {
 
 // --- client plumbing ---
 
-const CLIENT_IDS: [&str; 5] = ["claude-code", "claude-desktop", "cursor", "opencode", "codex"];
+const CLIENT_IDS: [&str; 9] = [
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "antigravity",
+    "windsurf",
+    "vscode",
+    "zed",
+    "opencode",
+    "codex",
+];
 
 fn client_spec(id: &str) -> Option<(&'static str, Option<&'static str>, Option<PathBuf>)> {
     match id {
         "claude-code" => Some(("Claude Code", Some("claude"), claude_code_path())),
         "claude-desktop" => Some(("Claude Desktop", None, claude_desktop_path())),
         "cursor" => Some(("Cursor", None, cursor_path())),
+        "antigravity" => Some(("Antigravity", None, antigravity_path())),
+        "windsurf" => Some(("Windsurf", None, windsurf_path())),
+        "vscode" => Some(("VS Code", None, vscode_path())),
+        "zed" => Some(("Zed", None, zed_path())),
         "opencode" => Some(("opencode", Some("opencode"), opencode_path())),
         "codex" => Some(("Codex", Some("codex"), codex_path())),
         _ => None,
@@ -313,6 +422,10 @@ fn client_connected(id: &str, exe: &str) -> bool {
         "claude-code" => claude_code_path().map(|p| json_server_connected(&p, exe)).unwrap_or(false),
         "claude-desktop" => claude_desktop_path().map(|p| json_server_connected(&p, exe)).unwrap_or(false),
         "cursor" => cursor_path().map(|p| json_server_connected(&p, exe)).unwrap_or(false),
+        "antigravity" => antigravity_path().map(|p| json_server_connected(&p, exe)).unwrap_or(false),
+        "windsurf" => windsurf_path().map(|p| json_server_connected(&p, exe)).unwrap_or(false),
+        "vscode" => vscode_path().map(|p| vscode_server_connected(&p, exe)).unwrap_or(false),
+        "zed" => zed_path().map(|p| zed_server_connected(&p, exe)).unwrap_or(false),
         "opencode" => opencode_path().map(|p| opencode_server_connected(&p, exe)).unwrap_or(false),
         "codex" => codex_path()
             .map(|p| std::fs::read_to_string(&p).map(|t| codex_connected(&t, exe)).unwrap_or(false))
@@ -388,11 +501,27 @@ fn cli_add<'a>(prefix: &[&'a str], args: &'a [String]) -> Vec<&'a str> {
     prefix.iter().copied().chain(args.iter().map(String::as_str)).collect()
 }
 
+fn connect_vscode(exe: &str, args: &[String]) -> Result<Value, String> {
+    let path = file_target(vscode_path())?;
+    let backup = set_vscode_server(&path, exe, args)?;
+    Ok(file_result(&path, backup))
+}
+
+fn connect_zed(exe: &str, args: &[String]) -> Result<Value, String> {
+    let path = file_target(zed_path())?;
+    let backup = set_zed_server(&path, exe, args)?;
+    Ok(file_result(&path, backup))
+}
+
 fn connect_client(id: &str, exe: &str, args: &[String]) -> Result<Value, String> {
     match id {
         "claude-code" => connect_claude_code(exe, args),
         "claude-desktop" => connect_mcp_servers_json(claude_desktop_path(), exe, args),
         "cursor" => connect_mcp_servers_json(cursor_path(), exe, args),
+        "antigravity" => connect_mcp_servers_json(antigravity_path(), exe, args),
+        "windsurf" => connect_mcp_servers_json(windsurf_path(), exe, args),
+        "vscode" => connect_vscode(exe, args),
+        "zed" => connect_zed(exe, args),
         "opencode" => connect_opencode(exe, args),
         "codex" => connect_codex(exe, args),
         _ => Err(format!("unknown client '{id}'")),
@@ -428,11 +557,27 @@ fn disconnect_codex() -> Result<Value, String> {
     Ok(json!({"method": "file", "removed": remove_codex_section(&path)?, "config_path": path.to_string_lossy()}))
 }
 
+fn disconnect_vscode() -> Result<Value, String> {
+    let path = file_target(vscode_path())?;
+    let removed = remove_vscode_server(&path)?;
+    Ok(json!({"method": "file", "removed": removed, "config_path": path.to_string_lossy()}))
+}
+
+fn disconnect_zed() -> Result<Value, String> {
+    let path = file_target(zed_path())?;
+    let removed = remove_zed_server(&path)?;
+    Ok(json!({"method": "file", "removed": removed, "config_path": path.to_string_lossy()}))
+}
+
 fn disconnect_client(id: &str) -> Result<Value, String> {
     match id {
         "claude-code" => disconnect_claude_code(),
         "claude-desktop" => disconnect_mcp_servers_json(claude_desktop_path()),
         "cursor" => disconnect_mcp_servers_json(cursor_path()),
+        "antigravity" => disconnect_mcp_servers_json(antigravity_path()),
+        "windsurf" => disconnect_mcp_servers_json(windsurf_path()),
+        "vscode" => disconnect_vscode(),
+        "zed" => disconnect_zed(),
         "opencode" => disconnect_opencode(),
         "codex" => disconnect_codex(),
         _ => Err(format!("unknown client '{id}'")),
@@ -642,12 +787,99 @@ mod tests {
         assert_eq!(client_spec("claude-code").unwrap().0, "Claude Code");
         assert_eq!(client_spec("claude-desktop").unwrap().0, "Claude Desktop");
         assert_eq!(client_spec("cursor").unwrap().0, "Cursor");
+        assert_eq!(client_spec("antigravity").unwrap().0, "Antigravity");
+        assert_eq!(client_spec("windsurf").unwrap().0, "Windsurf");
+        assert_eq!(client_spec("vscode").unwrap().0, "VS Code");
+        assert_eq!(client_spec("zed").unwrap().0, "Zed");
         assert_eq!(client_spec("opencode").unwrap().0, "opencode");
         assert_eq!(client_spec("codex").unwrap().0, "Codex");
-        assert!(client_spec("vscode").is_none());
+        assert!(client_spec("sublime").is_none());
         assert!(client_spec("").is_none());
-        assert!(connect_client("vscode", "/exe", &mcp()).is_err());
-        assert!(disconnect_client("vscode").is_err());
+        assert!(connect_client("sublime", "/exe", &mcp()).is_err());
+        assert!(disconnect_client("sublime").is_err());
+    }
+
+    #[test]
+    fn vscode_servers_json_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tmp_file(dir.path(), "mcp.json");
+        std::fs::write(&path, r#"{"servers": {"other": {"type": "stdio", "command": "x"}}, "inputs": []}"#).unwrap();
+        let backup = set_vscode_server(&path, "/exe/anchorcore", &mcp()).unwrap();
+        assert_eq!(backup, Some(backup_path(&path)));
+        assert!(vscode_server_connected(&path, "/exe/anchorcore"));
+        assert!(!vscode_server_connected(&path, "/other/exe"));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["inputs"], json!([]));
+        assert_eq!(doc["servers"]["other"]["command"], "x");
+        assert_eq!(doc["servers"]["anchorcore"]["type"], "stdio");
+        assert_eq!(doc["servers"]["anchorcore"]["command"], "/exe/anchorcore");
+        assert_eq!(doc["servers"]["anchorcore"]["args"], json!(["mcp"]));
+        assert!(remove_vscode_server(&path).unwrap());
+        assert!(!vscode_server_connected(&path, "/exe/anchorcore"));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(doc["servers"].get("other").is_some(), "neighbor server kept");
+        assert!(!remove_vscode_server(&path).unwrap());
+    }
+
+    #[test]
+    fn zed_context_servers_json_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tmp_file(dir.path(), "settings.json");
+        std::fs::write(&path, r#"{"theme": "One Dark", "context_servers": {"other": {"command": {"path": "x"}}}}"#).unwrap();
+        let dd = vec!["mcp".to_string(), "--data-dir".to_string(), "/d".to_string()];
+        let backup = set_zed_server(&path, "/exe/anchorcore", &dd).unwrap();
+        assert_eq!(backup, Some(backup_path(&path)));
+        assert!(zed_server_connected(&path, "/exe/anchorcore"));
+        assert!(!zed_server_connected(&path, "/other/exe"));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["theme"], "One Dark", "unrelated Zed settings preserved");
+        assert_eq!(doc["context_servers"]["anchorcore"]["command"]["path"], "/exe/anchorcore");
+        assert_eq!(doc["context_servers"]["anchorcore"]["command"]["args"], json!(["mcp", "--data-dir", "/d"]));
+        assert!(remove_zed_server(&path).unwrap());
+        assert!(!zed_server_connected(&path, "/exe/anchorcore"));
+        assert!(!remove_zed_server(&path).unwrap());
+        // Also recognize flat `command: "/exe/anchorcore"` format in Zed settings.
+        std::fs::write(&path, r#"{"context_servers": {"anchorcore": {"command": "/exe/anchorcore", "args": ["mcp"]}}}"#).unwrap();
+        assert!(zed_server_connected(&path, "/exe/anchorcore"));
+    }
+
+    #[test]
+    fn new_clients_detect_connect_and_disconnect_in_temp_home() {
+        let _guard = crate::retrieval::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var("HOME").ok();
+        let old_profile = std::env::var("USERPROFILE").ok();
+        let old_appdata = std::env::var("APPDATA").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_s = home.path().to_string_lossy().to_string();
+        std::env::set_var("HOME", &home_s);
+        std::env::set_var("USERPROFILE", &home_s);
+        std::env::set_var("APPDATA", &home_s);
+
+        let exe = "/exe/anchorcore";
+        for id in ["antigravity", "windsurf", "vscode", "zed"] {
+            assert_eq!(client_row(id, exe)["detected"], false, "{id} should not be detected in empty home");
+            assert_eq!(client_row(id, exe)["connected"], false, "{id} should not be connected yet");
+            let res = connect_client(id, exe, &mcp()).unwrap();
+            assert_eq!(res["method"], "file");
+            assert_eq!(client_row(id, exe)["detected"], true, "{id} detected after connect");
+            assert_eq!(client_row(id, exe)["connected"], true, "{id} connected after connect");
+            let disc = disconnect_client(id).unwrap();
+            assert_eq!(disc["removed"], true);
+            assert_eq!(client_row(id, exe)["connected"], false, "{id} disconnected after remove");
+        }
+
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_appdata {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
     }
 
     #[test]

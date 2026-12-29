@@ -299,7 +299,7 @@ fn ensure_uid_columns(conn: &Connection) {
 /// Assign a UUIDv7 to every row that has none. Called at boot and before an
 /// export/import snapshot so no record is ever serialized without a stable id.
 pub fn backfill_uids(conn: &Connection) -> Result<usize, rusqlite::Error> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut filled = 0usize;
     for table in UID_TABLES {
         let select = format!("SELECT id FROM {} WHERE uid IS NULL OR uid = ''", table);
@@ -567,6 +567,12 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/35_item_natural_key.sql"), None, "removing duplicate documents"),
     // R50.18: stored PDF-suspect verdict; the hook scores existing rows
     (include_str!("../migrations/36_pdf_suspect.sql"), Some(backfill_pdf_suspect), "checking PDF text quality (reads each PDF once)"),
+    // R51.5: fire chunks_fts_au only on content updates + add missing FK indexes
+    (include_str!("../migrations/37_fts_trigger_and_fk_indexes.sql"), None, "tuning search triggers and indexes"),
+    // R51.8: real document modification timestamp for retrieval age decay
+    (include_str!("../migrations/38_doc_updated_at.sql"), None, "adding document timestamps"),
+    // R51.11: partial index for GET /health pending_embeddings count
+    (include_str!("../migrations/39_pending_embeddings_idx.sql"), None, "indexing pending embeddings"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -1164,6 +1170,22 @@ mod tests {
             conn.execute("ALTER TABLE chunks ADD COLUMN pii_categories TEXT NOT NULL DEFAULT '[]'", []).unwrap();
             conn.execute("UPDATE sources SET label = 'pii'", []).unwrap();
             conn.execute("UPDATE ingested_items SET is_pii = 1 WHERE content_hash = 'h'", []).unwrap();
+            // A real v10 DB also predates R51.8 — drop doc_updated_at so
+            // migration 38 has real work to do.
+            conn.execute("ALTER TABLE ingested_items DROP COLUMN doc_updated_at", []).unwrap();
+            // A real v10 DB also predates R51.5 — restore the old trigger and
+            // drop the FK indexes so migration 37 has real work to do.
+            conn.execute("DROP TRIGGER IF EXISTS chunks_fts_au", []).unwrap();
+            conn.execute(
+                "CREATE TRIGGER chunks_fts_au AFTER UPDATE ON chunks BEGIN \
+                 INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.id, old.content); \
+                 INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content); END",
+                [],
+            )
+            .unwrap();
+            for idx in ["ix_assets_section_id", "ix_vocabulary_item_id", "ix_system_events_source_id"] {
+                conn.execute(&format!("DROP INDEX IF EXISTS {idx}"), []).unwrap();
+            }
             // A real v10 DB also predates R46.7 — drop the asset tables (their
             // triggers go with them) so migration 26 has real work to do.
             conn.execute("DROP TABLE assets", []).unwrap();
@@ -1189,9 +1211,29 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 36);
+        assert_eq!(v, 39);
         assert_duplicate_items_resolved(&conn);
         assert_pdfs_scored(&conn);
+        // R51.8 (migration 38): nullable doc_updated_at column on ingested_items.
+        let doc_upd_null: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ingested_items WHERE doc_updated_at IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert!(doc_upd_null > 0, "migration 38 must add nullable doc_updated_at column");
+        // R51.5 (migration 37): FTS update trigger scoped to content + missing FK indexes.
+        let fts_au_sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='chunks_fts_au'", [], |r| r.get(0))
+            .unwrap();
+        assert!(fts_au_sql.contains("AFTER UPDATE OF content ON chunks"), "migration 37 must scope chunks_fts_au: {fts_au_sql}");
+        for (table, index) in [
+            ("assets", "ix_assets_section_id"),
+            ("vocabulary", "ix_vocabulary_item_id"),
+            ("system_events", "ix_system_events_source_id"),
+        ] {
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2", [table, index], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "migration 37 must create {index}");
+        }
         // R41.10 (migration 31): per-item chunk lookups are indexed.
         // R41.8 (migration 32, also run by the 27 hook): entity cascades are.
         for (table, index) in [
@@ -1364,13 +1406,14 @@ mod tests {
         conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'v', x'0000803f')", [item]).unwrap();
         let copies: i64 = conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0)).unwrap();
         assert_eq!(copies, 1, "setup: the trigger copied the vector");
-        // A real v33 DB predates migration 36's column too.
+        // A real v33 DB predates migration 36's and 38's columns too.
         conn.execute("DROP INDEX ix_ingested_items_pdf_suspect", []).unwrap();
         conn.execute("ALTER TABLE ingested_items DROP COLUMN pdf_suspect", []).unwrap();
+        conn.execute("ALTER TABLE ingested_items DROP COLUMN doc_updated_at", []).unwrap();
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 36);
+        assert_eq!(v, 39);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
@@ -1419,5 +1462,71 @@ mod tests {
         let other: String = conn.query_row("SELECT uid FROM sources WHERE name='s2'", [], |r| r.get(0)).unwrap();
         let dup = conn.execute("UPDATE sources SET uid = ?1 WHERE name='s1'", [other]);
         assert!(dup.is_err(), "duplicate uid must be rejected");
+    }
+
+    #[test]
+    fn migration_37_fk_indexes_used_by_query_plan() {
+        let dir = tempdir().unwrap();
+        let conn = init_db(&dir.path().join("fk37.db")).unwrap();
+        for (sql, idx) in [
+            ("EXPLAIN QUERY PLAN UPDATE assets SET section_id = NULL WHERE section_id = 1", "ix_assets_section_id"),
+            ("EXPLAIN QUERY PLAN DELETE FROM vocabulary WHERE item_id = 1", "ix_vocabulary_item_id"),
+            ("EXPLAIN QUERY PLAN UPDATE system_events SET source_id = NULL WHERE source_id = 1", "ix_system_events_source_id"),
+        ] {
+            let plan: String = conn.query_row(sql, [], |r| r.get(3)).unwrap();
+            assert!(plan.contains(idx), "expected {idx} in query plan for `{sql}`: {plan}");
+        }
+    }
+
+    #[test]
+    fn migration_37_chunks_fts_au_skips_embedding_updates() {
+        let dir = tempdir().unwrap();
+        let conn = init_db(&dir.path().join("fts37.db")).unwrap();
+        let trigger_sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='chunks_fts_au'", [], |r| r.get(0))
+            .unwrap();
+        assert!(trigger_sql.contains("AFTER UPDATE OF content ON chunks"), "{trigger_sql}");
+
+        conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
+        let sid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        let iid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1, 'alpha_token original')", [iid]).unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let fts_snapshot = |c: &Connection| -> Vec<(i64, Vec<u8>)> {
+            let mut stmt = c.prepare("SELECT id, block FROM chunks_fts_data ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+
+        let before = fts_snapshot(&conn);
+        conn.execute("UPDATE chunks SET embedding = x'0000803f', embed_fp = 'ollama:nomic-embed-text:1' WHERE id = ?1", [cid])
+            .unwrap();
+        let after_embed = fts_snapshot(&conn);
+        assert_eq!(before, after_embed, "updating embedding/embed_fp must not fire chunks_fts_au");
+
+        conn.execute("UPDATE chunks SET content = 'beta_token updated' WHERE id = ?1", [cid]).unwrap();
+        let alpha_hits: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'alpha_token'", [], |r| r.get(0)).unwrap();
+        let beta_hits: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'beta_token'", [], |r| r.get(0)).unwrap();
+        assert_eq!(alpha_hits, 0, "old content token must be removed from FTS");
+        assert_eq!(beta_hits, 1, "new content token must be indexed in FTS");
+        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')", []).unwrap();
+    }
+
+    #[test]
+    fn migration_39_pending_embeddings_index_used() {
+        let dir = tempdir().unwrap();
+        let conn = init_db(&dir.path().join("idx39.db")).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM chunks WHERE embedding IS NULL",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("ix_chunks_embedding_null"),
+            "expected ix_chunks_embedding_null in query plan: {plan}"
+        );
     }
 }

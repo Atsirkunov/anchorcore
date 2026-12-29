@@ -9,7 +9,7 @@
 //! returned in input order.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -95,8 +95,56 @@ fn length_order(texts: &[String]) -> Vec<usize> {
 
 /// The loaded engine, shared by every embed call; inference is serialized
 /// (one device, and concurrent forwards only contend).
+/// R51.11: `RunGate` releases between 16-chunk sub-batches and gives
+/// interactive query embeddings priority over background ingest/backfill so
+/// queries never suffer head-of-line blocking behind a large document.
 static ENGINE: Mutex<Option<(PathBuf, Arc<Engine>)>> = Mutex::new(None);
-static RUN: Mutex<()> = Mutex::new(());
+static RUN_GATE: RunGate = RunGate::new();
+
+struct RunState {
+    busy: bool,
+    queries_waiting: usize,
+}
+
+struct RunGate {
+    state: Mutex<RunState>,
+    cv: Condvar,
+}
+
+struct RunPermit<'a> {
+    gate: &'a RunGate,
+}
+
+impl RunGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new(RunState { busy: false, queries_waiting: 0 }), cv: Condvar::new() }
+    }
+
+    fn acquire(&self, is_query: bool) -> RunPermit<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if is_query {
+            st.queries_waiting += 1;
+            while st.busy {
+                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            st.queries_waiting -= 1;
+        } else {
+            while st.busy || st.queries_waiting > 0 {
+                st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        st.busy = true;
+        RunPermit { gate: self }
+    }
+}
+
+impl Drop for RunPermit<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.busy = false;
+        self.gate.cv.notify_all();
+    }
+}
 
 fn engine_for(dir: &Path) -> Result<Arc<Engine>, String> {
     let mut slot = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,11 +160,32 @@ fn engine_for(dir: &Path) -> Result<Arc<Engine>, String> {
     Ok(engine)
 }
 
-/// Blocking: load on first use, then embed. Call from `spawn_blocking`.
+/// Blocking: load on first use, then embed in 16-chunk sub-batches, releasing
+/// `RUN_GATE` between sub-batches so interactive queries can cut in.
 pub fn embed_blocking(dir: &Path, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    embed_with_priority(dir, texts, false)
+}
+
+/// Blocking query embed: cuts ahead of queued background sub-batches.
+pub fn embed_query_blocking(dir: &Path, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    embed_with_priority(dir, texts, true)
+}
+
+fn embed_with_priority(dir: &Path, texts: &[String], is_query: bool) -> Result<Vec<Vec<f32>>, String> {
     let engine = engine_for(dir)?;
-    let _run = RUN.lock().unwrap_or_else(|p| p.into_inner());
-    engine.embed(texts)
+    let order = length_order(texts);
+    let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+    for idx in order.chunks(BATCH) {
+        let batch: Vec<String> = idx.iter().map(|&i| texts[i].clone()).collect();
+        let vectors = {
+            let _permit = RUN_GATE.acquire(is_query);
+            engine.forward(&batch)?
+        };
+        for (&i, v) in idx.iter().zip(vectors) {
+            out[i] = Some(v);
+        }
+    }
+    out.into_iter().map(|v| v.ok_or_else(|| "missing vector".to_string())).collect()
 }
 
 /// Which backend a loaded engine uses (`None` before the first embed).
@@ -132,6 +201,44 @@ mod tests {
     fn length_order_is_stable_and_complete() {
         let texts: Vec<String> = ["ccc", "a", "bb", "a2", ""].iter().map(|s| s.to_string()).collect();
         assert_eq!(length_order(&texts), vec![4, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn run_gate_prioritizes_query_over_background_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(RunGate::new());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let waiters = Arc::new(AtomicUsize::new(0));
+
+        // Hold the gate as an active background sub-batch.
+        let active = gate.acquire(false);
+
+        let bg = {
+            let (gate, order, waiters) = (gate.clone(), order.clone(), waiters.clone());
+            std::thread::spawn(move || {
+                waiters.fetch_add(1, Ordering::SeqCst);
+                let _p = gate.acquire(false);
+                order.lock().unwrap().push("bg");
+            })
+        };
+        let query = {
+            let (gate, order, waiters) = (gate.clone(), order.clone(), waiters.clone());
+            std::thread::spawn(move || {
+                waiters.fetch_add(1, Ordering::SeqCst);
+                let _p = gate.acquire(true);
+                order.lock().unwrap().push("query");
+            })
+        };
+
+        // Wait until both threads are parked inside `acquire` (and query has incremented `queries_waiting`).
+        while waiters.load(Ordering::SeqCst) < 2 || gate.state.lock().unwrap().queries_waiting == 0 {
+            std::thread::yield_now();
+        }
+        // Release the active sub-batch: query must win ahead of the queued background batch.
+        drop(active);
+        bg.join().unwrap();
+        query.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["query", "bg"]);
     }
 
     /// Opt-in: `ANCHOR_TEST_BUILTIN_MODEL_DIR=<ready model dir>` runs the

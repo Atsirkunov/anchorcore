@@ -48,7 +48,27 @@ fn join_many(home: &Path, parts: &[&str]) -> PathBuf {
 
 // --- per-client skills-dir matrix (the allowlist) ---
 
-const CLIENT_IDS: [&str; 5] = ["claude-code", "claude-desktop", "cursor", "opencode", "codex"];
+const CLIENT_IDS: [&str; 9] = [
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "antigravity",
+    "windsurf",
+    "vscode",
+    "zed",
+    "opencode",
+    "codex",
+];
+
+fn claude_desktop_subpath() -> Option<Vec<&'static str>> {
+    if cfg!(windows) {
+        None // handled via APPDATA below
+    } else if cfg!(target_os = "macos") {
+        Some(vec!["Library", "Application Support", "Claude", "skills"])
+    } else {
+        Some(vec![".config", "Claude", "skills"])
+    }
+}
 
 /// Home-relative skills root per client. `claude-desktop` mirrors the
 /// `mcp_setup.rs` config-path platform split; the rest are the clients'
@@ -56,16 +76,12 @@ const CLIENT_IDS: [&str; 5] = ["claude-code", "claude-desktop", "cursor", "openc
 fn skills_subpath(id: &str) -> Option<Vec<&'static str>> {
     match id {
         "claude-code" => Some(vec![".claude", "skills"]),
-        "claude-desktop" => {
-            if cfg!(windows) {
-                None // handled via APPDATA below
-            } else if cfg!(target_os = "macos") {
-                Some(vec!["Library", "Application Support", "Claude", "skills"])
-            } else {
-                Some(vec![".config", "Claude", "skills"])
-            }
-        }
+        "claude-desktop" => claude_desktop_subpath(),
         "cursor" => Some(vec![".cursor", "skills"]),
+        "antigravity" => Some(vec![".gemini", "antigravity", "skills"]),
+        "windsurf" => Some(vec![".codeium", "windsurf", "skills"]),
+        "vscode" => Some(vec![".copilot", "skills"]),
+        "zed" => Some(vec![".agents", "skills"]),
         "opencode" => Some(vec![".config", "opencode", "skills"]),
         "codex" => Some(vec![".codex", "skills"]),
         _ => None,
@@ -96,9 +112,23 @@ fn client_name(id: &str) -> Option<&'static str> {
         "claude-code" => Some("Claude Code"),
         "claude-desktop" => Some("Claude Desktop"),
         "cursor" => Some("Cursor"),
+        "antigravity" => Some("Antigravity"),
+        "windsurf" => Some("Windsurf"),
+        "vscode" => Some("VS Code"),
+        "zed" => Some("Zed"),
         "opencode" => Some("opencode"),
         "codex" => Some("Codex"),
         _ => None,
+    }
+}
+
+fn platform_marker(mac: &'static [&'static str], linux: &'static [&'static str]) -> Option<Vec<&'static str>> {
+    if cfg!(windows) {
+        None
+    } else if cfg!(target_os = "macos") {
+        Some(mac.to_vec())
+    } else {
+        Some(linux.to_vec())
     }
 }
 
@@ -107,18 +137,23 @@ fn client_name(id: &str) -> Option<&'static str> {
 fn client_home_marker(id: &str) -> Option<Vec<&'static str>> {
     match id {
         "claude-code" => Some(vec![".claude"]),
-        "claude-desktop" => {
-            if cfg!(windows) {
-                None
-            } else if cfg!(target_os = "macos") {
-                Some(vec!["Library", "Application Support", "Claude"])
-            } else {
-                Some(vec![".config", "Claude"])
-            }
-        }
+        "claude-desktop" => platform_marker(&["Library", "Application Support", "Claude"], &[".config", "Claude"]),
         "cursor" => Some(vec![".cursor"]),
+        "antigravity" => Some(vec![".gemini", "antigravity"]),
+        "windsurf" => Some(vec![".codeium", "windsurf"]),
+        "vscode" => platform_marker(&["Library", "Application Support", "Code", "User"], &[".config", "Code", "User"]),
+        "zed" => platform_marker(&[".config", "zed"], &[".config", "zed"]),
         "opencode" => Some(vec![".config", "opencode"]),
         "codex" => Some(vec![".codex"]),
+        _ => None,
+    }
+}
+
+fn windows_appdata_marker(id: &str) -> Option<Vec<&'static str>> {
+    match id {
+        "claude-desktop" => Some(vec!["Claude"]),
+        "vscode" => Some(vec!["Code", "User"]),
+        "zed" => Some(vec!["Zed"]),
         _ => None,
     }
 }
@@ -127,11 +162,13 @@ fn client_detected(id: &str) -> bool {
     if skills_root_for(id).map(|p| p.exists()).unwrap_or(false) {
         return true;
     }
-    if id == "claude-desktop" && cfg!(windows) {
-        return std::env::var("APPDATA")
-            .ok()
-            .map(|a| PathBuf::from(a).join("Claude").exists())
-            .unwrap_or(false);
+    if cfg!(windows) {
+        if let Some(parts) = windows_appdata_marker(id) {
+            return std::env::var("APPDATA")
+                .ok()
+                .map(|a| join_many(Path::new(&a), &parts).exists())
+                .unwrap_or(false);
+        }
     }
     home_dir()
         .zip(client_home_marker(id))
@@ -539,6 +576,10 @@ mod tests {
         let expected: &[(&str, &str)] = &[
             ("claude-code", "/home/testuser/.claude/skills"),
             ("cursor", "/home/testuser/.cursor/skills"),
+            ("antigravity", "/home/testuser/.gemini/antigravity/skills"),
+            ("windsurf", "/home/testuser/.codeium/windsurf/skills"),
+            ("vscode", "/home/testuser/.copilot/skills"),
+            ("zed", "/home/testuser/.agents/skills"),
             ("opencode", "/home/testuser/.config/opencode/skills"),
             ("codex", "/home/testuser/.codex/skills"),
         ];
@@ -555,11 +596,11 @@ mod tests {
             let got = join_many(home, &skills_subpath("claude-desktop").unwrap());
             assert_eq!(got, PathBuf::from("/home/testuser/.config/Claude/skills"));
         }
-        for bad in ["", "vscode", "CLaude-code", "../x", ".", "claude-code/.."] {
+        for bad in ["", "sublime", "CLaude-code", "../x", ".", "claude-code/.."] {
             assert!(skills_subpath(bad).is_none(), "{bad} must not resolve");
             assert!(client_name(bad).is_none(), "{bad} must have no name");
         }
-        assert_eq!(CLIENT_IDS.len(), 5, "client count is pinned");
+        assert_eq!(CLIENT_IDS.len(), 9, "client count is pinned");
     }
 
     #[test]
@@ -595,9 +636,47 @@ mod tests {
         // Uses the real HOME-backed constructor: only the error paths run, no writes.
         // Holds the env lock so the HOME-mutating test below can't interleave.
         let _guard = crate::retrieval::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(install_target_path("vscode", "setup").unwrap_err().contains("unknown client"));
+        assert!(install_target_path("sublime", "setup").unwrap_err().contains("unknown client"));
         assert!(install_target_path("cursor", "nope").unwrap_err().contains("Unknown skill"));
         assert!(install_target_path("", "").is_err());
+    }
+
+    #[test]
+    fn new_clients_detect_and_install_skills_in_temp_home() {
+        let _guard = crate::retrieval::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var("HOME").ok();
+        let old_profile = std::env::var("USERPROFILE").ok();
+        let old_appdata = std::env::var("APPDATA").ok();
+        let home = tmp_home();
+        let home_s = home.path().to_string_lossy().to_string();
+        std::env::set_var("HOME", &home_s);
+        std::env::set_var("USERPROFILE", &home_s);
+        std::env::set_var("APPDATA", &home_s);
+
+        for id in ["antigravity", "windsurf", "vscode", "zed"] {
+            assert!(!client_detected(id), "{id} should not be detected in empty home");
+            let setup_res = install_skill(id, "setup", None).unwrap();
+            assert_eq!(setup_res["already_installed"], false);
+            assert!(client_detected(id), "{id} detected after skill install");
+            let again = install_skill(id, "setup", None).unwrap();
+            assert_eq!(again["already_installed"], true);
+            let search_res = install_skill(id, "search", Some("kb")).unwrap();
+            assert_eq!(search_res["handle"], "kb");
+            assert_eq!(client_row(id)["search_handles"], json!(["kb"]));
+        }
+
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_appdata {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
     }
 
     #[test]

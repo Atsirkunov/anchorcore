@@ -180,6 +180,7 @@ pub async fn create_handler(State(state): State<AppState>, Json(payload): Json<V
     let result = tokio::task::spawn_blocking(move || {
         use crate::common::db_err;
         check_label(&label)?;
+        check_folder_config(&connector, &config_val, &data_dir)?;
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
         // R48.4: the row is inserted once with its secret-free config; the
         // secrets (keyed by the new id) are stored only after that succeeded.
@@ -208,42 +209,156 @@ pub struct UpdatePayload {
     pub config: Option<Value>,
 }
 
-pub async fn update_handler(State(state): State<AppState>, Path(source_id): Path<i64>, Json(payload): Json<UpdatePayload>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn update_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(source_id): Path<i64>,
+    Json(payload): Json<UpdatePayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || update_source(&data_dir, source_id, payload))
+    let ui_caller = crate::read_gate::caller_is_ui(&headers);
+    tokio::task::spawn_blocking(move || update_source(&data_dir, source_id, payload, ui_caller))
         .await
         .map_err(crate::common::db_err)?
+}
+
+const URL_FIELDS: &[&str] = &["base_url", "jira_url", "endpoint"];
+
+fn norm_url(cfg: &Value, key: &str) -> String {
+    str_field(cfg, key).trim_end_matches('/').to_string()
+}
+
+fn url_field_changed(old_cfg: &Value, merged_cfg: &Value) -> bool {
+    for &key in URL_FIELDS {
+        let old = norm_url(old_cfg, key);
+        let new = norm_url(merged_cfg, key);
+        if !old.is_empty() && new != old {
+            return true;
+        }
+    }
+    let old_lp = norm_url(old_cfg, "list_path");
+    let new_lp = norm_url(merged_cfg, "list_path");
+    new_lp != old_lp && (new_lp.starts_with("http://") || new_lp.starts_with("https://"))
+}
+
+/// R51.4: changing a connector URL without re-supplying (or explicitly clearing)
+/// stored secrets would exfiltrate saved credentials to a new host.
+fn check_url_secret_mutation(
+    data_dir: &str,
+    source_id: i64,
+    old_cfg: &Value,
+    new_cfg: &Value,
+    merged_cfg: &Value,
+) -> Result<(), ApiErr> {
+    if !url_field_changed(old_cfg, merged_cfg) {
+        return Ok(());
+    }
+    let store = secret_store(data_dir);
+    for &field in SECRET_FIELDS {
+        if store.get(&crate::secrets::source_secret_key(source_id, field)).is_none() {
+            continue;
+        }
+        let fresh_or_clear = match new_cfg.get(field) {
+            None => false,
+            Some(Value::String(s)) if s == "***set***" => false,
+            Some(_) => true,
+        };
+        if !fresh_or_clear {
+            return Err(unprocessable(
+                "Re-enter credentials (or clear them) when changing the source URL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// R51.4: enforce folder-root policy on folder sources (`ANCHOR_ALLOWED_FOLDER_ROOTS`
+/// and Team edition `/data` + `data_dir` deny).
+fn check_folder_config(connector: &str, cfg: &Value, data_dir: &str) -> Result<(), ApiErr> {
+    if connector != "folder" {
+        return Ok(());
+    }
+    let path = str_field(cfg, "path");
+    if path.is_empty() {
+        return Ok(());
+    }
+    crate::fsbrowse::validate_folder_root_with_data_dir(
+        std::path::Path::new(&path),
+        Some(std::path::Path::new(data_dir)),
+    )
+    .map_err(|detail| (StatusCode::FORBIDDEN, Json(json!({"detail": detail}))))
+}
+
+fn validate_label_update(current_label: &str, new_label: Option<&str>, ui_caller: bool) -> Result<(), ApiErr> {
+    let Some(label) = new_label else { return Ok(()) };
+    check_label(label)?;
+    // R51.1: downgrading a sensitive source label requires the real UI caller.
+    if current_label == "sensitive" && label != "sensitive" && !ui_caller {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Only the AnchorCore UI can downgrade a sensitive source label"})),
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_config_update(
+    data_dir: &str,
+    source_id: i64,
+    connector: &str,
+    stored_cfg_str: &str,
+    new_cfg: Option<Value>,
+) -> Result<(Option<String>, Vec<(&'static str, Option<String>)>), ApiErr> {
+    let Some(new_cfg) = new_cfg else {
+        return Ok((None, Vec::new()));
+    };
+    let old_cfg: Value = serde_json::from_str(stored_cfg_str).unwrap_or(json!({}));
+    let mut merged = merge_config_values(old_cfg.clone(), &new_cfg);
+    check_url_secret_mutation(data_dir, source_id, &old_cfg, &new_cfg, &merged)?;
+    check_folder_config(connector, &merged, data_dir)?;
+    let secrets = take_secrets(&mut merged);
+    Ok((Some(merged.to_string()), secrets))
+}
+
+fn load_source_for_update(conn: &rusqlite::Connection, source_id: i64) -> Result<(String, String, String), ApiErr> {
+    conn.query_row(
+        "SELECT connector, label, config FROM sources WHERE id=?1",
+        [source_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, Json(json!({"detail": "Source not found"}))),
+        other => crate::common::db_err(other),
+    })
 }
 
 /// R48.4: validate everything, then write every field in one transaction,
 /// then store secrets. A bad field or a failed write changes nothing —
 /// before, a failed `label` write (the Sensitive gate) still answered 200.
-fn update_source(data_dir: &str, source_id: i64, payload: UpdatePayload) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+fn update_source(
+    data_dir: &str,
+    source_id: i64,
+    payload: UpdatePayload,
+    ui_caller: bool,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     use crate::common::db_err;
-    let conn = crate::common::try_open_data_db(data_dir).map_err(db_err)?;
-    crate::common::require_row(&conn, "sources", source_id, "Source not found")?;
+    let mut conn = crate::common::try_open_data_db(data_dir).map_err(db_err)?;
+    let (connector, current_label, stored_cfg_str) = load_source_for_update(&conn, source_id)?;
     let name = payload.name.map(|n| n.trim().to_string());
     if name.as_deref() == Some("") {
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "source name cannot be empty"}))));
+        return Err(unprocessable("source name cannot be empty"));
     }
-    if let Some(label) = &payload.label {
-        check_label(label)?;
-    }
-    let (config, secrets) = match payload.config {
-        Some(new_cfg) => {
-            let mut merged = merged_config(&conn, source_id, new_cfg)?;
-            let secrets = take_secrets(&mut merged);
-            (Some(merged.to_string()), secrets)
-        }
-        None => (None, Vec::new()),
-    };
+    validate_label_update(&current_label, payload.label.as_deref(), ui_caller)?;
+    let (config, secrets) = prepare_config_update(data_dir, source_id, &connector, &stored_cfg_str, payload.config)?;
     let fields: [(&str, Option<rusqlite::types::Value>); 4] = [
         ("name", name.map(Into::into)),
         ("enabled", payload.enabled.map(|e| i64::from(e).into())),
         ("label", payload.label.map(Into::into)),
         ("config", config.map(Into::into)),
     ];
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_err)?;
     for (column, value) in fields {
         if let Some(value) = value {
             tx.execute(&format!("UPDATE sources SET {column}=?1 WHERE id=?2"), rusqlite::params![value, source_id])
@@ -260,16 +375,12 @@ fn update_source(data_dir: &str, source_id: i64, payload: UpdatePayload) -> Resu
 
 /// The stored config with `new_cfg`'s keys laid over it (Python's
 /// `store_source_config`); a non-object on either side replaces it whole.
-fn merged_config(conn: &rusqlite::Connection, source_id: i64, new_cfg: Value) -> Result<Value, (StatusCode, Json<Value>)> {
-    let stored: String = conn
-        .query_row("SELECT config FROM sources WHERE id=?1", [source_id], |r| r.get(0))
-        .map_err(crate::common::db_err)?;
-    let mut existing: Value = serde_json::from_str(&stored).unwrap_or(json!({}));
+fn merge_config_values(mut existing: Value, new_cfg: &Value) -> Value {
     match (existing.as_object_mut(), new_cfg.as_object()) {
         (Some(old), Some(new)) => old.extend(new.clone()),
-        _ => existing = new_cfg,
+        _ => existing = new_cfg.clone(),
     }
-    Ok(existing)
+    existing
 }
 
 fn read_source(conn: &rusqlite::Connection, source_id: i64) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -295,7 +406,7 @@ pub async fn delete_handler(State(state): State<AppState>, Path(source_id): Path
 /// source whole and reports the error instead of `{"deleted": true}`.
 fn delete_source(data_dir: &str, source_id: i64) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     use crate::common::db_err;
-    let conn = crate::common::try_open_data_db(data_dir).map_err(db_err)?;
+    let mut conn = crate::common::try_open_data_db(data_dir).map_err(db_err)?;
     crate::common::require_row(&conn, "sources", source_id, "Source not found")?;
     // Snapshot for the audit trail before the cascade removes everything.
     let (name, items, jobs): (String, i64, i64) = conn
@@ -307,7 +418,9 @@ fn delete_source(data_dir: &str, source_id: i64) -> Result<Json<Value>, (StatusC
         )
         .map_err(db_err)?;
     let detail = format!("deleted source '{}' (id {}); cascaded {} items (+entities/chunks) and {} jobs", name, source_id, items, jobs);
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_err)?;
     // FK cascade removes items/entities/chunks/jobs; project links are cleaned here.
     tx.execute("DELETE FROM project_sources WHERE source_id=?1", [source_id]).map_err(db_err)?;
     tx.execute("DELETE FROM sources WHERE id=?1", [source_id]).map_err(db_err)?;
@@ -346,17 +459,36 @@ pub async fn config_handler(State(state): State<AppState>, Path(source_id): Path
     result
 }
 
+/// R43.23: strip raw upstream response bodies from 502 details so internal
+/// metadata/HTML/tokens never echo back to the caller.
+fn redact_upstream_error(msg: &str) -> String {
+    if msg.starts_with("REST invalid JSON:") {
+        return "REST upstream returned invalid JSON".to_string();
+    }
+    if let Some(rest) = msg.strip_prefix("REST ") {
+        if let Some((status_part, _body)) = rest.split_once(": ") {
+            if status_part.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return format!("REST upstream returned {status_part}");
+            }
+        }
+    }
+    "REST upstream request failed".to_string()
+}
+
 /// POST /sources/rest/preview — fetch one page with a candidate generic-REST
 /// config and return the mapped docs (truncated) without persisting anything.
 /// The raw secrets come from the form body and are used once, never stored.
 pub async fn rest_preview_handler(Json(payload): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let config = payload.get("config").cloned().unwrap_or(payload);
     let conn = crate::connectors::rest::RestConnector::new(&config)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": e.to_string()}))))?;
-    let (docs, _) = conn
-        .fetch("")
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"detail": e.to_string()}))))?;
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": e.to_string()}))))?
+        .with_max_pages(1);
+    crate::common::check_egress_url(&conn.request_url())
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": format!("egress blocked: {e}")}))))?;
+    let (docs, _) = conn.fetch("").await.map_err(|e| {
+        tracing::warn!(target: "anchorcore::sources", "REST preview failed: {e}");
+        (StatusCode::BAD_GATEWAY, Json(json!({"detail": redact_upstream_error(&e.to_string())})))
+    })?;
     let previews: Vec<Value> = docs
         .iter()
         .take(5)
@@ -487,10 +619,9 @@ async fn sync_inner(state: AppState, source_id: i64, force: bool) -> Result<(Sta
     let data_dir_clone = data_dir.clone();
     let settings_clone = settings.clone();
     let jobs_clone = jobs.clone();
+    let embedder = state.embedder.clone();
     tokio::spawn(Box::pin(async move {
-        // create classifier/embedder on demand
         let classifier = std::sync::Arc::new(crate::classifier::Classifier::new(settings_clone.clone()));
-        let embedder = std::sync::Arc::new(crate::embedder::Embedder::new(settings_clone.clone()));
         let pipeline = crate::pipeline::Pipeline::new(classifier, embedder, settings_clone, data_dir_clone.clone(), jobs_clone.clone());
         // Box large pipeline future to avoid 8 MB stack overflow (see docs/handover-2026-08-20-sync.md)
         Box::pin(pipeline.sync_source(source_id, job_id, force)).await;
@@ -624,14 +755,14 @@ mod tests {
         let before = row(&conn);
 
         // A bad label is refused before anything is written.
-        let (status, _) = update_source(&data_dir, sid, update(Some("new"), Some("secret-ish"), None)).unwrap_err();
+        let (status, _) = update_source(&data_dir, sid, update(Some("new"), Some("secret-ish"), None), true).unwrap_err();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(row(&conn), before);
 
         // A failing label write rolls back the name and config, and the token is not stored.
         conn.execute_batch("CREATE TRIGGER block_label BEFORE UPDATE OF label ON sources BEGIN SELECT RAISE(ABORT, 'locked'); END;").unwrap();
         let payload = update(Some("new"), Some("sensitive"), Some(json!({"base_url": "https://b", "token": "tok"})));
-        let (status, _) = update_source(&data_dir, sid, payload).unwrap_err();
+        let (status, _) = update_source(&data_dir, sid, payload, true).unwrap_err();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(row(&conn), before);
         assert_eq!(secret_store(&data_dir).get(&key), None);
@@ -639,7 +770,7 @@ mod tests {
         // Unblocked, the same update lands whole; the token goes to the store, not the row.
         conn.execute_batch("DROP TRIGGER block_label;").unwrap();
         let payload = update(Some(" new "), Some("sensitive"), Some(json!({"base_url": "https://b", "token": "tok"})));
-        let out = update_source(&data_dir, sid, payload).unwrap().0;
+        let out = update_source(&data_dir, sid, payload, true).unwrap().0;
         assert_eq!((out["name"].as_str(), out["label"].as_str()), (Some("new"), Some("sensitive")));
         let (_, _, config) = row(&conn);
         assert_eq!(serde_json::from_str::<Value>(&config).unwrap(), json!({"base_url": "https://b"}));
@@ -801,6 +932,120 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
             None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
+    }
+
+    #[test]
+    fn url_mutation_requires_fresh_or_cleared_secret() {
+        let _lock = crate::secrets::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ANCHOR_SECRETS_NO_KEYRING").ok();
+        std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", "1");
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let conn = crate::common::try_open_data_db(&data_dir).unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config) VALUES ('j','jira','{\"base_url\":\"https://a.example\"}')",
+            [],
+        )
+        .unwrap();
+        let sid: i64 = conn.query_row("SELECT id FROM sources", [], |r| r.get(0)).unwrap();
+        let key = crate::secrets::source_secret_key(sid, "token");
+        secret_store(&data_dir).set(&key, "orig-tok");
+
+        // Changing base_url without token or with placeholder is refused 422.
+        let (st, _) = update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://evil.example"}))), true).unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let (st, _) = update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://evil.example", "token": "***set***"}))), true).unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Changing base_url with a fresh token succeeds and replaces the secret.
+        assert!(update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://b.example", "token": "new-tok"}))), true).is_ok());
+        assert_eq!(secret_store(&data_dir).get(&key).as_deref(), Some("new-tok"));
+
+        // Explicitly clearing the token alongside a new URL also succeeds.
+        assert!(update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://c.example", "token": ""}))), true).is_ok());
+        assert_eq!(secret_store(&data_dir).get(&key), None);
+
+        match prev {
+            Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
+            None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
+        }
+    }
+
+    #[test]
+    fn sensitive_label_downgrade_requires_ui_caller() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let conn = crate::common::try_open_data_db(&data_dir).unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('s','folder','{}','internal')", []).unwrap();
+        let sid: i64 = conn.query_row("SELECT id FROM sources", [], |r| r.get(0)).unwrap();
+
+        // Escalating internal -> sensitive does not require UI.
+        assert!(update_source(&data_dir, sid, update(None, Some("sensitive"), None), false).is_ok());
+
+        // Downgrading sensitive -> internal or public without UI is refused 403.
+        let (st, _) = update_source(&data_dir, sid, update(None, Some("internal"), None), false).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = update_source(&data_dir, sid, update(None, Some("public"), None), false).unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // UI caller can downgrade.
+        let out = update_source(&data_dir, sid, update(None, Some("internal"), None), true).unwrap().0;
+        assert_eq!(out["label"], "internal");
+    }
+
+    #[tokio::test]
+    async fn rest_preview_blocks_metadata_and_redacts_upstream_errors() {
+        let (st, body) = rest_preview_handler(Json(json!({
+            "base_url": "http://169.254.169.254",
+            "list_path": "/latest/meta-data/"
+        })))
+        .await
+        .unwrap_err();
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{}", body.0);
+        assert!(body.0["detail"].as_str().unwrap().contains("egress blocked"));
+
+        let redacted = redact_upstream_error("REST 500 Internal Server Error: secret-token-leaked-in-body");
+        assert!(redacted.contains("500") && !redacted.contains("secret-token"), "{redacted}");
+    }
+
+    #[tokio::test]
+    async fn team_edition_blocks_data_folder_source_create_and_update() {
+        let _lock = crate::common::TRUST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ed = std::env::var("ANCHOR_EDITION").ok();
+        let prev_roots = std::env::var("ANCHOR_ALLOWED_FOLDER_ROOTS").ok();
+        std::env::set_var("ANCHOR_EDITION", "team");
+        std::env::remove_var("ANCHOR_ALLOWED_FOLDER_ROOTS");
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let _ = crate::common::try_open_data_db(&data_dir).unwrap();
+        let settings = Arc::new(crate::settings::SettingsService::new(secret_store(&data_dir)));
+        settings.set_data_dir(dir.path());
+        let state = crate::health::AppState {
+            data_dir: data_dir.clone(),
+            settings: settings.clone(),
+            jobs: crate::jobs::JobManager::new(),
+            csrf_token: "test".to_string(),
+            embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+        };
+
+        let (st, _) = create_handler(
+            State(state),
+            Json(json!({"name": "bad", "connector": "folder", "config": {"path": "/data"}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        match prev_ed {
+            Some(v) => std::env::set_var("ANCHOR_EDITION", v),
+            None => std::env::remove_var("ANCHOR_EDITION"),
+        }
+        match prev_roots {
+            Some(v) => std::env::set_var("ANCHOR_ALLOWED_FOLDER_ROOTS", v),
+            None => std::env::remove_var("ANCHOR_ALLOWED_FOLDER_ROOTS"),
         }
     }
 }

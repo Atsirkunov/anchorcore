@@ -87,6 +87,13 @@ pub struct ListedFile {
     pub len: u64,
 }
 
+impl ListedFile {
+    /// R51.8: file modification time as UTC `DateTime` for `ingested_items.doc_updated_at`.
+    pub fn updated_at(&self) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp_millis(self.mtime_ms as i64)
+    }
+}
+
 /// Stat outcome for one walked file.
 enum Stat {
     File(u64, u64),

@@ -29,7 +29,7 @@ fn noise(len: usize) -> Vec<u8> {
 }
 
 async fn export_archive(srv: &TestServer) -> Vec<u8> {
-    let resp = srv.post("/backup/export", &json!({})).await;
+    let resp = srv.post_ui("/backup/export", &json!({})).await;
     assert_eq!(resp.status(), StatusCode::OK, "POST /backup/export");
     resp.bytes().await.expect("archive bytes").to_vec()
 }

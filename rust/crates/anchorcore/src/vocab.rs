@@ -320,24 +320,59 @@ fn insert_pairs(
 
 /// Manual + marked-file rows, the people-owned glossary (rule rows are
 /// automatic and not listed). Manual first, then by term.
-pub fn list_glossary(conn: &Connection) -> Vec<GlossaryEntry> {
-    let sql = "SELECT v.id, v.term, v.expansion, v.origin, v.item_id, i.external_id \
-               FROM vocabulary v LEFT JOIN ingested_items i ON i.id = v.item_id \
+/// R51.1: file-backed rows honour the caller gate (`open`) and `public_only`;
+/// manual rows are global and never tied to a Sensitive file.
+pub fn list_glossary_gated(conn: &Connection, open: bool, public_only: bool) -> (Vec<GlossaryEntry>, Vec<String>) {
+    let sql = "SELECT v.id, v.term, v.expansion, v.origin, v.item_id, i.external_id, \
+               CASE WHEN v.item_id IS NOT NULL AND (i.id IS NULL OR s.id IS NULL) THEN 'sensitive' ELSE s.label END, \
+               i.sensitive_override \
+               FROM vocabulary v \
+               LEFT JOIN ingested_items i ON i.id = v.item_id \
+               LEFT JOIN sources s ON s.id = i.source_id \
                WHERE v.origin IN ('manual','glossary') \
                ORDER BY v.origin = 'glossary', v.term, v.id LIMIT 5000";
-    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
-    stmt.query_map([], |r| {
-        Ok(GlossaryEntry {
+    let Ok(mut stmt) = conn.prepare(sql) else { return (Vec::new(), Vec::new()) };
+    let rows = match stmt.query_map([], |r| {
+        let entry = GlossaryEntry {
             id: r.get(0)?,
             term: r.get(1)?,
             expansion: r.get(2)?,
             origin: r.get(3)?,
             item_id: r.get(4)?,
             path: r.get(5)?,
-        })
-    })
-    .map(|m| m.filter_map(|r| r.ok()).collect())
-    .unwrap_or_default()
+        };
+        Ok((entry, crate::common::gate_label(r, 6), crate::common::gate_marked(r, 7)))
+    }) {
+        Ok(m) => m,
+        Err(_) => return (Vec::new(), Vec::new()),
+    };
+    let mut out = Vec::new();
+    let mut blocked = Vec::new();
+    for (entry, label, marked) in rows.flatten() {
+        if entry.item_id.is_none() {
+            out.push(entry);
+            continue;
+        }
+        if public_only {
+            if label == "public" && !crate::common::effective_sensitive(&label, marked) {
+                out.push(entry);
+            }
+            continue;
+        }
+        if open {
+            out.push(entry);
+        } else if let Some(reason) = crate::common::cloud_gate_reason(&label, marked) {
+            blocked.push(reason);
+        } else {
+            out.push(entry);
+        }
+    }
+    (out, blocked)
+}
+
+#[allow(dead_code)]
+pub fn list_glossary(conn: &Connection) -> Vec<GlossaryEntry> {
+    list_glossary_gated(conn, true, false).0
 }
 
 /// Add a manual entry. Errors are user-facing `detail` strings.
@@ -408,10 +443,28 @@ fn rules_apply(conn: &Connection) -> bool {
 
 /// Load pairs for a query, project-scoped (`None` = every source; manual
 /// rows apply in every scope). Deterministic id order; bounded.
-fn load_pairs(conn: &Connection, source_ids: Option<&HashSet<i64>>, include_rules: bool) -> Vec<DefinedTerm> {
-    let mut sql = String::from("SELECT term, expansion FROM vocabulary WHERE status = 'active'");
+/// R51.1: when `exclude_sensitive` is true, rows from Sensitive sources or
+/// Sensitive-marked items are excluded in SQL (manual rows stay global).
+fn load_pairs(
+    conn: &Connection,
+    source_ids: Option<&HashSet<i64>>,
+    include_rules: bool,
+    exclude_sensitive: bool,
+) -> Vec<DefinedTerm> {
+    let mut sql = String::from(
+        "SELECT v.term, v.expansion FROM vocabulary v \
+         LEFT JOIN ingested_items i ON i.id = v.item_id \
+         LEFT JOIN sources s ON s.id = COALESCE(i.source_id, v.source_id) \
+         WHERE v.status = 'active'",
+    );
     if !include_rules {
-        sql.push_str(" AND origin != 'rule'");
+        sql.push_str(" AND v.origin != 'rule'");
+    }
+    if exclude_sensitive {
+        sql.push_str(
+            " AND ((v.item_id IS NULL AND v.source_id IS NULL) \
+              OR (COALESCE(s.label, 'sensitive') != 'sensitive' AND COALESCE(i.sensitive_override, 0) != 1))",
+        );
     }
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(ids) = source_ids {
@@ -419,10 +472,10 @@ fn load_pairs(conn: &Connection, source_ids: Option<&HashSet<i64>>, include_rule
             return Vec::new();
         }
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        sql.push_str(&format!(" AND (source_id IS NULL OR source_id IN ({placeholders}))"));
+        sql.push_str(&format!(" AND (v.source_id IS NULL OR v.source_id IN ({placeholders}))"));
         params.extend(ids.iter().map(|id| rusqlite::types::Value::Integer(*id)));
     }
-    sql.push_str(" ORDER BY origin = 'rule', id LIMIT 1000");
+    sql.push_str(" ORDER BY v.origin = 'rule', v.id LIMIT 1000");
     let Ok(mut stmt) = conn.prepare(&sql) else { return Vec::new() };
     stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         Ok(DefinedTerm { term: r.get(0)?, expansion: r.get(1)? })
@@ -440,10 +493,21 @@ pub fn vocab_expansion_terms(
     terms: &[String],
     source_ids: Option<&HashSet<i64>>,
 ) -> Vec<String> {
+    vocab_expansion_terms_gated(conn, terms, source_ids, false)
+}
+
+/// R51.1: gated variant — excludes Sensitive-source and Sensitive-item
+/// vocabulary pairs when `exclude_sensitive` is true.
+pub fn vocab_expansion_terms_gated(
+    conn: &Connection,
+    terms: &[String],
+    source_ids: Option<&HashSet<i64>>,
+    exclude_sensitive: bool,
+) -> Vec<String> {
     if terms.is_empty() {
         return Vec::new();
     }
-    let pairs = load_pairs(conn, source_ids, rules_apply(conn));
+    let pairs = load_pairs(conn, source_ids, rules_apply(conn), exclude_sensitive);
     let term_set: HashSet<&str> = terms.iter().map(|s| s.as_str()).collect();
     let mut out = Vec::new();
     for pair in pairs.iter().take(MAX_QUERY_PAIRS) {
@@ -673,5 +737,34 @@ mod tests {
         add_manual(&conn, "kyc", "know your customer").unwrap();
         let got = known_terms(&conn, &["KYC".to_string(), "AML".to_string()]);
         assert_eq!(got, ["kyc".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn sensitive_glossary_and_pairs_drop_when_gated() {
+        let (_dir, conn) = vocab_db();
+        conn.execute("INSERT INTO sources (name, connector, label) VALUES ('sen','folder','sensitive')", []).unwrap();
+        let sen_sid = conn.last_insert_rowid();
+        let open_item = add_item(&conn, 1, "open.csv");
+        let marked_item = add_item(&conn, 1, "marked.csv");
+        conn.execute("UPDATE ingested_items SET sensitive_override = 1 WHERE id = ?1", [marked_item]).unwrap();
+        let sen_item = add_item(&conn, sen_sid, "sen.csv");
+        add_manual(&conn, "man", "manual entry").unwrap();
+        store_glossary_file(&conn, open_item, 1, &[pair("op", "open term")]).unwrap();
+        store_glossary_file(&conn, marked_item, 1, &[pair("mk", "marked secret")]).unwrap();
+        store_glossary_file(&conn, sen_item, sen_sid, &[pair("sn", "sensitive secret")]).unwrap();
+
+        let (gated, blocked) = list_glossary_gated(&conn, false, false);
+        let terms: Vec<&str> = gated.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(terms, vec!["man", "op"], "gated glossary keeps manual + open only");
+        assert_eq!(blocked.len(), 2, "both sensitive rows audited");
+
+        let query = vec!["man".into(), "op".into(), "mk".into(), "sn".into()];
+        let expanded_gated = vocab_expansion_terms_gated(&conn, &query, None, true);
+        assert!(expanded_gated.contains(&"manual entry".to_string()));
+        assert!(expanded_gated.contains(&"open term".to_string()));
+        assert!(!expanded_gated.contains(&"marked secret".to_string()));
+        assert!(!expanded_gated.contains(&"sensitive secret".to_string()));
+        let expanded_open = vocab_expansion_terms_gated(&conn, &query, None, false);
+        assert_eq!(expanded_open.len(), 4);
     }
 }

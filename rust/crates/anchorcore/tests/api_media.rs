@@ -181,7 +181,7 @@ async fn unplaced_source(srv: &TestServer, name: &str, label: Option<&str>) -> (
     std::fs::write(srv.work.path().join(name).join("flow.png"), PNG).expect("png");
     let sid = source["id"].as_i64().unwrap();
     assert_eq!(srv.sync_and_wait(sid, "sync").await["status"], "done");
-    let listed = srv.get_json(&format!("/media?attribution=none&source_id={sid}")).await;
+    let listed: Value = srv.get_ui(&format!("/media?attribution=none&source_id={sid}")).await.json().await.expect("media");
     assert_eq!(listed["total"], 1, "{listed}");
     let asset = listed["items"][0].clone();
     assert_eq!((asset["path"].as_str(), asset["origin"].as_str()), (Some("flow.png"), Some("file")), "{asset}");
@@ -213,13 +213,13 @@ async fn unplaced_image_caption_answers_and_survives_resync() {
     let uid = asset["asset_id"].as_str().unwrap().to_string();
 
     // Validation happens before any write; unknown uid is a 404.
-    let bad = srv.patch(&format!("/media/{uid}"), &json!({"target": {"item_id": doc, "entity_id": 1}})).await;
+    let bad = srv.patch_ui(&format!("/media/{uid}"), &json!({"target": {"item_id": doc, "entity_id": 1}})).await;
     assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let missing = srv.patch("/media/nope", &json!({"caption": "x"})).await;
+    let missing = srv.patch_ui("/media/nope", &json!({"caption": "x"})).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(srv.get("/media?attribution=bogus").await.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let resp = srv.patch(&format!("/media/{uid}"), &json!({"caption": "Quorvane payout flow: batches clear at midnight", "target": {"item_id": doc}})).await;
+    let resp = srv.patch_ui(&format!("/media/{uid}"), &json!({"caption": "Quorvane payout flow: batches clear at midnight", "target": {"item_id": doc}})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let row: Value = resp.json().await.unwrap();
     assert_eq!((row["attribution"].as_str(), row["target"]["item_id"].as_i64()), (Some("manual"), Some(doc)), "{row}");
@@ -244,11 +244,11 @@ async fn unplaced_image_caption_answers_and_survives_resync() {
 
     // Ignore hides it from answers without deleting it; un-ignore + clear
     // hands it back to the unplaced list.
-    let ignored: Value = srv.patch(&format!("/media/{uid}"), &json!({"ignore": true})).await.json().await.unwrap();
+    let ignored: Value = srv.patch_ui(&format!("/media/{uid}"), &json!({"ignore": true})).await.json().await.unwrap();
     assert_eq!(ignored["attribution"], "ignored");
     assert!(search_caption(&srv).await["hits"].as_array().unwrap().iter().all(|h| h["kind"] != "caption"));
     assert_eq!(srv.get_json("/media?attribution=ignored").await["total"], 1);
-    let cleared: Value = srv.patch(&format!("/media/{uid}"), &json!({"ignore": false, "caption": "", "target": null})).await.json().await.unwrap();
+    let cleared: Value = srv.patch_ui(&format!("/media/{uid}"), &json!({"ignore": false, "caption": "", "target": null})).await.json().await.unwrap();
     assert_eq!((cleared["attribution"].as_str(), cleared["target"].is_null()), (Some("none"), true), "{cleared}");
     assert_eq!(srv.get_json("/media").await["total"], 1);
 
@@ -260,7 +260,7 @@ async fn caption_in_sensitive_source_is_gated_like_its_source() {
     let srv = TestServer::start().await;
     let (_, _, asset) = unplaced_source(&srv, "secret-ledger", Some("sensitive")).await;
     let uid = asset["asset_id"].as_str().unwrap();
-    let resp = srv.patch(&format!("/media/{uid}"), &json!({"caption": "Brennick vault rotation diagram"})).await;
+    let resp = srv.patch_ui(&format!("/media/{uid}"), &json!({"caption": "Brennick vault rotation diagram"})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     for (k, v) in [("answer_base_url", "https://192.0.2.1"), ("answer_api_key", "sk-test")] {
         assert_eq!(srv.put("/settings", &json!({ k: v })).await.status(), StatusCode::OK, "set {k}");

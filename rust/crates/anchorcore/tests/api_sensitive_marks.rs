@@ -118,21 +118,32 @@ fn any_marked(ids: &[i64], c: &Corpus) -> bool {
 }
 
 /// Every read path withholds marked items and refuses when nothing survives.
+/// R51.1: under `public_only`, `sensitive_override = 1` is excluded in SQL so
+/// `/qa/public` and `/qa/search {public_only: true}` return a plain miss
+/// (`refusal: null`, `blocked: 0`), preventing a keyword existence oracle.
 async fn assert_reads_gated(srv: &TestServer, c: &Corpus) {
-    for public_only in [false, true] {
-        let body = post_json(srv, "/qa/search", json!({"query": "zorblax vault rotation", "public_only": public_only})).await;
-        assert!(hit_items(&body, "hits").is_empty(), "search public_only={public_only}: {body}");
-        assert_eq!(body["refusal"], "gated_provider", "{body}");
-        assert!(body["blocked"].as_u64().unwrap_or(0) >= 1, "{body}");
-        // Exact mode shares the gate.
-        let exact = post_json(srv, "/qa/search", json!({"query": MARK, "mode": "exact", "public_only": public_only})).await;
-        assert_eq!(exact["refusal"], "gated_provider", "exact: {exact}");
-    }
-    for path in ["/qa", "/qa/public"] {
-        let body = post_json(srv, path, json!({"question": "How often are the zorblax vault keys rotated?"})).await;
-        assert_eq!(body["refusal"], "gated_provider", "{path}: {body}");
-        assert!(none_marked(&hit_items(&body, "citations"), c), "{path}: {body}");
-    }
+    let body = post_json(srv, "/qa/search", json!({"query": "zorblax vault rotation", "public_only": false})).await;
+    assert!(hit_items(&body, "hits").is_empty(), "search public_only=false: {body}");
+    assert_eq!(body["refusal"], "gated_provider", "{body}");
+    assert!(body["blocked"].as_u64().unwrap_or(0) >= 1, "{body}");
+    let exact = post_json(srv, "/qa/search", json!({"query": MARK, "mode": "exact", "public_only": false})).await;
+    assert_eq!(exact["refusal"], "gated_provider", "exact: {exact}");
+
+    // Public scope: SQL-excluded, zero oracle.
+    let pub_body = post_json(srv, "/qa/search", json!({"query": "zorblax vault rotation", "public_only": true})).await;
+    assert!(hit_items(&pub_body, "hits").is_empty(), "search public_only=true: {pub_body}");
+    assert!(pub_body["refusal"].is_null(), "no oracle refusal on public_only search: {pub_body}");
+    assert_eq!(pub_body["blocked"], 0, "no oracle blocked count on public_only search: {pub_body}");
+    let pub_exact = post_json(srv, "/qa/search", json!({"query": MARK, "mode": "exact", "public_only": true})).await;
+    assert!(hit_items(&pub_exact, "hits").is_empty() && pub_exact["refusal"].is_null(), "exact public_only: {pub_exact}");
+
+    let qa_body = post_json(srv, "/qa", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
+    assert_eq!(qa_body["refusal"], "gated_provider", "/qa: {qa_body}");
+    assert!(none_marked(&hit_items(&qa_body, "citations"), c), "/qa: {qa_body}");
+    let pub_qa = post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
+    assert!(pub_qa["refusal"].is_null(), "no oracle refusal on /qa/public: {pub_qa}");
+    assert!(hit_items(&pub_qa, "citations").is_empty(), "/qa/public: {pub_qa}");
+
     let decisions = srv.get_json("/decisions").await;
     assert!(none_marked(&record_items(&decisions, "decisions"), c), "{decisions}");
     assert!(decisions["blocked"].as_u64().unwrap_or(0) >= 1, "{decisions}");
@@ -166,9 +177,9 @@ async fn assert_reads_flow(srv: &TestServer, c: &Corpus) {
     assert_eq!((body["blocked"].as_u64(), body["refusal"].is_null()), (Some(0), true), "{body}");
     let public = post_json(srv, "/qa/search", json!({"query": "zorblax vault rotation", "public_only": true})).await;
     assert!(none_marked(&hit_items(&public, "hits"), c), "{public}");
-    assert_eq!(public["refusal"], "gated_provider", "{public}");
+    assert!(public["refusal"].is_null() && public["blocked"] == 0, "no oracle on public_only search: {public}");
     let asked = post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
-    assert_eq!(asked["refusal"], "gated_provider", "{asked}");
+    assert!(asked["refusal"].is_null(), "no oracle on /qa/public: {asked}");
     assert!(none_marked(&hit_items(&asked, "citations"), c), "{asked}");
     let decisions = srv.get_json("/decisions?q=zorblax").await;
     assert!(any_marked(&record_items(&decisions, "decisions"), c), "{decisions}");
@@ -209,9 +220,12 @@ async fn sensitive_override_gates_every_read_path_under_untrusted_cloud() {
         "{qa:?}"
     );
 
-    // Clearing the mark lifts the gate.
+    // R50.9: non-UI clearing is forbidden; UI clearing lifts the gate.
     for id in &c.marked {
-        srv.patch(&format!("/items/{id}"), &json!({"sensitive_override": Value::Null})).await;
+        let denied = srv.patch(&format!("/items/{id}"), &json!({"sensitive_override": Value::Null})).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "non-UI clear must be refused");
+        let cleared = srv.patch_ui(&format!("/items/{id}"), &json!({"sensitive_override": Value::Null})).await;
+        assert_eq!(cleared.status(), StatusCode::OK, "UI clear must succeed");
     }
     let after = post_json(&srv, "/qa/search", json!({"query": "zorblax vault rotation"})).await;
     assert!(any_marked(&hit_items(&after, "hits"), &c), "{after}");
@@ -255,7 +269,7 @@ async fn relabel_flips_effective_state_but_override_survives() {
     let decision = items.iter().find(|(p, _)| p.contains("zorblax-decision")).expect("decision item").1;
     let marked = srv.patch(&format!("/items/{decision}"), &json!({"sensitive_override": true})).await;
     assert_eq!(marked.status(), StatusCode::OK);
-    let relabeled = srv.put(&format!("/sources/{sid}"), &json!({"label": "internal"})).await;
+    let relabeled = srv.put_ui(&format!("/sources/{sid}"), &json!({"label": "internal"})).await;
     assert_eq!(relabeled.status(), StatusCode::OK);
     let body = post_json(&srv, "/qa/search", json!({"query": "zorblax vault rotation"})).await;
     let ids = hit_items(&body, "hits");
@@ -374,7 +388,7 @@ async fn sensitive_override_skips_untrusted_embedder_on_backup_reembed() {
     let origin = TestServer::start().await;
     let (_, items) = corpus(&origin, "archived", None).await;
     mark(&origin, &items).await;
-    let resp = origin.post("/backup/export", &json!({})).await;
+    let resp = origin.post_ui("/backup/export", &json!({})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let archive = resp.bytes().await.unwrap().to_vec();
 

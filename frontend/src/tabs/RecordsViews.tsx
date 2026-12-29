@@ -4,13 +4,59 @@
 // tools until restored) and find disputed rows under the "Disputed" filter.
 import { useCallback, useEffect, useState } from "react";
 import { api, errMsg } from "../api";
+import { DocumentDrawer } from "../components/DocumentDrawer";
 import { theme, radius } from "../theme";
 import type { ActionFilters, ActionRecord, DecisionRecord, RecordProvenance } from "../types";
 
-function Provenance({ p }: { p: RecordProvenance }) {
+function safeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
+  } catch {
+    // not an absolute URL
+  }
+  return null;
+}
+
+function Provenance({ p, onOpenItem }: { p: RecordProvenance; onOpenItem: (itemId: number, title?: string) => void }) {
   const where = p.path || p.title || `item #${p.item_id}`;
+  const externalUrl = safeExternalUrl(p.source_ref) ?? safeExternalUrl(p.path);
+  const titleAttr = `item #${p.item_id}${p.chunk_id ? ` · chunk #${p.chunk_id}` : ""}`;
+  if (externalUrl) {
+    return (
+      <span style={styles.provenanceWrap} title={titleAttr}>
+        <a href={externalUrl} target="_blank" rel="noopener noreferrer" style={styles.provenanceLink}>
+          {where} ↗
+        </a>
+        {p.item_id > 0 && (
+          <button
+            type="button"
+            style={styles.previewBtn}
+            onClick={() => onOpenItem(p.item_id, p.title || where)}
+          >
+            Preview
+          </button>
+        )}
+      </span>
+    );
+  }
+  if (p.item_id > 0) {
+    return (
+      <button
+        type="button"
+        style={styles.provenanceBtn}
+        title={titleAttr}
+        onClick={() => onOpenItem(p.item_id, p.title || where)}
+      >
+        {where}
+      </button>
+    );
+  }
   return (
-    <span style={styles.provenance} title={`item #${p.item_id}${p.chunk_id ? ` · chunk #${p.chunk_id}` : ""}`}>
+    <span style={styles.provenance} title={titleAttr}>
       {where}
     </span>
   );
@@ -103,14 +149,22 @@ function statusBadgeStyle(d: DecisionRecord): React.CSSProperties {
   return { ...styles.badge, background: theme.amberBg, color: theme.amber };
 }
 
-function DecisionRow({ d, onStatus }: { d: DecisionRecord; onStatus: (id: number, status: string) => void }) {
+function DecisionRow({
+  d,
+  onStatus,
+  onOpenItem,
+}: {
+  d: DecisionRecord;
+  onStatus: (id: number, status: string) => void;
+  onOpenItem: (itemId: number, title?: string) => void;
+}) {
   return (
     <div style={{ ...styles.card, opacity: d.current ? 1 : 0.7 }}>
       <div style={styles.rowHead}>
         {d.record_id && <span style={styles.recordId}>{d.record_id}</span>}
         <span style={statusBadgeStyle(d)}>{d.status || "unknown"}</span>
         {d.owner && <span style={styles.meta}>Owner: {d.owner}</span>}
-        <Provenance p={d.provenance} />
+        <Provenance p={d.provenance} onOpenItem={onOpenItem} />
       </div>
       <div style={{ ...styles.summary, textDecoration: d.current ? "none" : "line-through" }}>{d.summary}</div>
       {(d.superseded_by || d.supersedes.length > 0) && (
@@ -130,6 +184,7 @@ export function DecisionsView() {
   const [status, setStatus] = useState("current");
   const [q, setQ] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ itemId: number; title?: string } | null>(null);
 
   const load = useCallback(() => {
     const filters = status === DISPUTED ? { disputed: true } : { status: status === "all" ? undefined : status };
@@ -173,10 +228,20 @@ export function DecisionsView() {
       ) : (
         <div style={styles.list}>
           {rows.map((d) => (
-            <DecisionRow key={d.entity_id} d={d} onStatus={(id, s) => setRows((rs) => withStatus(rs, id, s))} />
+            <DecisionRow
+              key={d.entity_id}
+              d={d}
+              onStatus={(id, s) => setRows((rs) => withStatus(rs, id, s))}
+              onOpenItem={(itemId, title) => setPreview({ itemId, title })}
+            />
           ))}
         </div>
       )}
+      <DocumentDrawer
+        itemId={preview?.itemId ?? null}
+        title={preview?.title}
+        onClose={() => setPreview(null)}
+      />
     </div>
   );
 }
@@ -185,7 +250,17 @@ function isOverdue(a: ActionRecord, today: string): boolean {
   return !a.done && /^\d{4}-\d{2}-\d{2}/.test(a.due) && a.due.slice(0, 10) < today;
 }
 
-function ActionRow({ a, today, onStatus }: { a: ActionRecord; today: string; onStatus: (id: number, status: string) => void }) {
+function ActionRow({
+  a,
+  today,
+  onStatus,
+  onOpenItem,
+}: {
+  a: ActionRecord;
+  today: string;
+  onStatus: (id: number, status: string) => void;
+  onOpenItem: (itemId: number, title?: string) => void;
+}) {
   const overdue = isOverdue(a, today);
   return (
     <div style={styles.card}>
@@ -195,7 +270,7 @@ function ActionRow({ a, today, onStatus }: { a: ActionRecord; today: string; onS
         </span>
         <span style={styles.meta}>{a.owner || "No owner"}</span>
         {a.due && <span style={{ ...styles.meta, color: overdue ? theme.red : theme.textDim }}>Due {a.due}{overdue ? " (overdue)" : ""}</span>}
-        <Provenance p={a.provenance} />
+        <Provenance p={a.provenance} onOpenItem={onOpenItem} />
       </div>
       <div style={{ ...styles.summary, textDecoration: a.done ? "line-through" : "none" }}>{a.task}</div>
       <DisputeControl entityId={a.entity_id} reviewStatus={a.review_status} onStatus={onStatus} />
@@ -210,6 +285,7 @@ export function ActionsView() {
   const [state, setState] = useState<NonNullable<ActionFilters["state"]> | typeof DISPUTED>("open");
   const [overdue, setOverdue] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ itemId: number; title?: string } | null>(null);
   const today = new Date().toISOString().slice(0, 10);
 
   const load = useCallback(() => {
@@ -252,10 +328,21 @@ export function ActionsView() {
       ) : (
         <div style={styles.list}>
           {rows.map((a) => (
-            <ActionRow key={a.entity_id} a={a} today={today} onStatus={(id, s) => setRows((rs) => withStatus(rs, id, s))} />
+            <ActionRow
+              key={a.entity_id}
+              a={a}
+              today={today}
+              onStatus={(id, s) => setRows((rs) => withStatus(rs, id, s))}
+              onOpenItem={(itemId, title) => setPreview({ itemId, title })}
+            />
           ))}
         </div>
       )}
+      <DocumentDrawer
+        itemId={preview?.itemId ?? null}
+        title={preview?.title}
+        onClose={() => setPreview(null)}
+      />
     </div>
   );
 }
@@ -269,6 +356,29 @@ const styles: Record<string, React.CSSProperties> = {
   badge: { fontSize: 10, fontFamily: theme.sans, padding: "0.15rem 0.5rem", borderRadius: radius, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" },
   meta: { fontSize: 12, color: theme.textDim },
   provenance: { fontSize: 11, fontFamily: theme.mono, color: theme.textMuted, marginLeft: "auto" },
+  provenanceWrap: { display: "inline-flex", alignItems: "center", gap: 6, marginLeft: "auto" },
+  provenanceLink: { fontSize: 11, fontFamily: theme.mono, color: theme.textMuted },
+  provenanceBtn: {
+    marginLeft: "auto",
+    background: "none",
+    border: "none",
+    padding: 0,
+    fontSize: 11,
+    fontFamily: theme.mono,
+    color: theme.textMuted,
+    cursor: "pointer",
+    textDecoration: "underline",
+    textUnderlineOffset: 2,
+  },
+  previewBtn: {
+    padding: "0.1rem 0.4rem",
+    borderRadius: radius,
+    border: `1px solid ${theme.border}`,
+    background: theme.buttonBg,
+    color: theme.textMuted,
+    cursor: "pointer",
+    fontSize: 10,
+  },
   summary: { fontSize: 15, fontFamily: theme.serif, color: theme.text },
   notice: { fontSize: 12, color: theme.amber, background: theme.amberBg, padding: "0.4rem 0.6rem", borderRadius: radius },
   disputeRow: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 6 },

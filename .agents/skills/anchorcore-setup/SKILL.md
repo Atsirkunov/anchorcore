@@ -1,6 +1,6 @@
 ---
 name: anchorcore-setup
-description: Install, update, launch, connect, and fully configure AnchorCore (local-first company memory) through its local REST API — always check the installed build and any installer copy on the PC against the newest GitHub release and update when stale, first-run setup on Windows/macOS/Linux, who writes answers (the user's agent, local Ollama, or the user's own OpenAI-compatible AI), embedding models, sources (folder, Jira, Linear, Google Drive, generic REST), source labels and cloud-trust rules, projects, per-document Sensitive marking, MCP agent connection (REST-API fallback when MCP can't be installed), and end-to-end verification of cited answers. Use when the user asks to set up, configure, install, update, upgrade, connect, audit, or troubleshoot AnchorCore; add their documents or trackers to it; point its answers at their own model; or asks why answers are context-only, keyword-only, or uncited.
+description: Install, update, launch, connect, and fully configure AnchorCore (local-first company memory) through its local REST API — always check the installed build and any installer copy on the PC against the newest GitHub release and update when stale, first-run setup on Windows/macOS/Linux, who writes answers (the user's agent, local Ollama, or the user's own OpenAI-compatible AI), embedding models, sources (folder, Jira, Linear, Google Drive, Miro, generic REST), source labels and cloud-trust rules, projects, per-document Sensitive marking, MCP agent connection (REST-API fallback when MCP can't be installed), and end-to-end verification of cited answers. Use when the user asks to set up, configure, install, update, upgrade, connect, audit, or troubleshoot AnchorCore; add their documents or trackers to it; point its answers at their own model; or asks why answers are context-only, keyword-only, or uncited.
 ---
 
 # AnchorCore setup
@@ -201,9 +201,10 @@ environment"). If the user is not comfortable sharing, use a local model.
 | Connector | `config` fields |
 |---|---|
 | `folder` | `path` (absolute). A watcher auto-syncs edits. |
-| `jira` | `base_url`, `email`, `token`, `project` (keys, comma-separated). The project-picker endpoint is a stub in current builds — ask the user for keys. |
+| `jira` | `base_url`, `email`, `token`, `project` (keys, comma-separated). List accessible projects with `POST /sources/jira/projects {"base_url","email","token"}` (or pass `source_id` + `token: "***set***"` for a saved source) → `[{key, name}]`. |
 | `linear` | `api_key`, `team` (`ENG` or `ENG,PM`) |
 | `gdrive` | `folder_id`, `token` (OAuth bearer) |
+| `miro` | `token` (access token), `boards` (board IDs, comma-separated or JSON array) and/or `team_id` (all boards of the team), optional `base_url` (default `https://api.miro.com`). |
 | `rest` | `base_url`, `list_path`, `method` (`GET`/`POST`), `auth_mode` (`none`/`bearer`/`basic`/`header`) plus `token` / `email`+`password` / `header_name`+`api_key`; `items_path`; `map_id`, `map_title`, `map_text` (comma-separated pointers), `map_author`, `map_updated`; pagination `page_mode` (`none`/`token`/`page`/`offset`) + params; `since_param`; `ref_prefix` |
 
 For `rest`, always preview first:
@@ -217,10 +218,11 @@ mapped docs without saving. Fix the mapping, then create.
 
 Then sync: `POST /sources/{id}/sync` → poll `GET /sources/jobs/{id}` until
 `done` or `failed` (two jobs run at once; one job per source). `POST
-/sources/{id}/reclassify` re-runs understanding. For a first demo, index the
-repo's `sample/` corpus (release zips do not include it; clone
-`--depth 1 --filter=blob:none --sparse`, `sparse-checkout set sample`) and ask
-"what was decided about instant payments, and why?".
+/sources/{id}/reclassify` re-runs understanding. For a first demo, call
+`POST /system/sample` — the binary embeds the `sample/` corpus and writes any
+missing files to `{data_dir}/sample` (idempotent, never overwrites existing
+files), returning its folder path ready for a `folder` source — then sync it
+and ask "what was decided about instant payments, and why?".
 
 ## 4. Projects, Sensitive marks, review (as needed)
 
@@ -266,9 +268,10 @@ the user first. Manual equivalents (for harnesses the endpoint doesn't know):
 - opencode: `mcp.servers.anchorcore = {"type":"local","command":["<path>","mcp"]}`
 - Codex (TOML): `[mcp_servers.anchorcore]`, `command = "<path>"`, `args = ["mcp"]`
 
-Verify after a harness restart: `tools/list` shows the 9 read-only tools
-(`ask`, `search`, `decisions`, `actions`, `get_asset`, `get_entity`,
-`get_source`, `list_sources`, `memory_status`), and `search "…"` returns cited
+Verify after a harness restart: `tools/list` shows the 12 read-only tools
+(`ask`, `search`, `decisions`, `actions`, `list_items`, `get_item`,
+`get_outline`, `get_asset`, `get_entity`, `get_source`, `list_sources`,
+`memory_status`), and `search "…"` returns cited
 chunks. Calls are audited (rows under `/system/errors?component=mcp`;
 `GET /system/mcp` reports the counter).
 

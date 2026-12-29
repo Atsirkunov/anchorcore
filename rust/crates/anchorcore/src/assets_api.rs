@@ -110,23 +110,40 @@ pub async fn media_handler(State(state): State<AppState>, Path(uid): Path<String
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
-pub async fn list_handler(State(state): State<AppState>, Query(q): Query<crate::captions::ListQuery>) -> Result<Json<serde_json::Value>, ApiError> {
+pub async fn list_handler(
+    State(state): State<AppState>,
+    Query(q): Query<crate::captions::ListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let data_dir = state.data_dir.clone();
+    let open = crate::read_gate::Gate::from_request(&headers, &state.settings).open();
     let res = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        crate::captions::list(&conn, &q)
+        crate::captions::list_gated(&conn, &q, open)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))?;
-    res.map(Json).map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": msg}))))
+    let (body, blocked) = res.map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": msg}))))?;
+    if !blocked.is_empty() {
+        crate::answer::record_gate_event(&state.data_dir, &blocked).await;
+    }
+    Ok(Json(body))
 }
 
 pub async fn patch_handler(
     State(state): State<AppState>,
     Path(uid): Path<String>,
+    headers: HeaderMap,
     Json(patch): Json<crate::captions::Patch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use crate::captions::PatchError;
+    // R46.12 + R51.1: captions are people-only — require UI authorization.
+    if !crate::read_gate::caller_is_ui(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Image captions can only be edited from the AnchorCore app UI"})),
+        ));
+    }
     let data_dir = state.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);

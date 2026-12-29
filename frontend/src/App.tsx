@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { settingsSection, useRoute, type Tab } from "./useRoute";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { useAuth } from "./authState";
 import { followSystem, readMode } from "./themeMode";
@@ -50,6 +50,16 @@ export default function App() {
   const { projects } = useProjects();
   // R50.3: null in personal mode (no auth), so the header is unchanged there.
   const auth = useAuth();
+  const queryClient = useQueryClient();
+  // R51.6: AskTab stays mounted across tab switches; refresh its sources list
+  // whenever the user returns to Ask (e.g. after adding/removing in Library).
+  const prevTab = useRef<Tab>(tab);
+  useEffect(() => {
+    if (prevTab.current !== "ask" && tab === "ask") {
+      void queryClient.invalidateQueries({ queryKey: ["sources"] });
+    }
+    prevTab.current = tab;
+  }, [tab, queryClient]);
 
   // B37: health + running-jobs polling via TanStack Query (replaces setInterval)
   const { data: health, isError: healthError } = useQuery({
@@ -111,6 +121,7 @@ export default function App() {
           onClose={() => {
             localStorage.setItem("wizard-dismissed", "1");
             setShowWizard(false);
+            void queryClient.invalidateQueries({ queryKey: ["sources"] });
           }}
         />
       )}

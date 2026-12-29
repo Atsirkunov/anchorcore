@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api, errMsg, RequestAbortedError } from "../api";
 import { theme, radius } from "../theme";
 import type { AskResponse, AskTurn, Project } from "../types";
@@ -40,32 +41,25 @@ export function AskTab({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [publicOnly, setPublicOnly] = useState(false);
-  const [sourceCount, setSourceCount] = useState<number | null>(null);
+  const { data: sources } = useQuery({
+    queryKey: ["sources"],
+    queryFn: () => api.listSources(),
+  });
+  const sourceCount = sources ? sources.length : null;
   // folder roots, so citations read "specs/runbook.md" instead of an absolute path
-  const [roots, setRoots] = useState<string[]>([]);
+  // R48.14: folder roots come from the masked config on the list.
+  const roots = useMemo(
+    () =>
+      (sources ?? [])
+        .filter((s) => s.connector === "folder")
+        .map((s) => s.config?.path)
+        .filter((p): p is string => !!p),
+    [sources],
+  );
   const abortRef = useRef<AbortController | null>(null);
   const docCount = useDocCount(sourceCount);
   const starters = useStarters(roots, sourceCount, docCount, projectId);
   const sizeLine = librarySizeLine(docCount, sourceCount);
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .listSources()
-      .then((sources) => {
-        if (cancelled) return;
-        setSourceCount(sources.length);
-        // R48.14: folder roots come from the masked config on the list.
-        const folders = sources.filter((s) => s.connector === "folder");
-        setRoots(folders.map((s) => s.config?.path).filter((p): p is string => !!p));
-      })
-      .catch(() => {
-        if (!cancelled) setSourceCount(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   async function submit(text: string = question) {
     if (!text.trim() || busy) return;

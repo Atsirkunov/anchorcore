@@ -10,7 +10,7 @@
 //! `code` still skips extraction entirely (R33.2). Legacy 8-way `doc_type`
 //! values and legacy `document`-kind rows pass through read-only.
 
-use regex::Regex;
+use regex::RegexSetBuilder;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
@@ -18,8 +18,10 @@ use crate::settings::SettingsService;
 
 /// R33.6 record markers (owner Q1(a) broadened set): the old detect_rules
 /// markers plus agreed/decided/approved, `**Status:**` verdict lines,
-/// `# Decision` titles, and revisit triggers — all word-boundaried, run
-/// over the lowercased 12k head. `decision logging` ≠ `decision log`.
+/// `# Decision` titles, and revisit triggers — all word-boundaried,
+/// case-insensitive over the full document text (R51.17 removed the 12k
+/// head truncation so late decisions/action items aren't skipped).
+/// `decision logging` ≠ `decision log`.
 const RECORD_PATTERNS: &[&str] = &[
     r"\battendees\b",
     r"\bagenda\b",
@@ -42,14 +44,19 @@ const RECORD_PATTERNS: &[&str] = &[
     r"(?m)^\*\*action items?:?\*\*:?\s*$",
 ];
 
-/// R33.6 deterministic bucket assignment: markers → `record`, everything
-/// else → `reference`. No LLM, no trust gate — a pure function of the text.
-/// `code` is assigned by the pipeline's extension fast path, never here.
+/// R33.6/R51.17 deterministic bucket assignment: markers anywhere in the
+/// document → `record`, everything else → `reference`. No LLM, no trust
+/// gate — a pure function of the text. `code` is assigned by the pipeline's
+/// extension fast path, never here.
 pub fn assign_bucket(text: &str) -> String {
-    static RECORD_RES: OnceLock<Vec<Regex>> = OnceLock::new();
-    let res = RECORD_RES.get_or_init(|| RECORD_PATTERNS.iter().map(|p| Regex::new(p).unwrap()).collect());
-    let head: String = text.chars().take(12000).collect::<String>().to_lowercase();
-    if res.iter().any(|re| re.is_match(&head)) {
+    static RECORD_SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    let set = RECORD_SET.get_or_init(|| {
+        RegexSetBuilder::new(RECORD_PATTERNS)
+            .case_insensitive(true)
+            .build()
+            .unwrap()
+    });
+    if set.is_match(text) {
         "record".to_string()
     } else {
         "reference".to_string()
@@ -289,6 +296,21 @@ mod tests {
     fn bucket_empty_and_plain_prose_default_reference() {
         assert_eq!(assign_bucket(""), "reference");
         assert_eq!(assign_bucket("The widget renders blue panels on load."), "reference");
+    }
+
+    #[test]
+    fn bucket_long_doc_finds_late_markers() {
+        // R51.17: decisions and action items past 12,000 chars must still
+        // bucket the document as `record`.
+        let filler = "The widget renders blue panels on load and logs latency metrics.\n".repeat(250);
+        assert!(filler.chars().count() > 15_000);
+        assert_eq!(assign_bucket(&filler), "reference");
+
+        let late_decision = format!("{filler}\n# Decision: Migrate to Postgres — D0042\n\n**Status:** Approved\n**Owner:** @alice\n");
+        assert_eq!(assign_bucket(&late_decision), "record");
+
+        let late_actions = format!("{filler}\n## Action items\n- [ ] @bob: verify failover\n");
+        assert_eq!(assign_bucket(&late_actions), "record");
     }
 
     #[test]

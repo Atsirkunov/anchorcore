@@ -68,7 +68,7 @@ pub async fn create_handler(State(state): State<AppState>, Json(payload): Json<P
     tokio::task::spawn_blocking(move || {
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
         let source_ids = checked_source_ids(&conn, &source_ids)?;
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
         tx.execute("INSERT INTO projects (name, uid) VALUES (?1, ?2)", rusqlite::params![name, crate::db::new_uid()]).map_err(db_err)?;
         let pid = tx.last_insert_rowid();
         set_project_sources(&tx, pid, &source_ids)?;
@@ -158,7 +158,7 @@ fn patch_project(data_dir: &str, project_id: i64, payload: ProjectUpdate) -> Res
         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"detail":"project name cannot be empty"}))));
     }
     let source_ids = payload.source_ids.map(|ids| checked_source_ids(&conn, &ids)).transpose()?;
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
     write_project_patch(&tx, project_id, name, payload.is_default == Some(true), source_ids)?;
     tx.commit().map_err(db_err)?;
     Ok(Json(read_project(&conn, project_id)?))
@@ -183,7 +183,7 @@ pub async fn delete_handler(State(state): State<AppState>, Path(project_id): Pat
     tokio::task::spawn_blocking(move || {
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
         read_project(&conn, project_id)?;
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
         tx.execute("DELETE FROM project_sources WHERE project_id = ?1", [project_id]).map_err(db_err)?;
         tx.execute("DELETE FROM projects WHERE id = ?1", [project_id]).map_err(db_err)?;
         tx.commit().map_err(db_err)?;

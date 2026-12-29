@@ -303,15 +303,7 @@ impl Scheduler {
         let updates: Vec<(i64, Vec<u8>)> = batch.iter().map(|(id, _, _)| *id).zip(vectors).map(|(id, v)| (id, pack_single(&v))).collect();
         let embedded = updates.len();
         let embedder = self.embedder.clone();
-        run_db(&data_dir, move |conn| {
-            for (cid, blob) in &updates {
-                conn.execute("UPDATE chunks SET embedding=?1 WHERE id=?2", rusqlite::params![blob, cid]).map_err(|e| e.to_string())?;
-                // R45.5: also stamps `embed_fp` (overwriting a stale one).
-                embedder.stamp_embed_fp(conn, *cid, blob)?;
-            }
-            Ok(())
-        })
-        .await?;
+        run_db(&data_dir, move |conn| embedder.write_embeddings(conn, &updates)).await?;
         Ok((embedded, next_cursor))
     }
 }

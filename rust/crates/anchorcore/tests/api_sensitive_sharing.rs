@@ -309,3 +309,56 @@ async fn embed_switch_opens_ingest_backfill_and_reembed() {
     let imported: i64 = target.db().query_row("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'sensitive_share_%'", [], |r| r.get(0)).unwrap();
     assert_eq!(imported, 1, "only the target's own switch exists — none imported");
 }
+
+#[tokio::test]
+async fn spoofed_ui_header_and_cross_port_origin_are_refused() {
+    let srv = TestServer::start().await;
+    let (_, item) = sensitive_source(&srv, "spoof-guard").await;
+
+    // R51.2: spoofed X-Anchor-Client: ui without or with wrong X-Anchor-UI-Token
+    // is refused 403 on PUT /settings/sensitive-sharing.
+    for tok in [None, Some("00000000000000000000000000000000")] {
+        let mut req = srv
+            .client
+            .put(srv.url("/settings/sensitive-sharing"))
+            .header("X-CSRF-Token", srv.csrf())
+            .header("X-Anchor-Client", "ui")
+            .json(&json!({"agents": true}));
+        if let Some(t) = tok {
+            req = req.header("X-Anchor-UI-Token", t);
+        }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::FORBIDDEN, "spoofed PUT tok={tok:?}");
+    }
+
+    // Same spoofed headers remain gated on Sensitive item reads, while real UI succeeds.
+    for tok in [None, Some("wrong-token")] {
+        let mut req = srv
+            .client
+            .get(srv.url(&format!("/items/{item}")))
+            .header("X-Anchor-Client", "ui");
+        if let Some(t) = tok {
+            req = req.header("X-Anchor-UI-Token", t);
+        }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::FORBIDDEN, "spoofed GET tok={tok:?}");
+    }
+    assert_eq!(srv.get_ui(&format!("/items/{item}")).await.status(), StatusCode::OK);
+
+    // R51.2: cross-port loopback Origin is refused 403; same-port Origin is allowed.
+    let other_port = if srv.port == 9999 { 9998 } else { 9999 };
+    let cross = srv
+        .client
+        .get(srv.url("/health"))
+        .header("Origin", format!("http://localhost:{other_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    let same = srv
+        .client
+        .get(srv.url("/health"))
+        .header("Origin", format!("http://localhost:{}", srv.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same.status(), StatusCode::OK);
+}

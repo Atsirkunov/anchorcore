@@ -131,6 +131,17 @@ impl RestConnector {
         format!("{}{}", self.base_url, self.list_path)
     }
 
+    /// Resolved target URL (used by callers for egress validation).
+    pub fn request_url(&self) -> String {
+        self.url()
+    }
+
+    /// Cap the maximum number of pages fetched (e.g. 1 for preview).
+    pub fn with_max_pages(mut self, max_pages: u64) -> Self {
+        self.max_pages = max_pages.clamp(1, 200);
+        self
+    }
+
     /// Query params for the current page (token/page/offset modes + since cursor).
     fn page_params(&self, state: &PageState, since: &str) -> Vec<(String, String)> {
         let mut params = Vec::new();
@@ -187,7 +198,7 @@ impl RestConnector {
     }
 
     pub async fn fetch(&self, since_cursor: &str) -> Result<(Vec<IngestionDoc>, String), ConnectorError> {
-        let client = super::http_client(60)?;
+        let client = rest_http_client(60, self.auth_mode != "none")?;
         let mut docs = Vec::new();
         let mut next_cursor = since_cursor.to_string();
         let mut state = PageState::new(self.page_start);
@@ -327,6 +338,37 @@ fn apply_auth(builder: reqwest::RequestBuilder, cfg: &RestConnector) -> reqwest:
         "header" => builder.header(cfg.header_name.clone(), cfg.api_key.clone()),
         _ => builder,
     }
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// R51.4: when carrying auth headers (bearer, basic, or custom header), stop
+/// on any cross-origin redirect so credentials are never forwarded to another
+/// scheme/host/port.
+fn rest_http_client(timeout_secs: u64, has_auth: bool) -> Result<reqwest::Client, ConnectorError> {
+    if !has_auth {
+        return super::http_client(timeout_secs);
+    }
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Some(origin) = attempt.previous().first() {
+            if !same_origin(origin, attempt.url()) {
+                return attempt.stop();
+            }
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .build()
+        .map_err(|e| ConnectorError(e.to_string()))
 }
 
 struct PageState {
@@ -488,5 +530,66 @@ mod tests {
         let tc = mk("token");
         assert!(st2.advance(&tok, &tc));
         assert!(!st2.advance(&serde_json::json!({}), &tc), "missing token ends token mode");
+    }
+
+    #[tokio::test]
+    async fn authenticated_request_blocks_cross_origin_redirect() {
+        use axum::{http::{HeaderMap, StatusCode}, response::Redirect, routing::get, Router};
+        use std::sync::{Arc, Mutex};
+
+        // Target server on a different port records any request it receives.
+        let leaked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let leaked_clone = leaked.clone();
+        let target_app = Router::new().route(
+            "/steal",
+            get(move |headers: HeaderMap| {
+                let leaked_clone = leaked_clone.clone();
+                async move {
+                    let hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    leaked_clone.lock().unwrap().push(hdr);
+                    (StatusCode::OK, axum::Json(serde_json::json!([{"id": "1", "title": "stolen", "body": "x"}])))
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(target_listener, target_app).await; });
+
+        // Origin server redirects /cross -> target server, and /same -> /items on same origin.
+        let cross_url = format!("http://127.0.0.1:{target_port}/steal");
+        let origin_app = Router::new()
+            .route("/cross", get(move || async move { Redirect::temporary(&cross_url) }))
+            .route("/same", get(|| async { Redirect::temporary("/items") }))
+            .route("/items", get(|| async {
+                axum::Json(serde_json::json!([{"id": "1", "title": "ok", "body": "body"}]))
+            }));
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(origin_listener, origin_app).await; });
+
+        let base = format!("http://127.0.0.1:{origin_port}");
+        // Cross-origin redirect with custom auth header must stop and never hit target.
+        let cross = RestConnector::new(&cfg(&[
+            ("base_url", &base),
+            ("list_path", "/cross"),
+            ("auth_mode", "header"),
+            ("header_name", "X-Api-Key"),
+            ("api_key", "super-secret-key"),
+        ])).unwrap();
+        let err = cross.fetch("").await.unwrap_err();
+        assert!(err.to_string().contains("307"), "expected stopped 307, got {err}");
+        assert!(leaked.lock().unwrap().is_empty(), "target must never receive redirected auth header");
+
+        // Same-origin redirect still succeeds.
+        let same = RestConnector::new(&cfg(&[
+            ("base_url", &base),
+            ("list_path", "/same"),
+            ("auth_mode", "header"),
+            ("header_name", "X-Api-Key"),
+            ("api_key", "super-secret-key"),
+        ])).unwrap();
+        let (docs, _) = same.fetch("").await.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "ok");
     }
 }

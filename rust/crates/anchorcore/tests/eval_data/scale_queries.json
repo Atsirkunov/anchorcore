@@ -1,0 +1,124 @@
+{
+  "_comment": "R51.10 scale-stress eval queries: unanswerable queries (for passes_relevance_gate abstention / false-positive rate) and targeted R51.8/R51.9 stress probes. Kept separate from eval.json so retrieval_eval.rs stays untouched.",
+  "unanswerable": [
+    {
+      "id": "unans-01-istio-mtls",
+      "category": "zero_overlap",
+      "query": "how do we rotate Istio mutual TLS mesh certificates"
+    },
+    {
+      "id": "unans-02-gdpr-erasure",
+      "category": "zero_overlap",
+      "query": "what is our GDPR Article 17 erasure turnaround SLA"
+    },
+    {
+      "id": "unans-03-snowflake-suspend",
+      "category": "zero_overlap",
+      "query": "what auto-suspend timeout is set on Snowflake analytics warehouses"
+    },
+    {
+      "id": "unans-04-apns-cert",
+      "category": "zero_overlap",
+      "query": "when does the Apple APNs push notification certificate expire"
+    },
+    {
+      "id": "unans-05-graphql-fed",
+      "category": "zero_overlap",
+      "query": "which team owns GraphQL federation subgraph schema stitching"
+    },
+    {
+      "id": "unans-06-kafka-compaction",
+      "category": "zero_overlap",
+      "query": "what log compaction retention window is configured on Kafka topics"
+    },
+    {
+      "id": "unans-07-terraform-lock",
+      "category": "zero_overlap",
+      "query": "where is the DynamoDB table for Terraform state locking"
+    },
+    {
+      "id": "unans-08-android-proguard",
+      "category": "zero_overlap",
+      "query": "why did Android ProGuard obfuscation strip serialization annotations"
+    },
+    {
+      "id": "unans-09-soc2-auditor",
+      "category": "zero_overlap",
+      "query": "which external firm conducts our annual SOC2 Type II audit"
+    },
+    {
+      "id": "unans-10-clickhouse-ttl",
+      "category": "zero_overlap",
+      "query": "how are ClickHouse materialized view TTL partitions pruned"
+    },
+    {
+      "id": "unans-11-prod-gpu-quota",
+      "category": "partial_overlap",
+      "query": "what is the production GPU inference cluster quota for vision models"
+    },
+    {
+      "id": "unans-12-billing-vat-japan",
+      "category": "partial_overlap",
+      "query": "how does billing handle Japanese JCT consumption tax invoices"
+    },
+    {
+      "id": "unans-13-checkout-crypto",
+      "category": "partial_overlap",
+      "query": "does checkout accept USDC stablecoin settlement on Solana"
+    },
+    {
+      "id": "unans-14-deploy-helm-argo",
+      "category": "partial_overlap",
+      "query": "how do we configure ArgoCD canary wave weights for production deploy"
+    },
+    {
+      "id": "unans-15-session-webauthn",
+      "category": "partial_overlap",
+      "query": "are hardware YubiKey WebAuthn passkeys required for session login"
+    },
+    {
+      "id": "unans-16-alert-datadog-slo",
+      "category": "partial_overlap",
+      "query": "what Datadog burn-rate threshold triggers a payments SLO alert"
+    },
+    {
+      "id": "unans-17-flag-launchdarkly",
+      "category": "partial_overlap",
+      "query": "how are LaunchDarkly targeting segments synced across environments"
+    },
+    {
+      "id": "unans-18-pagination-relay",
+      "category": "partial_overlap",
+      "query": "does our Relay GraphQL connection spec support backward cursor pagination"
+    },
+    {
+      "id": "unans-19-proration-seats-sso",
+      "category": "partial_overlap",
+      "query": "how does SCIM Okta deprovisioning interact with annual seat proration"
+    },
+    {
+      "id": "unans-20-escrow-cryptocurrency",
+      "category": "partial_overlap",
+      "query": "which multisig hardware custodian holds smart-contract escrow keys"
+    }
+  ],
+  "probes": {
+    "near_duplicate": {
+      "id": "r51-8-prd-dedupe",
+      "query": "what are the merchant payout settlement cutoffs in the phoenix ledger PRD",
+      "cluster_prefix": "docs/prd/PRD-phoenix-v",
+      "companion_file": "docs/specs/phoenix-ledger-sla.md"
+    },
+    "filename_limit": {
+      "id": "r51-9-filename-limit25",
+      "query": "what upstream timeout is configured in router-policy.yml",
+      "target_file": "services/edge/prod/router-policy.yml"
+    },
+    "path_prefix": {
+      "id": "r51-9-deep-path-prefix",
+      "query": "how does ledger reconciliation handle overnight settlement variance",
+      "path_prefix": "org/platform/payments/ledger/settlement/",
+      "target_file": "org/platform/payments/ledger/settlement/reconciliation-guide.md"
+    }
+  }
+}

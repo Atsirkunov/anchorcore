@@ -84,9 +84,23 @@ export function SourceRow({
   function configSummary(): string {
     if (source.connector === "folder") return config.path ? config.path : "folder source";
     if (source.connector === "gdrive") return config.folder_id ? `Drive: ${config.folder_id.slice(0, 10)}…` : "Drive source";
+    if (source.connector === "linear") {
+      const team = config.team || config.project;
+      return team ? `Linear: ${team}` : "Linear source";
+    }
+    if (source.connector === "miro") {
+      const parts = [
+        config.boards ? `boards: ${config.boards}` : "",
+        config.team_id ? `team: ${config.team_id}` : "",
+      ].filter(Boolean);
+      return parts.length ? `Miro: ${parts.join(" · ")}` : "Miro source";
+    }
     if (source.connector === "rest") return config.base_url ? (config.base_url + (config.list_path ?? "")).slice(0, 48) : "REST source";
-    const parts = [config.base_url, config.project].filter(Boolean);
-    return parts.length ? parts.join(" · ") : "Jira source";
+    if (source.connector === "jira") {
+      const parts = [config.base_url, config.project].filter(Boolean);
+      return parts.length ? parts.join(" · ") : "Jira source";
+    }
+    return `${source.connector} source`;
   }
 
   async function startJob(id: number, kind: "sync" | "reclassify") {
@@ -114,6 +128,7 @@ export function SourceRow({
       setActionError(null);
       await api.deleteSource(id);
       onChanged();
+      void queryClient.invalidateQueries({ queryKey: ["sources"] });
     } catch (e) {
       setActionError(errMsg(e));
     }
@@ -226,6 +241,7 @@ export function SourceRow({
           onSaved={() => {
             setEditing(false);
             onChanged();
+            void queryClient.invalidateQueries({ queryKey: ["sources"] });
           }}
           onCancel={() => setEditing(false)}
         />

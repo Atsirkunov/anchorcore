@@ -65,6 +65,11 @@ const FORMAT_EXTS: &[&str] = &[
 
 /// Cap for a single decompressed archive part (docx/pptx/odt content XML).
 const MAX_ZIP_ENTRY: u64 = 64 * 1024 * 1024;
+/// R43.13/R51.16: cap text/markdown/code/config file size before reading into RAM.
+const MAX_TEXT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// R43.13/R51.16: cap entry count and aggregate uncompressed bytes in Office/spreadsheet zips.
+const MAX_OFFICE_ZIP_ENTRIES: usize = 2_000;
+const MAX_OFFICE_ZIP_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// Spreadsheet caps — keeps a giant export from flooding the index/classifier.
 const MAX_SHEET_ROWS: usize = 5000;
 const MAX_SHEET_COLS: usize = 64;
@@ -179,6 +184,28 @@ fn panic_error(label: &str, payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 pub(crate) const PANIC_PROBE_NAME: &str = "__r43_11_panic_probe__.md";
 
+fn is_text_kind(kind: &str) -> bool {
+    let raw = kind.to_ascii_lowercase();
+    let k = raw.trim_start_matches('.');
+    TEXT_NAMES.contains(&raw.as_str()) || TEXT_EXTS.contains(&k)
+}
+
+fn check_file_size(path: &Path, kind: &str, max_text_bytes: u64) -> Result<(), String> {
+    if !is_text_kind(kind) {
+        return Ok(());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {}", path.display(), e))?;
+    if meta.len() > max_text_bytes {
+        return Err(format!(
+            "file too large ({} bytes, limit {} bytes): {}",
+            meta.len(),
+            max_text_bytes,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn extract_file_noted_unguarded(path: &Path) -> (Result<String, String>, Option<PdfQualityNote>) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     #[cfg(test)]
@@ -191,6 +218,9 @@ fn extract_file_noted_unguarded(path: &Path) -> (Result<String, String>, Option<
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| name.to_ascii_lowercase())
     });
+    if let Err(e) = check_file_size(path, &kind, MAX_TEXT_FILE_BYTES) {
+        return (Err(e), None);
+    }
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => return (Err(format!("read {}: {}", path.display(), e)), None),
@@ -1117,8 +1147,38 @@ pub(crate) fn resolve_ref(name: &str) -> Option<char> {
 
 // ----- zip-backed formats (docx/pptx/odf) -----
 
+fn validate_zip_limits(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    if archive.len() > max_entries {
+        return Err(format!(
+            "zip archive has too many entries ({}, limit {})",
+            archive.len(),
+            max_entries
+        ));
+    }
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("invalid zip entry {i}: {e}"))?;
+        total = total.saturating_add(entry.size());
+        if total > max_total_bytes {
+            return Err(format!(
+                "zip archive uncompressed size exceeds limit ({total} > {max_total_bytes} bytes)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn open_zip(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, String> {
-    zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a zip archive: {e}"))
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a zip archive: {e}"))?;
+    validate_zip_limits(&mut archive, MAX_OFFICE_ZIP_ENTRIES, MAX_OFFICE_ZIP_TOTAL_BYTES)?;
+    Ok(archive)
 }
 
 pub(crate) fn read_zip_entry(
@@ -1615,6 +1675,11 @@ fn xml_text_media(xml: &str, profile: Profile, rels: std::collections::HashMap<S
 // ----- spreadsheets (xlsx/xlsm/xlsb/xls/ods via calamine) -----
 
 fn extract_sheet(bytes: &[u8]) -> Result<String, String> {
+    if bytes.starts_with(b"PK") {
+        // R43.13/R51.16: enforce entry count & total uncompressed size caps
+        // on zip-backed spreadsheets (.xlsx/.xlsm/.xlsb/.ods) before calamine reads them.
+        open_zip(bytes)?;
+    }
     use calamine::Reader;
     let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes))
         .map_err(|e| format!("spreadsheet: {e}"))?;
@@ -2153,6 +2218,45 @@ mod tests {
         let text = extract_pdf_flow(&pdf).unwrap();
         assert!(text.starts_with("[page 1]\n"), "{text:?}");
         assert!(text.contains("First page words."), "{text:?}");
+    }
+
+    #[test]
+    fn oversized_text_file_is_rejected_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.md");
+        std::fs::write(&path, vec![97u8; 128]).unwrap();
+        assert!(check_file_size(&path, "md", 128).is_ok());
+        let err = check_file_size(&path, "md", 64).unwrap_err();
+        assert!(err.contains("file too large"), "{err}");
+        // Non-text formats bypass the text cap (their own parser caps apply).
+        assert!(check_file_size(&path, "pdf", 64).is_ok());
+    }
+
+    #[test]
+    fn office_and_xlsx_zip_caps_reject_entry_and_size_bombs() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..5 {
+            writer.start_file(format!("xl/worksheets/sheet{i}.xml"), opts).unwrap();
+            writer.write_all(&vec![120u8; 200]).unwrap();
+        }
+        let zip_data = writer.finish().unwrap().into_inner();
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_data.as_slice())).unwrap();
+        assert!(validate_zip_limits(&mut archive, 5, 1000).is_ok());
+        let err = validate_zip_limits(&mut archive, 4, 10_000).unwrap_err();
+        assert!(err.contains("too many entries"), "{err}");
+        let err = validate_zip_limits(&mut archive, 10, 500).unwrap_err();
+        assert!(err.contains("uncompressed size exceeds limit"), "{err}");
+
+        // End-to-end: a zip bomb with > MAX_OFFICE_ZIP_ENTRIES fails extract_bytes("xlsx", ...).
+        let mut many = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..=MAX_OFFICE_ZIP_ENTRIES {
+            many.start_file(format!("e{i}"), opts).unwrap();
+        }
+        let bomb = many.finish().unwrap().into_inner();
+        let err = extract_bytes("xlsx", &bomb).unwrap_err();
+        assert!(err.contains("too many entries"), "{err}");
     }
 
     #[test]
