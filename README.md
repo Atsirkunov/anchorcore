@@ -2,7 +2,7 @@
 
 Ask your files. Get the answer and the exact source.
 
-AnchorCore is a private AI search app. Connect your folders, Drive, Jira, Linear — or any JSON API —
+AnchorCore is a private AI search app. Connect your folders, Drive, Jira, Linear, Miro — or any JSON API —
 and ask "what was decided about X, and why?" in plain language. You get a cited answer that shows
 exactly where it came from. Your index stays on your machine; answers are generated locally unless
 you connect a cloud model.
@@ -16,7 +16,7 @@ Free for personal use. No account, no Docker, no setup:
 - [Download for Linux](https://github.com/Atsirkunov/anchorcore/releases/latest/download/AnchorCore-linux.zip)
 
 macOS: open the DMG and drag AnchorCore onto Applications. Windows/Linux: unzip. Run it, and the app opens in your browser. Your data stays in `~/.anchorcore`
-on your machine. Connectors you enable (Drive, Jira, Linear, REST) and any cloud model
+on your machine. Connectors you enable (Drive, Jira, Linear, Miro, REST) and any cloud model
 you configure make network requests; see the
 [security notes](https://anchorcore.dev/security) for the full list.
 The app keeps running in the system tray (Windows) / menu bar (macOS) — quit
@@ -33,11 +33,12 @@ Verify a download against `SHA256SUMS` on the release page.
 1. Download and run the app (above).
 2. The first-launch wizard offers **Try the sample corpus** — the `sample/` demo
    corpus is built into the app and written to your data folder on request — or
-   connect your own folder (Sources → Local folder) → Sync.
+   connect your own folder (**Library → Add source**) → Sync.
 3. Ask: "What was decided about instant payments, and why?" → cited answer.
-4. Optional: **System tab → MCP** connects Claude Code, Codex, opencode, Cursor or
-   Claude Desktop to the same index — the app writes the client config for you, so
-   there is nothing to build. The onboarding wizard's last step offers the same card.
+4. Optional: **Agents tab → MCP** connects Claude Code, Cursor, Codex, Antigravity,
+   Windsurf, VS Code, Zed, opencode, or Claude Desktop to the same index — the app
+   writes the client config for you, so there is nothing to build. The onboarding
+   wizard's last step offers the same card.
 
 Tip: for full hybrid search, press **Download built-in model** in the wizard or
 Settings (nomic-embed-text v1.5, ~550 MB download, ~275 MB on disk — runs inside
@@ -93,7 +94,7 @@ docs/       Architecture, guides, plans, release notes (index: docs/README.md)
   platform zip (`docs/releasing.md`).
 - **Tests:** `cargo test -p anchorcore` (unit + black-box API contract tests + golden retrieval eval) and
   `cd frontend && npm run build`. The suite runs without Ollama.
-- **Team image:** `docker compose -f hosting/docker-compose.yml up --build` — see [hosting/README.md](./hosting/README.md).
+- **Team image:** `docker compose -f hosting/docker-compose.yml up -d` (pulls multi-arch `ghcr.io/atsirkunov/anchorcore:team`; add `--build` to compile from source) — see [hosting/README.md](./hosting/README.md).
 - **Agent skills:** only our own skills in `.agents/skills/` are tracked; vendored ones are restored with
   `npx skills experimental_install` (`skills-lock.json`).
 - Contributors and coding agents: start with [AGENTS.md](./AGENTS.md).
