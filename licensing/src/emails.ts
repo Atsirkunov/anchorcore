@@ -1,5 +1,3 @@
-import { bytesToBase64 } from "./license";
-
 export interface OutgoingEmail {
   subject: string;
   text: string;
@@ -22,10 +20,11 @@ function escapeHtml(s: string): string {
 }
 
 function licenseAttachment(licenseJson: string) {
-  const bytes = new TextEncoder().encode(licenseJson + "\n");
+  // Cloudflare SendEmail encodes attachment content for MIME transport itself;
+  // pass raw UTF-8 JSON (not pre-base64) so recipients receive plain JSON.
   return {
     filename: "anchorcore.lic",
-    content: bytesToBase64(bytes),
+    content: licenseJson + "\n",
     type: "application/json",
     disposition: "attachment" as const,
   };

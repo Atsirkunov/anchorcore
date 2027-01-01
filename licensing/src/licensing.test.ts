@@ -160,7 +160,7 @@ describe("POST /api/licensing/trial", () => {
     expect(email.sent[0].bcc).toBe("alex@anchorcore.dev");
     expect(email.sent[0].replyTo).toBe("alex@anchorcore.dev");
     expect(email.sent[0].attachments?.[0].filename).toBe("anchorcore.lic");
-    const attachedJson = new TextDecoder().decode(base64ToBytes(email.sent[0].attachments![0].content as string));
+    const attachedJson = email.sent[0].attachments![0].content as string;
     const parsedLic = JSON.parse(attachedJson) as { payload: Record<string, string> };
     expect(parsedLic.payload.trial).toBe("true");
     expect(parsedLic.payload.maintenance_until).toBe("2027-01-14");
@@ -219,7 +219,7 @@ describe("POST /api/licensing/stripe-webhook", () => {
     expect(res1.status).toBe(200);
     expect(email.sent).toHaveLength(1);
     expect(email.sent[0].attachments?.[0].filename).toBe("anchorcore.lic");
-    const lic1 = JSON.parse(new TextDecoder().decode(base64ToBytes(email.sent[0].attachments![0].content as string))) as {
+    const lic1 = JSON.parse(email.sent[0].attachments![0].content as string) as {
       payload: Record<string, string>;
     };
     expect(lic1.payload.org).toBe("Acme Holdings O\u00dc");
@@ -276,7 +276,7 @@ describe("POST /api/licensing/stripe-webhook", () => {
     );
     expect(renewal.status).toBe(200);
     expect(email.sent).toHaveLength(2);
-    const lic2 = JSON.parse(new TextDecoder().decode(base64ToBytes(email.sent[1].attachments![0].content as string))) as {
+    const lic2 = JSON.parse(email.sent[1].attachments![0].content as string) as {
       payload: Record<string, string>;
     };
     expect(lic2.payload.org).toBe("Acme Holdings O\u00dc");
