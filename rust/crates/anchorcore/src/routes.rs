@@ -11,7 +11,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::{
     answer, assets_api, auth, backup, entities, frontend, fsbrowse, glossary, health, items, jobs,
-    mcp, mcp_setup, ollama, projects, records_api, report, sections, security, settings,
+    license, mcp, mcp_setup, ollama, projects, records_api, report, sections, security, settings,
     skills_setup, sources, system, tags,
 };
 
@@ -74,8 +74,9 @@ pub fn build_router(state: health::AppState) -> Router {
         .route("/settings/test-connection", post(settings::test_connection_handler))
         // R35.6: per-destination Sensitive sharing (UI-only writes, audited)
         .route("/settings/sensitive-sharing", get(crate::sharing::get_handler).put(crate::sharing::put_handler))
-        // system (R6.2 + R11 manual ollama start)
+        // system (R6.2 + R11 manual ollama start + v1.8.1 Team license API)
         .route("/system/status", get(system::status_handler))
+        .route("/system/license", get(license::get_handler).put(license::put_handler))
         .route("/system/onboarding", get(system::onboarding_handler))
         .route("/system/sample", post(crate::sample::materialize_handler))
         .route("/system/update", get(system::update_handler))
@@ -121,8 +122,9 @@ pub fn build_router(state: health::AppState) -> Router {
         )
         // frontend (R5.1) — must be last, SPA fallback to index.html
         .fallback(frontend::handler)
-        // Layers: outermost -> innermost: Host/Origin -> CORS -> Startup -> CSRF -> Auth -> CatchPanic
+        // Layers: outermost -> innermost: Host/Origin -> CORS -> Startup -> CSRF -> Auth -> TeamLicense -> CatchPanic
         .layer(panic_layer())
+        .layer(middleware::from_fn_with_state(state.clone(), license::team_license_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth::require_auth_middleware))
         .layer(middleware::from_fn_with_state(state.clone(), security::csrf_middleware))
         // R41.7: while the database upgrades, only /health + the SPA shell

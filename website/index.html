@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AnchorCore — Private AI Search with Cited Answers</title>
-  <meta name="description" content="A private AI search app. Ask your folders, Drive, Jira and Linear in plain language and get the answer with its exact source. Runs on your computer." />
+  <title>AnchorCore — Private AI Search &amp; Cited Context for You and Your Coding Agents</title>
+  <meta name="description" content="Private AI search and cited context for you and your coding agents. Index folders, Google Drive, Jira, Linear, Miro and APIs locally — return exact line-cited passages over MCP or in the browser." />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <meta property="og:title" content="AnchorCore — Private AI Search with Cited Answers" />
-  <meta property="og:description" content="A private AI search app. Ask your folders, Drive, Jira and Linear in plain language and get the answer with its exact source. Runs on your computer." />
+  <meta property="og:title" content="AnchorCore — Private AI Search &amp; Cited Context for You and Your Coding Agents" />
+  <meta property="og:description" content="Private AI search and cited context for you and your coding agents. Index folders, Google Drive, Jira, Linear, Miro and APIs locally — return exact line-cited passages over MCP or in the browser." />
   <!-- JSON-LD (SoftwareApplication + FAQPage) is generated at build by the anchorcore-seo plugin in vite.config.ts from this page's visible content; do not hand-write it. -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://anchorcore.dev/" />
@@ -28,24 +28,23 @@
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
-  <!-- tweakable copy lives in src/main.ts + this HTML — no build system magic -->
   <header class="site-header">
     <div class="wrap">
       <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
-      <!-- Nav IA (R18.3): every nav label matches its section heading verbatim; section ids stay stable (#roadmap is the legacy anchor for "Get started") -->
       <nav class="nav">
         <a href="#how">How it works</a>
+        <a href="#trust">Security</a>
         <a href="#guides">Guides</a>
         <a href="#pricing">Pricing</a>
         <a href="/team">For teams</a>
         <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
       </nav>
       <a class="nav-cta" href="#download">Download</a>
-      <!-- header nav (≤1080px): same section links, collapsed behind the burger — keep in sync with .nav (R18.1/R18.3) -->
       <details class="navmenu" id="navmenu">
         <summary class="navmenu-btn"><span class="sr-only">Sections</span><span class="burger" aria-hidden="true"></span></summary>
         <nav class="nav-mobile">
           <a href="#how">How it works</a>
+          <a href="#trust">Security</a>
           <a href="#guides">Guides</a>
           <a href="#pricing">Pricing</a>
           <a href="/team">For teams</a>
@@ -56,37 +55,35 @@
   </header>
 
   <main>
-    <!-- Hero: line-art band (drawn at build by src/heroArtDraw.ts, played by src/heroArt.ts), headline, one button, proof points, then the demo with one tab per audience.
-         Without JS the band is empty and the agent panel shows; the other panels stay in the DOM. -->
     <section class="hero hero-home">
-      <div class="hero-art" aria-hidden="true"><svg id="hero-neurons" viewBox="0 0 1600 300" preserveAspectRatio="xMidYMid slice"><!--hero:neurons--></svg></div>
+      <div class="hero-art" aria-hidden="true"><svg id="hero-neurons" viewBox="0 0 1600 176" preserveAspectRatio="xMidYMid slice"><!--hero:neurons--></svg></div>
       <div class="wrap hero-center">
-        <p class="eyebrow-plain">Private AI search · runs on your computer</p>
-        <h1 id="hero-title">Ask your data.<span class="l2"> Get the answer and its <span class="cited">exact source</span>.</span></h1>
-        <p id="hero-sub" class="sub">Connect folders, Drive, Jira or Linear and ask in plain language. AnchorCore finds the decision, who made it and why.</p>
+        <p class="eyebrow-plain">Local-first · SQLite + MCP · macOS, Windows &amp; Linux</p>
+        <h1 id="hero-title">Cited context for you<span class="l2"> and your <span class="cited">coding agents</span>.</span></h1>
+        <p id="hero-sub" class="sub">Coding agents grep one repo fine — until context spans your code, docs, and tickets. One local search across all your sources returns exact cited lines instead of blind reads, zero cloud upload.</p>
         <div class="cta">
           <a id="cta-primary" class="btn primary" href="#download">Download, free for personal use</a>
+          <a class="btn secondary" href="/team#trial">Try Team free for 14 days</a>
         </div>
         <ul class="facts">
-          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="5" width="15" height="10" rx="1.5"/><path d="M2.5 11h15"/><circle cx="14" cy="13" r=".6" class="f"/></svg>Your index stays on your machine</li>
-          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h7l3 3v10H5z"/><path d="M12 3.5v3h3"/><path d="M7.5 10h5M7.5 13h3" class="hot"/></svg>Every answer cites file, section and lines</li>
+          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="5" width="15" height="10" rx="1.5"/><path d="M2.5 11h15"/><circle cx="14" cy="13" r=".6" class="f"/></svg>Single SQLite index on your disk — zero cloud upload</li>
+          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h7l3 3v10H5z"/><path d="M12 3.5v3h3"/><path d="M7.5 10h5M7.5 13h3" class="hot"/></svg>Every answer cites file, section &amp; exact lines</li>
           <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9M6.5 8.5 10 12l3.5-3.5"/><path d="M3.5 13v3.5h13V13"/></svg>macOS, Windows, Linux · no Docker, no account</li>
         </ul>
       </div>
 
-      <!-- Same question, three ways to use the answer. The agent and app panels are the two answer modes (Settings → Who writes the answers). -->
+      <!-- Same question, three ways to use the answer (Agent over MCP · Local/BYO LLM · HTTP API). -->
       <div class="wrap hero-demo">
         <div class="demo-switch">
           <div class="for" role="tablist" aria-label="Where the answer goes">
-            <button type="button" class="for-item" role="tab" id="tab-term" aria-controls="panel-term" aria-selected="true"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="1.5"/><path d="M5.5 8l2.5 2-2.5 2M10 12.5h4"/></svg><span><b><span class="fy">For your </span>agents</b><small>Claude Code, Codex, Cursor over MCP</small></span></button>
-            <button type="button" class="for-item" role="tab" id="tab-app" aria-controls="panel-app" aria-selected="false" tabindex="-1"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1"/><rect x="8" y="8" width="4" height="4" class="hot"/><path d="M8 2.5v3M12 2.5v3M8 14.5v3M12 14.5v3M2.5 8h3M2.5 12h3M14.5 8h3M14.5 12h3"/></svg><span><b><span class="fy">For your </span>local LLM</b><small>Ollama writes the answer, nothing leaves</small></span></button>
-            <button type="button" class="for-item" role="tab" id="tab-api" aria-controls="panel-api" aria-selected="false" tabindex="-1"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3.5c-2 0-2.5 1-2.5 2.5v2c0 1-.6 2-1.5 2 .9 0 1.5 1 1.5 2v2c0 1.5.5 2.5 2.5 2.5M13 3.5c2 0 2.5 1 2.5 2.5v2c0 1 .6 2 1.5 2-.9 0-1.5 1-1.5 2v2c0 1.5-.5 2.5-2.5 2.5"/><circle cx="10" cy="10" r=".9" class="f hot"/></svg><span><b><span class="fy">For your </span>own apps</b><small>The same search over a local HTTP API</small></span></button>
+            <button type="button" class="for-item" role="tab" id="tab-term" aria-controls="panel-term" aria-selected="true"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="1.5"/><path d="M5.5 8l2.5 2-2.5 2M10 12.5h4"/></svg><span><b><span class="fy">For your </span>coding agents</b><small>Claude Code, Cursor, Codex over MCP</small></span></button>
+            <button type="button" class="for-item" role="tab" id="tab-app" aria-controls="panel-app" aria-selected="false" tabindex="-1"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1"/><rect x="8" y="8" width="4" height="4" class="hot"/><path d="M8 2.5v3M12 2.5v3M8 14.5v3M12 14.5v3M2.5 8h3M2.5 12h3M14.5 8h3M14.5 12h3"/></svg><span><b><span class="fy">For your </span>local or BYO LLM</b><small>Streaming cited answers + line viewer</small></span></button>
+            <button type="button" class="for-item" role="tab" id="tab-api" aria-controls="panel-api" aria-selected="false" tabindex="-1"><svg class="ic lg" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3.5c-2 0-2.5 1-2.5 2.5v2c0 1-.6 2-1.5 2 .9 0 1.5 1 1.5 2v2c0 1.5.5 2.5 2.5 2.5M13 3.5c2 0 2.5 1 2.5 2.5v2c0 1 .6 2 1.5 2-.9 0-1.5 1-1.5 2v2c0 1.5-.5 2.5-2.5 2.5"/><circle cx="10" cy="10" r=".9" class="f hot"/></svg><span><b><span class="fy">For your </span>own apps</b><small>Hybrid search &amp; SSE over HTTP</small></span></button>
           </div>
           <div role="tabpanel" id="panel-term" aria-labelledby="tab-term">
             <div class="shot cs" id="cs-hero"><!--session:cs-hero--></div>
           </div>
           <div role="tabpanel" id="panel-api" aria-labelledby="tab-api" hidden>
-            <!-- Trimmed example on the sample/ folder: real /qa/search field names, values from sample/ (lines match the app card's S1/S2). -->
             <div class="api">
               <div class="api-bar"><span>your app → 127.0.0.1:8000</span><span>REST · JSON</span></div>
               <pre class="api-req"><span class="v">POST</span> /qa/search
@@ -104,9 +101,7 @@
             </div>
           </div>
           <div role="tabpanel" id="panel-app" aria-labelledby="tab-app" hidden>
-            <!-- Browser-app card (final frame is real HTML; AppSession.ts only reveals it). The answer is
-                 verbatim from scripts/app-capture.json and quotes are verbatim from sample/ — both checked
-                 by scripts/check-session-quotes.mjs. Re-capture rather than edit. -->
+            <!-- Browser-app card: answer verbatim from scripts/app-capture.json and quotes verbatim from sample/ (checked by scripts/check-session-quotes.mjs). -->
             <div class="ap" id="ap-hero">
               <div class="ap-bar"><span class="ap-url">127.0.0.1:8000</span><span class="ap-nav"><b>Ask</b><span>Library</span><span>Records</span><span>Agents</span><span>Settings</span></span><button class="ap-replay" type="button">Replay</button></div>
               <div class="ap-body">
@@ -125,24 +120,38 @@
                   </ol>
                 </div>
               </div>
-              <div class="ap-foot">answered on your machine by a local llama3.2:3b · sample folder</div>
+              <div class="ap-foot">answered on your machine by a local llama3.2:3b · click any citation to open the line-highlighted document drawer</div>
             </div>
           </div>
         </div>
+
+        <details class="video-reveal" id="walkthrough">
+          <summary>
+            <span>▶ Watch 38-second live walkthrough (Agent over MCP · Line Drawer · Sensitive gate)</span>
+            <span class="vr-meta">self-hosted MP4 · zero cookies</span>
+          </summary>
+          <div class="video-frame">
+            <video controls playsinline preload="metadata" poster="/demo-poster.png">
+              <source src="/demo.webm" type="video/webm" />
+              <source src="/demo.mp4" type="video/mp4" />
+            </video>
+          </div>
+        </details>
       </div>
     </section>
 
     <section id="how">
       <div class="wrap">
         <h2>How it works</h2>
+        <p class="sec-lead">Stop pasting specs into chat windows or letting agents burn context reading five wrong files. Index once locally, retrieve exact passages with provenance.</p>
         <div class="steps">
-          <div class="step"><span>1.1</span><h3>Connect what you already have</h3><p>A folder or Obsidian vault, Google Drive, Jira, Linear, Miro, or <a href="/guides/json-api">any JSON API</a>. PDFs, Word, Excel, Markdown and diagrams are read as they are. It re-syncs on its own; nothing moves.</p></div>
-          <div class="step"><span>1.2</span><h3>Indexed by section</h3><p>Documents are split at their headings, and decision records keep their owner, status and what they replace. All of it sits in one database on your disk.</p></div>
-          <div class="step"><span>1.3</span><h3>Answers point at the passage</h3><p>Ask in the browser or from your coding agent. Every answer lists its sources down to the section and line range, so you can open the page and check.</p></div>
+          <div class="step"><span>01 · CONNECT</span><h3>Index what you already have</h3><p>Point AnchorCore at folders or Obsidian vaults, Google Drive, Jira, Linear, Miro, or <a href="/guides/json-api">any JSON API</a>. PDFs, Word, Excel, Markdown, code and diagrams stay where they live and re-sync automatically.</p></div>
+          <div class="step"><span>02 · STRUCTURE</span><h3>Section tree &amp; record rules</h3><p>Documents split cleanly at headings and code symbols. Decisions and action items parse by deterministic rules — zero LLM calls during indexing. Everything sits in one SQLite file on your disk.</p></div>
+          <div class="step"><span>03 · CITE</span><h3>Exact passages, never guesswork</h3><p>Hybrid keyword + vector search fuses via Reciprocal Rank Fusion. Answers stream live in the browser with a line-highlighted document drawer, or feed directly into your coding agent over MCP.</p></div>
         </div>
         <div class="fig">
           <div class="toc">
-            <p class="toc-head"><span>Sections tree</span><span>§3 · §4 · 3.2</span></p>
+            <p class="toc-head"><span>Hierarchical Sections Tree</span><span>§3 · §4 · 3.2</span></p>
             <ul class="toc-tree">
               <li><span class="toc-tag">section</span><b>§3 Billing migration</b><small>3 passages · webhooks</small></li>
               <li><span class="toc-tag">section</span><b>§4 Instant payments</b><small>2 passages · payouts</small></li>
@@ -150,90 +159,127 @@
             </ul>
             <div class="toc-side">
               <p class="toc-side-h">How a search runs</p>
-              <p class="toc-side-p ink">topics, then section summaries, then passages</p>
-              <p class="toc-side-p">plus a full-library pass, so nothing outside the top sections is lost (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md" target="_blank" rel="noreferrer">how it works</a>)</p>
+              <p class="toc-side-p ink">Topics → section summaries → exact leaf passages</p>
+              <p class="toc-side-p">Fused with a full-library keyword &amp; vector floor pass, so a match outside top sections is never lost (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md" target="_blank" rel="noreferrer">architecture notes</a>).</p>
             </div>
           </div>
-          <p class="cap">Headings become a tree, so a citation can say §3.2 of a 300-page PDF.</p>
+          <p class="cap">Headings become a section tree, so a citation points to §3.2 (lines 6–20) of a 300-page PDF — cutting agent token waste on cross-artifact tasks.</p>
         </div>
       </div>
     </section>
 
     <section id="use" class="alt">
       <div class="wrap">
-        <h2>Who writes the answer</h2>
+        <h2>Two answer modes, one local index</h2>
         <div class="cols two plain">
           <div class="col">
-            <h3>A local model, in the app</h3>
-            <p>Download, open it, add a folder, ask. A local model writes the answer, or switch to agent mode and the app shows the cited passages your agent gets. It runs at <code>127.0.0.1:8000</code> with no account and no Docker. Try it on the <a href="/guides/sample">sample company</a> first.</p>
-          </div>
-          <div class="col">
-            <h3>Your coding agent</h3>
-            <p>Claude Code, Codex, opencode and Cursor search your files over MCP or the local REST API and write the answer themselves, so the app needs no chat model. The setup skill installs the app, connects folders and checks the first cited answer.</p>
+            <h3>Your coding agent (MCP + REST)</h3>
+            <p>Claude Code, Cursor, Codex, Windsurf, Zed and VS Code query AnchorCore over MCP (local stdio or Team Streamable HTTP <code>/mcp</code>) and write answers from exact cited passages — zero chat model required inside AnchorCore.</p>
             <div class="agent-cta">
               <code class="agent-cta-cmd" id="skill-cmd">npx skills add Atsirkunov/anchorcore --skill anchorcore-setup</code>
               <button class="btn small secondary" id="skill-copy" type="button">Copy</button>
             </div>
-            <p class="small"><a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/mcp.md">Agent docs (MCP)</a></p>
+            <p class="small"><a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/mcp.md" target="_blank" rel="noopener noreferrer">Agent &amp; MCP docs →</a></p>
           </div>
+          <div class="col">
+            <h3>In the browser (local Ollama or BYO API)</h3>
+            <p>Open <code>127.0.0.1:8000</code>, pick a local Ollama model or your own OpenAI-compatible API, and get streaming cited answers. Click any <span class="cited">[S1]</span> chip to slide open the line-highlighted source passage without leaving the answer. Try it on the <a href="/guides/sample">sample company</a> first.</p>
+          </div>
+        </div>
+
+        <!-- Crisp SVG Agent Context & Sensitive Cloud-Gate diagram -->
+        <div class="bento-svg-wrap" aria-label="Architecture diagram showing local sources, SQLite index, Sensitive cloud gate, and outputs to Browser UI, Coding Agents over MCP, and approved LLMs">
+          <svg viewBox="0 0 920 230" xmlns="http://www.w3.org/2000/svg" role="img">
+            <rect x="8" y="16" width="210" height="198" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5"/>
+            <text x="26" y="42" fill="var(--faint)" font-family="var(--mono)" font-size="11" font-weight="600">YOUR SOURCES</text>
+            <rect x="24" y="56" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
+            <text x="36" y="74" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Folders · Obsidian · PDFs</text>
+            <rect x="24" y="92" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
+            <text x="36" y="110" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Google Drive · Miro</text>
+            <rect x="24" y="128" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
+            <text x="36" y="146" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Jira · Linear · JSON APIs</text>
+            <rect x="24" y="168" width="178" height="30" rx="6" fill="var(--cite-soft)" stroke="var(--cite)" stroke-dasharray="4 3"/>
+            <text x="36" y="187" fill="var(--cite)" font-family="var(--mono)" font-size="11.5" font-weight="600">label: sensitive / doc mark</text>
+
+            <path d="M222 115 H276" stroke="var(--border2)" stroke-width="2" fill="none"/>
+            <polygon points="274,110 284,115 274,120" fill="var(--dim)"/>
+
+            <rect x="288" y="16" width="290" height="198" rx="10" fill="var(--paper)" stroke="var(--ink)" stroke-width="1.5"/>
+            <text x="308" y="42" fill="var(--ink)" font-family="var(--mono)" font-size="11.5" font-weight="600">ANCHORCORE (YOUR MACHINE / VPC)</text>
+            <rect x="306" y="56" width="254" height="44" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="318" y="75" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="600">SQLite FTS5 + Pre-Normalized Vectors</text>
+            <text x="318" y="92" fill="var(--dim)" font-family="var(--mono)" font-size="11">Built-in Candle nomic v1.5 · zero LLM ingest</text>
+            <rect x="306" y="110" width="254" height="44" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+            <text x="318" y="129" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="600">RRF Hybrid Search + Section Tree</text>
+            <text x="318" y="146" fill="var(--dim)" font-family="var(--mono)" font-size="11">Exact line spans [S1] · records &amp; decisions</text>
+            <rect x="306" y="164" width="254" height="36" rx="6" fill="var(--cite-soft)" stroke="var(--cite)"/>
+            <text x="318" y="186" fill="var(--cite)" font-family="var(--mono)" font-size="11.5" font-weight="600">Sensitive Gate · closed by default</text>
+
+            <path d="M582 70 H642" stroke="var(--border2)" stroke-width="2" fill="none"/>
+            <polygon points="640,65 650,70 640,75" fill="var(--dim)"/>
+            <path d="M582 128 H642" stroke="var(--border2)" stroke-width="2" fill="none"/>
+            <polygon points="640,123 650,128 640,133" fill="var(--dim)"/>
+            <path d="M582 182 H642" stroke="var(--cite)" stroke-width="1.8" stroke-dasharray="4 3" fill="none"/>
+            <polygon points="640,177 650,182 640,187" fill="var(--cite)"/>
+
+            <rect x="654" y="16" width="258" height="198" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5"/>
+            <text x="672" y="42" fill="var(--faint)" font-family="var(--mono)" font-size="11" font-weight="600">CITED DESTINATIONS</text>
+            <rect x="670" y="54" width="226" height="38" rx="6" fill="var(--paper)" stroke="var(--border)"/>
+            <text x="682" y="70" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="600">Browser UI &amp; Local Ollama</text>
+            <text x="682" y="85" fill="var(--term-ok)" font-family="var(--mono)" font-size="11">✓ full access · stays local</text>
+            <rect x="670" y="106" width="226" height="42" rx="6" fill="var(--paper)" stroke="var(--border)"/>
+            <text x="682" y="123" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="600">Coding Agents (MCP / HTTP)</text>
+            <text x="682" y="139" fill="var(--dim)" font-family="var(--mono)" font-size="11">opt-in switch · scoped tokens</text>
+            <rect x="670" y="162" width="226" height="38" rx="6" fill="var(--paper)" stroke="var(--cite)" stroke-dasharray="4 3"/>
+            <text x="682" y="178" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="600">Cloud LLM / Embedder</text>
+            <text x="682" y="193" fill="var(--cite)" font-family="var(--mono)" font-size="11">✗ Sensitive held back &amp; audited</text>
+          </svg>
         </div>
       </div>
     </section>
 
-    <!-- Trust: proof it stays on your machine (R44.13) — the one privacy section on the page -->
+    <!-- Trust: proof it stays on your machine -->
     <section id="trust">
       <div class="wrap">
         <h2>What leaves your machine</h2>
-        <p class="trust-lead">Your index stays on your machine, and answers are generated locally unless you connect a cloud model. Below is everything the app can talk to, read from the source. <a href="/security">Full security notes</a>.</p>
+        <p class="trust-lead">Your index stays on your machine, and answers run locally unless you connect a cloud model. Below is every outbound call in the Rust source. <a href="/security">Full security notes →</a></p>
 
         <div class="trust-grid">
           <figure class="trust-map" aria-labelledby="trust-map-cap">
             <div class="trust-core">
               <b>Your machine</b>
               <span>AnchorCore and your index (SQLite in <code>~/.anchorcore</code>)</span>
-              <span>Your folders</span>
-              <span>The built-in embedder (nomic v1.5), once downloaded</span>
+              <span>Your folders &amp; Obsidian vaults</span>
+              <span>Built-in embedder (nomic v1.5), once downloaded</span>
               <span>Local Ollama at <code>localhost:11434</code>, if you use it</span>
             </div>
             <ul class="trust-out">
-              <li><span class="trust-when t-never">default</span><b>Nothing else.</b> No connections until you enable a connector or add a cloud key. Indexing folders, search and local answers need no network. Enabled Jira sources re-sync on a timer (default every 15 minutes), and the embedding backfill (at startup and every 15 minutes) calls only the embedding endpoint you configured.</li>
-              <li><span class="trust-when t-ask">only when you click</span><b>huggingface.co</b>: "Download" for the built-in embedder fetches the nomic-embed-text v1.5 files once (about 550 MB, pinned revision, checked by SHA-256). Nothing about you or your knowledge is sent. After that, embedding runs on your machine.</li>
-              <li><span class="trust-when t-ask">only when you click</span><b>api.github.com</b>: "Check for updates" fetches the newest release tag. Nothing about you or your knowledge is sent. An optional once-at-startup check is off by default.</li>
-              <li><span class="trust-when t-cfg">only if you connect it</span><b>Jira, Linear, Google Drive, Miro, a REST API</b>: each connector sends requests to the URL you configure for it (the REST connector to any address you enter, including local ones), with credentials you provide (kept in your OS keychain on macOS and Windows, otherwise in an encrypted file in your data folder).</li>
-              <li><span class="trust-when t-cfg">only if you add a key</span><b>A cloud model you choose</b>: an OpenAI-compatible endpoint for answers or embeddings. Your question and the retrieved passages go to that provider. With no key set, no answer request is made.</li>
-              <li><span class="trust-when t-ask">only when you pull a model</span><b>Ollama's model registry</b>: your local Ollama downloads models itself; AnchorCore only talks to Ollama on your machine.</li>
+              <li><span class="trust-when t-never">default</span><b>Nothing else.</b> Zero telemetry, zero phone-home (even for Team licensing). Indexing folders, search and local answers need no network.</li>
+              <li><span class="trust-when t-ask">only when you click</span><b>huggingface.co</b>: "Download" for the built-in embedder fetches the pinned nomic-embed-text v1.5 files once (~550 MB, SHA-256 verified). After that, embedding runs 100% offline.</li>
+              <li><span class="trust-when t-ask">only when you click</span><b>api.github.com</b>: "Check for updates" fetches the latest release tag. Nothing about your library is sent. Startup check is off by default.</li>
+              <li><span class="trust-when t-cfg">only if you connect it</span><b>Jira, Linear, Google Drive, Miro, JSON API</b>: connectors talk only to the endpoints you configure, with credentials stored in your OS keychain (or <code>0o600</code> encrypted file fallback).</li>
+              <li><span class="trust-when t-cfg">only if you add a key</span><b>A cloud model you choose</b>: an OpenAI-compatible endpoint for answers or embeddings. With no key set, no answer request is made.</li>
             </ul>
-            <figcaption id="trust-map-cap" class="cap">Every outbound HTTP client in the Rust source is one of the above. Update-check details: <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/updates.md" target="_blank" rel="noopener noreferrer">docs/updates.md</a>.</figcaption>
+            <figcaption id="trust-map-cap" class="cap">Every outbound HTTP client in the Rust source is one of the above. Details: <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/updates.md" target="_blank" rel="noopener noreferrer">docs/updates.md</a>.</figcaption>
           </figure>
 
           <div class="trust-facts">
-            <h3>No telemetry</h3>
-            <p>The app contains no analytics, usage tracking or crash-reporting code. The source is public, and the only outbound calls are the ones listed here. <a href="https://github.com/Atsirkunov/anchorcore/tree/main/rust/crates/anchorcore/src" target="_blank" rel="noopener noreferrer">Read the source</a>.</p>
-            <h3>Works offline, within limits</h3>
-            <p>With the built-in embedder downloaded, a local Ollama model and folder sources, everything runs with Wi-Fi off. Connectors, cloud models and update checks need a network.</p>
-            <h3>Sensitive sources are gated</h3>
+            <h3>Zero telemetry &amp; air-gap ready</h3>
+            <p>The binary contains no analytics, crash reporting, or license phone-home. Even Team licenses verify offline via compiled-in Ed25519 keys. <a href="https://github.com/Atsirkunov/anchorcore/tree/main/rust/crates/anchorcore/src" target="_blank" rel="noopener noreferrer">Audit the source →</a></p>
+            <h3>Per-source &amp; per-document Sensitive gate</h3>
             <table class="matrix">
-              <tr><th scope="col">Source label</th><th scope="col">Local model</th><th scope="col">Approved cloud</th><th scope="col">Unapproved cloud</th></tr>
+              <tr><th scope="col">Label / mark</th><th scope="col">Local model</th><th scope="col">Approved cloud</th><th scope="col">Unapproved cloud</th></tr>
               <tr><th scope="row">internal (default)</th><td class="y">✓</td><td class="y">✓</td><td class="y">✓</td></tr>
               <tr><th scope="row">public</th><td class="y">✓</td><td class="y">✓</td><td class="y">✓</td></tr>
-              <tr><th scope="row">sensitive</th><td class="y">✓</td><td class="y">✓</td><td class="n">✗ held back, audited</td></tr>
+              <tr><th scope="row">sensitive (source or doc)</th><td class="y">✓</td><td class="y">✓</td><td class="n">✗ held back, audited</td></tr>
             </table>
-            <p class="small">"Approved" means a local endpoint, one you list in <code>ANCHOR_TRUSTED_PROVIDERS</code>, <code>ANCHOR_CLOUD_TRUST=1</code>, or one you switch on in Settings → Sensitive sources. Sensitive sources also skip an unapproved cloud embedder, and AI agents reading through MCP or the skill need their own switch. A single document can be marked Sensitive too; the mark gates it like the label. Public sharing and agent <code>public_only</code> mode see only sources you marked public, minus anything Sensitive. Nothing is detected as personal data automatically, and there is no SSO or role system in the local app.</p>
+            <p class="small">Cloud embedder, cloud answer model, and AI agents (MCP / skill) each have their own independent switch in <b>Settings → Sensitive sources</b> (UI-only writes, host-bound, audited). Public sharing and <code>public_only</code> tokens see only <code>public</code> sources minus anything marked Sensitive.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Founder note: first person, to be replaced with the owner's own story -->
-    <section id="why">
-      <div class="wrap">
-        <h2>Why I built it</h2>
-        <p>Every team I worked on lost the why behind its biggest decisions: in Slack threads, old tickets, and the heads of people who left. AnchorCore is the tool I wanted: ask in plain language, get the answer, and see the exact source. It runs on your machine, because the data I worked with couldn't go anywhere else.</p>
-        <p class="small"><a href="https://ee.linkedin.com/in/a-tsirkunov" target="_blank" rel="noopener noreferrer">LinkedIn</a> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub repository</a></p>
-      </div>
-    </section>
-
-    <!-- Guides — entry links to the prerendered /guides/* pages (R44.15) -->
+    <!-- Guides -->
     <section id="guides" class="alt">
       <div class="wrap">
         <h2>Guides</h2>
@@ -242,36 +288,98 @@
           <div class="col" id="guide-obsidian"><h3><a href="/guides/obsidian">Your Obsidian vault</a></h3><p>Point AnchorCore at the vault folder. Your notes stay where they are.</p></div>
           <div class="col" id="guide-rest"><h3><a href="/guides/json-api">Any JSON API</a></h3><p>Tickets, a CMS, your own backend: map its fields, preview five records, sync.</p></div>
         </div>
-        <p class="docs-strip"><a href="/guides">All guides</a>, including <a href="/guides/ai-startup">the AI startup sample</a> and <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/backup.md">backup and migration</a>.</p>
+        <p class="docs-strip"><a href="/guides">All guides →</a> · <a href="/guides/ai-startup">AI startup sample</a> · <a href="/vs/notebooklm">AnchorCore vs NotebookLM</a> · <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/backup.md" target="_blank" rel="noopener noreferrer">Backup &amp; migration</a></p>
       </div>
     </section>
 
-    <!-- FAQ (feeds the FAQPage JSON-LD in vite.config.ts — keep the qa markup shape) -->
+    <!-- FAQ (feeds FAQPage JSON-LD in vite.config.ts — keep the qa h3+p markup shape) -->
     <section id="faq">
       <div class="wrap">
         <h2>FAQ</h2>
         <div class="faq">
-          <div class="qa"><h3>Do I need Ollama?</h3><p>No. Search by meaning uses the built-in embedder (a one-time model download, then it runs on your machine), and without any model you still get full-text search. In agent mode your coding agent writes the answer from AnchorCore's cited results. Add Ollama (one install, free models) to get answers inside the app.</p></div>
-          <div class="qa"><h3>How is this different from NotebookLM or ChatGPT file search?</h3><p>Those are cloud uploads. AnchorCore runs on your machine, connects to folders, Drive, Jira, Linear, Miro and APIs, and keeps sources you marked sensitive away from AI you haven't approved. <a href="/vs/notebooklm">Full comparison with NotebookLM</a>.</p></div>
-          <div class="qa"><h3>Does it stay fast as my library grows?</h3><p>It ranks the most relevant sections first via tags and summaries, and a full pass over every passage still runs alongside, so a match outside those sections is not lost. Searching by meaning compares against every passage today; on a 50k-passage test library that scan measured under 0.1 s on an M-series Mac (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md">notes</a>). Much larger libraries are projected, not yet measured.</p></div>
-          <div class="qa"><h3>Can I move to a new computer?</h3><p>Yes. Settings → Backup &amp; restore exports your whole index into one portable <code>.anchorcore-backup</code> file. Credentials stay behind unless you opt into the passphrase-encrypted bundle. <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/backup.md">Backup guide</a>.</p></div>
-          <div class="qa"><h3>Is it open source?</h3><p>It is source-available: the repository is public, so you can read what the app does or build it yourself. Personal use is free; team and commercial use need a license. See <a href="https://github.com/Atsirkunov/anchorcore/blob/main/LICENSE.md">LICENSE.md</a>.</p></div>
+          <div class="qa"><h3>Do I need Ollama?</h3><p>No. Semantic search uses the built-in embedder (a one-time model download, then it runs on your machine), and without any model you still get full-text search. In agent mode your coding agent writes answers from AnchorCore's cited results. Add Ollama (one install, free models) or your own API key to get answers inside the browser app.</p></div>
+          <div class="qa"><h3>How is this different from NotebookLM or ChatGPT file search?</h3><p>Those require uploading your documents to third-party clouds. AnchorCore runs on your machine or VPC, syncs folders, Drive, Jira, Linear, Miro and APIs automatically, exposes exact line-cited passages over MCP to your coding agents, and keeps Sensitive sources away from unapproved cloud models. <a href="/vs/notebooklm">Full comparison with NotebookLM</a>.</p></div>
+          <div class="qa"><h3>Can I evaluate the desktop app at work before buying?</h3><p>Yes. The Personal license includes a 30-day work evaluation carve-out so you can test the desktop app on real company repos, docs, and trackers before expensing Pro Solo ($79/yr) or rolling out Team ($490/yr).</p></div>
+          <div class="qa"><h3>What happens if my Team subscription isn't renewed?</h3><p>Paid Team licenses include perpetual fallback. Your self-hosted container keeps running indefinitely offline in Lapsed mode — zero lockout, zero phone-home. Renewal simply extends updates and support for another year. 14-day trial keys expire on their end date.</p></div>
+          <div class="qa"><h3>Does it stay fast as my library grows?</h3><p>Yes. AnchorCore ranks sections via a hierarchical TOC alongside a full-library keyword and pre-normalized vector floor pass. On a 50k-passage library, the vector scan measures under 0.1 s on an M-series Mac (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md">architecture notes</a>).</p></div>
+          <div class="qa"><h3>Is it open source?</h3><p>It is source-available: the full Rust and React repository is public so you can audit every network call or build from source. Personal use (plus a 30-day work evaluation) is free; ongoing commercial use requires Pro Solo or Team. See <a href="https://github.com/Atsirkunov/anchorcore/blob/main/LICENSE.md">LICENSE.md</a>.</p></div>
         </div>
       </div>
     </section>
 
+    <!-- 3-Tier Self-Serve Pricing -->
     <section id="pricing" class="alt">
       <div class="wrap">
-        <h2>Pricing</h2>
-        <div class="cols plain">
-          <div class="col"><h3>Personal</h3><div class="price">Free</div><p>The local app on your machine, with every connector and cited answers.</p></div>
-          <div class="col"><h3>Team, self-hosted</h3><div class="price">By quote</div><p>One Docker container in your VPC, the same cited answers for the whole team. For now single-tenant, on a trusted network only: one account, no invites or roles yet. <a id="cta-team" href="/team">Request a quote</a>.</p></div>
-          <div class="col"><h3>Hosted</h3><div class="price">Soon</div><p>We run it for you, with one-click Drive sign-in and Slack. <a href="/hosted">Join the waitlist</a>.</p></div>
+        <h2>Simple, transparent pricing</h2>
+        <p class="sec-lead">Free for personal use (including a 30-day work evaluation). Annual commercial plans with a 30-day no-questions-asked refund guarantee and zero phone-home.</p>
+        <div class="pricing-grid">
+          <div class="price-card">
+            <div class="price-head">
+              <h3>Personal</h3>
+              <span class="price-badge">Free forever</span>
+            </div>
+            <div class="price">$0</div>
+            <p class="price-desc">For private personal projects, Obsidian vaults, and a 30-day work evaluation.</p>
+            <ul class="price-list">
+              <li>Desktop app for macOS, Windows &amp; Linux</li>
+              <li>Every connector: folders, Drive, Jira, Linear, Miro, REST</li>
+              <li>Built-in embedder, local Ollama &amp; BYO API</li>
+              <li>Local MCP server for Claude Code, Cursor &amp; Codex</li>
+              <li>30-day commercial work evaluation included</li>
+            </ul>
+            <div class="price-actions">
+              <a class="btn secondary" href="#download">Download free</a>
+            </div>
+          </div>
+
+          <div class="price-card">
+            <div class="price-head">
+              <h3>Pro Solo</h3>
+              <span class="price-badge">1 developer</span>
+            </div>
+            <div class="price">$79 <small>/ year</small></div>
+            <p class="price-desc">Commercial desktop license for one engineer using AnchorCore at work.</p>
+            <ul class="price-list">
+              <li>Everything in Personal, licensed for work &amp; company data</li>
+              <li>100% key-free desktop binary — zero nags, zero phone-home</li>
+              <li>Instant VAT-ready B2B receipt via Stripe Managed Payments</li>
+              <li>Easy to expense on a company card</li>
+              <li>30-day no-questions-asked refund guarantee</li>
+            </ul>
+            <div class="price-actions">
+              <a class="btn secondary" data-checkout="pro_solo" href="mailto:alex@anchorcore.dev?subject=AnchorCore%20Pro%20Solo%20License">Buy Pro Solo — $79/yr</a>
+            </div>
+          </div>
+
+          <div class="price-card featured">
+            <div class="price-head">
+              <h3>Team Self-Hosted</h3>
+              <span class="price-badge">Up to 25 members</span>
+            </div>
+            <div class="price">$490 <small>/ year</small></div>
+            <p class="price-desc">Shared company memory &amp; cited agent context in one Docker container on your VPC.</p>
+            <ul class="price-list">
+              <li>Flat price up to 25 team members (no per-seat tracking)</li>
+              <li>One Rust container + single SQLite <code>/data</code> volume</li>
+              <li>Admin &amp; Member roles, one-time invite links, Argon2id auth</li>
+              <li>Streamable HTTP <code>/mcp</code> &amp; scoped read-only <code>ac_tok_*</code> API tokens</li>
+              <li>Offline Ed25519 key · 100% air-gap · perpetual fallback included</li>
+              <li>30-day no-questions-asked refund guarantee</li>
+            </ul>
+            <div class="price-actions">
+              <a id="cta-team" class="btn primary" data-checkout="team" href="/team#trial">Buy Team — $490/yr</a>
+              <a class="btn secondary" href="/team#trial">Get 14-day free trial key</a>
+            </div>
+          </div>
+        </div>
+        <div class="pricing-footnote">
+          <span><strong>25+ seats or PO invoice?</strong> <a href="/team#quote">Request a custom quote →</a></span>
+          <span><strong>Want Managed Cloud (with 1-click Slack &amp; Drive)?</strong> <a href="/hosted">Join the Hosted waitlist →</a></span>
         </div>
       </div>
     </section>
 
-    <!-- Download: the one place for the button, platforms, first-launch caveats and checksums. #roadmap is the legacy "Get started" anchor. -->
+    <!-- Download -->
     <section id="download">
       <span id="roadmap" class="anchor"></span>
       <div class="wrap">
@@ -281,13 +389,13 @@
         </div>
         <p id="cta-note" class="small">macOS, Windows and Linux. One download, no Docker, no account.</p>
         <h3>First launch</h3>
-        <p id="first-launch" class="small">macOS: open the DMG, drag AnchorCore onto Applications and double-click it there. The app is signed and notarized by Apple, so it opens like any other Mac app. Windows: the build is not code-signed, so SmartScreen asks once: More info → Run anyway.</p>
+        <p id="first-launch" class="small">macOS: open the DMG, drag AnchorCore onto Applications and double-click it there. The app is Developer ID signed and Apple-notarized, so Gatekeeper opens it cleanly. Windows: the build is not code-signed yet, so SmartScreen asks once: More info → Run anyway.</p>
         <h3>Verify the file</h3>
-        <p class="small">Each release has a <code>SHA256SUMS</code> file next to the downloads. Put it in the same folder as your download and run <code>shasum -a 256 -c SHA256SUMS --ignore-missing</code> (on Windows, compare <code>Get-FileHash</code> with the matching line). <a href="https://github.com/Atsirkunov/anchorcore/tree/main/docs/release-notes" target="_blank" rel="noopener noreferrer">Release notes</a>.</p>
+        <p class="small">Each release has a <code>SHA256SUMS</code> file next to the downloads. Run <code>shasum -a 256 -c SHA256SUMS --ignore-missing</code> (or <code>Get-FileHash</code> on Windows). <a href="https://github.com/Atsirkunov/anchorcore/tree/main/docs/release-notes" target="_blank" rel="noopener noreferrer">Release notes →</a></p>
         <form class="capture" id="capture-form-2">
-          <label for="email2">On a phone? Get the link by email</label>
+          <label for="email2">On a phone? Get the download link by email</label>
           <input id="email2" type="email" placeholder="you@example.com" autocomplete="email" aria-describedby="capture2-msg" />
-          <button class="btn primary small" type="submit">Send it</button>
+          <button class="btn primary small" type="submit">Send link</button>
         </form>
         <div id="capture2-msg" class="capture-msg" role="status"></div>
         <p class="small">We only use your email for AnchorCore updates; unsubscribe anytime. <a href="/privacy">Privacy notice</a>.</p>
@@ -297,8 +405,8 @@
 
   <footer>
     <div class="wrap foot">
-      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security notes</a> · <a href="/privacy">Privacy notice</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
-      <div>This site sets no cookies and runs no analytics.</div>
+      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
     </div>
   </footer>
 

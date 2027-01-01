@@ -46,6 +46,19 @@ describe("modelIssues", () => {
     expect(issues).toEqual([]);
   });
 
+  it("stays silent when built-in embeddings cover search and answers are ready", () => {
+    const issues = modelIssues(health({ ollama: "offline", embedder: { provider: "builtin" } }));
+    expect(issues).toEqual([]);
+  });
+
+  it("narrows to answers when only search is covered by built-in embeddings", () => {
+    const issues = modelIssues(
+      health({ ollama: "offline", answer_ready: false, embedder: { provider: "builtin" } }),
+    );
+    expect(issues.join(" ")).toMatch(/local answers stay basic/);
+    expect(issues.join(" ")).not.toMatch(/keyword-only/);
+  });
+
   it("narrows to answers when only search is covered by cloud embeddings", () => {
     const issues = modelIssues(
       health({ ollama: "offline", answer_ready: false, embedder: { provider: "cloud" } }),

@@ -75,8 +75,27 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let readiness = crate::ollama::model_readiness(&state.settings).await;
     let llm_mode = crate::settings::llm_mode(&state.settings);
     let answer_ready = crate::answer::answer_ready(&state.settings, readiness.answer_ready);
-    let embed_is_local = crate::common::provider_is_local(&snap.embed_base);
+    crate::embedder::refresh_ollama_serving(&state.settings).await;
+    let embed_builtin = state.embedder.active_provider() == crate::embedder::Provider::Builtin;
+    let embed_provider_label = if embed_builtin {
+        "builtin"
+    } else if crate::common::provider_is_local(&snap.embed_base) {
+        "local"
+    } else {
+        "cloud"
+    };
+    let embed_model_label = if embed_builtin {
+        crate::model_store::MODEL_NAME.to_string()
+    } else {
+        snap.embed_model.clone()
+    };
     let extraction = extraction_mode(&state.settings);
+    let (is_team, eff_license) = {
+        let guard = state.license.read().unwrap_or_else(|e| e.into_inner());
+        (guard.team, guard.effective_result())
+    };
+    let edition = crate::license::edition_name(is_team);
+    let license_json = is_team.then(|| eff_license.to_json());
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
@@ -93,6 +112,8 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
         serde_json::json!({
             // R50.22: only measured fields — no constant placeholders.
             "version": version,
+            "edition": edition,
+            "license": license_json,
             "ollama": {
                 "reachable": readiness.reachable,
                 "base_url": snap.ollama_base,
@@ -101,9 +122,9 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
             },
             "extraction": { "mode": extraction },
             "embedder": {
-                "provider": if embed_is_local { "local" } else { "cloud" },
+                "provider": embed_provider_label,
                 "base_url": snap.embed_base,
-                "model": snap.embed_model,
+                "model": embed_model_label,
                 // R45.5: fingerprint of the latest query vector + stored
                 // vectors the vector legs skip until the backfill re-embeds.
                 "active_fingerprint": active_fp,
@@ -671,6 +692,7 @@ mod tests {
             jobs: JobManager::new(),
             csrf_token: "test".to_string(),
             embedder,
+            license: crate::license::shared_personal(),
         };
         let res = onboarding_handler(State(state)).await;
         let v = res.0;
@@ -769,6 +791,7 @@ mod tests {
             jobs: JobManager::new(),
             csrf_token: "test".to_string(),
             embedder,
+            license: crate::license::shared_personal(),
         };
         let res = update_handler(State(state), Query(UpdateQuery { refresh: None })).await;
         let v = res.0;

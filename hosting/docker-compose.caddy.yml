@@ -1,0 +1,40 @@
+# Optional automatic HTTPS overlay for AnchorCore Team (Caddy + Let's Encrypt).
+# Set ANCHOR_DOMAIN in hosting/.env (e.g. ANCHOR_DOMAIN=memory.example.com) and
+# point DNS A/AAAA records at this host, then run:
+#
+#   docker compose -f hosting/docker-compose.yml -f hosting/docker-compose.caddy.yml up -d
+#
+# Caddy terminates TLS on :80/:443, forwards to app:8000 over the internal
+# Docker network, and appends X-Forwarded-For (trusted via ANCHOR_TRUSTED_PROXY=1).
+# Direct host port 8000 on `app` is removed so traffic only enters through Caddy.
+services:
+  app:
+    ports: !reset []
+    environment:
+      ANCHOR_TRUSTED_PROXY: "1"
+      ANCHOR_CORS_ORIGINS: https://${ANCHOR_DOMAIN:?set ANCHOR_DOMAIN in hosting/.env (e.g. memory.example.com)}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - ${ANCHOR_DOMAIN:?set ANCHOR_DOMAIN in hosting/.env (e.g. memory.example.com)}
+      - --to
+      - app:8000
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

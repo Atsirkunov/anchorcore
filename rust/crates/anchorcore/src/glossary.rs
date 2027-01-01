@@ -100,7 +100,7 @@ mod tests {
         let settings = Arc::new(crate::settings::SettingsService::new(store));
         settings.set_data_dir(dir.path());
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
-        AppState { data_dir, settings, jobs: crate::jobs::JobManager::new(), csrf_token: String::new(), embedder }
+        AppState { data_dir, settings, jobs: crate::jobs::JobManager::new(), csrf_token: String::new(), embedder, license: crate::license::shared_personal() }
     }
 
     #[tokio::test]

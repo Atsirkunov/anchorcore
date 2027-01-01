@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Terms of Service — AnchorCore</title>
+  <meta name="description" content="AnchorCore Terms of Service and Commercial License Terms by Tsirkunov Holding OÜ: editions, 30-day refund policy, perpetual fallback on paid Team licenses, and liability cap." />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="canonical" href="https://anchorcore.dev/terms" />
+  <script>
+    // Theme before first paint (no flash): Light unless the visitor chose Auto or Dark (src/themeMode.ts).
+    (function () {
+      var m = null;
+      try { m = localStorage.getItem("theme-mode"); } catch (e) {}
+      var dark = m === "dark" || (m === "auto" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
+      <a class="nav-cta" href="/">← anchorcore.dev</a>
+    </div>
+  </header>
+
+  <main>
+    <article class="guide-page">
+      <div class="wrap">
+        <p class="crumbs"><a href="/">Home</a> <span aria-hidden="true">/</span> Terms</p>
+        <h1>Terms of Service</h1>
+        <div class="guide-body">
+          <p>These Terms govern your purchase and use of AnchorCore commercial licenses offered by <strong>Tsirkunov Holding OÜ</strong> (Registry code <code>17541585</code>, Estonia · <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>). Software source-available rights are additionally defined in <a href="https://github.com/Atsirkunov/anchorcore/blob/main/LICENSE.md" target="_blank" rel="noopener noreferrer">LICENSE.md</a>.</p>
+
+          <h2 id="editions">1. Editions &amp; license grants</h2>
+          <ul>
+            <li><strong>Personal (Free):</strong> Free for private personal use, plus a <strong>30-day work evaluation</strong> allowing an individual to test the desktop app on company repositories, documents, and trackers before purchasing a commercial plan.</li>
+            <li><strong>Pro Solo ($79/year):</strong> Licenses one individual to use the AnchorCore desktop application for commercial work. The desktop binary stays offline and key-free; your Stripe invoice and email confirmation serve as proof of license.</li>
+            <li><strong>Team Self-Hosted ($490/year):</strong> Flat annual license for up to 25 team members running the self-hosted Team Docker container on your infrastructure. Verified 100% offline via an Ed25519-signed <code>anchorcore.lic</code> key. Larger teams (25+ members) require a custom quote.</li>
+            <li><strong>14-Day Team Trial Keys:</strong> Free evaluation keys marked <code>"trial": "true"</code> expire after 14 days and do not carry perpetual fallback.</li>
+          </ul>
+
+          <h2 id="perpetual">2. Perpetual fallback &amp; renewals</h2>
+          <p>Paid annual Team licenses include one year of software updates and email support through the <code>maintenance_until</code> date on your key. If you cancel your renewal, your paid Team license remains valid indefinitely in <code>Lapsed</code> mode on your self-hosted container — AnchorCore never phones home or locks you out of your own data. Renewing your annual subscription delivers a fresh key extending updates and support for another year.</p>
+
+          <h2 id="billing">3. Billing, taxes &amp; cancellations</h2>
+          <p>Payments, global VAT/sales tax calculation, and B2B invoices are processed by <strong>Stripe Managed Payments</strong> acting as Merchant of Record. Subscriptions renew annually unless cancelled before the renewal date via your Stripe Billing Portal link or by emailing <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>.</p>
+
+          <h2 id="refunds">4. 30-day no-questions-asked refund policy</h2>
+          <p>If AnchorCore does not fit your workflow, email <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a> within <strong>30 calendar days</strong> of your initial purchase or annual renewal for a full refund — no questions asked. Upon refund, your commercial license rights for that term end.</p>
+
+          <h2 id="warranty">5. Disclaimer of warranty &amp; limitation of liability</h2>
+          <p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. YOU ARE RESPONSIBLE FOR YOUR OWN INFRASTRUCTURE, BACKUPS, CREDENTIALS, AND COMPLIANCE WITH APPLICABLE LAWS.</p>
+          <p>TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT SHALL TSIRKUNOV HOLDING OÜ BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR ANY LOSS OF DATA OR PROFITS. OUR TOTAL AGGREGATE LIABILITY FOR ANY CLAIM ARISING OUT OF OR RELATING TO THESE TERMS OR THE SOFTWARE SHALL NOT EXCEED THE FEES YOU PAID TO US IN THE TWELVE (12) MONTHS IMMEDIATELY PRECEDING THE EVENT GIVING RISE TO LIABILITY.</p>
+
+          <h2 id="law">6. Governing law &amp; contact</h2>
+          <p>These Terms are governed by the laws of the Republic of Estonia, without regard to conflict-of-law rules (without limiting any mandatory consumer rights under your local law). Questions: <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>.</p>
+
+          <p class="small">Last updated: 1 January 2027.</p>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <div><b>AnchorCore</b> · <a href="/">anchorcore.dev</a> · <a href="/privacy">Privacy</a> · <a href="/security">Security</a> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
+    </div>
+  </footer>
+  <script type="module" src="/src/guide.ts"></script>
+</body>
+</html>

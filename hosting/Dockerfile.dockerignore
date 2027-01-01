@@ -18,6 +18,8 @@
 agent
 docs
 website
+licensing
+generated_images
 # sample/ stays IN the context: the binary embeds it via include_dir! (R50.21).
 scripts
 build
@@ -26,7 +28,12 @@ data
 rust/target
 **/node_modules
 frontend/dist
+**/.DS_Store
 **/.env
+**/*.lic
+hosting/license.json
 *.zip
+*.dmg
+*.anchorcore-backup
 palette-preview*.html
 skills-lock.json

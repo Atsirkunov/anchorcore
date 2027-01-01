@@ -22,20 +22,20 @@
   <header class="site-header">
     <div class="wrap">
       <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
-      <!-- Nav IA (R18.3): every nav label matches its section heading verbatim; section ids stay stable (#roadmap is the legacy anchor for "Get started") -->
       <nav class="nav">
         <a href="/#how">How it works</a>
+        <a href="/security">Security</a>
         <a href="/guides">Guides</a>
         <a href="/#pricing">Pricing</a>
         <a href="/team">For teams</a>
         <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
       </nav>
       <a class="nav-cta" href="/#download">Download</a>
-      <!-- header nav (≤1080px): same section links, collapsed behind the burger — keep in sync with .nav (R18.1/R18.3) -->
       <details class="navmenu" id="navmenu">
         <summary class="navmenu-btn"><span class="sr-only">Sections</span><span class="burger" aria-hidden="true"></span></summary>
         <nav class="nav-mobile">
           <a href="/#how">How it works</a>
+          <a href="/security">Security</a>
           <a href="/guides">Guides</a>
           <a href="/#pricing">Pricing</a>
           <a href="/team">For teams</a>
@@ -65,9 +65,9 @@
 <tr><th scope="row">Answers cite</th><td>The document and the section, for example <code>Art 12 › 12.3</code>, in the browser and for coding agents.</td><td>Answers grounded in your sources, with citations. Check Google's documentation for their citation format.</td></tr>
 <tr><th scope="row">Sensitive data</th><td>Label a source <code>sensitive</code> and it is withheld from any cloud model you have not approved. See the <a href="/security">security notes</a>.</td><td>Governed by Google's data-protection terms. Read the current policy for your account type.</td></tr>
 <tr><th scope="row">Use from coding agents</th><td>Yes: an MCP server (<code>ask</code>, <code>search</code>) for Claude Code, Codex, Cursor and others, with a public-only mode and a log of agent calls.</td><td>We did not find this in Google's documentation; check their docs.</td></tr>
-<tr><th scope="row">Teams, sign-in</th><td>Team edition requires password sign-in on non-local addresses (single account for now). No SSO and no roles.</td><td>Workspace and enterprise options are described by Google.</td></tr>
+<tr><th scope="row">Teams, sign-in</th><td>Team edition includes Argon2id password sign-in, Admin &amp; Member roles, expiring invite codes, and scoped read-only API tokens for Streamable HTTP <code>/mcp</code>. No external SSO/SAML yet.</td><td>Workspace and enterprise options are described by Google.</td></tr>
 <tr><th scope="row">Audio overviews</th><td>No.</td><td>Yes: "deep-dive discussions between AI hosts" generated from your sources (<a href="https://support.google.com/notebooklm/answer/16212820" rel="noopener noreferrer">Google's help</a>).</td></tr>
-<tr><th scope="row">Cost</th><td>Personal app: free for personal use. Team: quote-based. The model you plug in may cost money if it is a cloud API.</td><td>See Google's current plans and limits; we do not quote them here.</td></tr>
+<tr><th scope="row">Cost</th><td>Personal: free (plus 30-day work evaluation). Pro Solo: $79/yr. Team Self-Hosted: $490/yr flat up to 25 members (14-day free trial, perpetual fallback). Cloud API models you plug in are billed by your provider.</td><td>See Google's current plans and limits; we do not quote them here.</td></tr>
 </tbody></table></div>
 <p>Everything in the NotebookLM column is taken from Google's own help pages and may have changed; each link was checked on October 21, 2026. Anything we could not confirm there is left to their docs rather than guessed.</p>
 
@@ -86,7 +86,7 @@
 <li><strong>You want audio overviews.</strong> AnchorCore does not generate audio.</li>
 <li><strong>Your sources are web pages, YouTube videos, audio or images.</strong> AnchorCore has no web-page, video or audio source type, and it does not read what is inside an image: pictures are kept and shown next to the text that refers to them, but answers come from text. It reads files in a folder and the connectors listed above.</li>
 <li><strong>Your material already lives in Google Docs and Slides</strong> and the content is fine to keep in Google's cloud.</li>
-<li><strong>You need heavy collaboration or SSO today.</strong> AnchorCore Team has single-account password sign-in only, with no invites, no roles and no SSO.</li>
+<li><strong>You need enterprise SSO/SAML today.</strong> AnchorCore Team has built-in Admin &amp; Member roles and invites, but does not integrate with Okta/Google SSO yet.</li>
 </ul>
 
 <h2 id="try">Try it</h2>
@@ -99,8 +99,8 @@
 
   <footer>
     <div class="wrap foot">
-      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> is free for personal use · Team self-hosted on request · Hosted soon. <a href="https://github.com/Atsirkunov/anchorcore">Source (GitHub)</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/privacy">Privacy notice</a> · <a href="/#trust">Trust &amp; verification</a> · <a href="/security">Security notes</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
-      <div>Private by default · cited by design</div>
+      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
     </div>
   </footer>
 

@@ -669,6 +669,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: "test".to_string(),
             embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+            license: crate::license::shared_personal(),
         };
         let res = delete_handler(State(state.clone()), Path(sid)).await;
         assert!(res.is_ok());
@@ -715,6 +716,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: "test".to_string(),
             embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+            license: crate::license::shared_personal(),
         };
         let list = list_handler(State(state)).await.0;
         let by_name = |n: &str| list.as_array().unwrap().iter().find(|s| s["name"] == n).unwrap().clone();
@@ -932,6 +934,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: "test".to_string(),
             embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+            license: crate::license::shared_personal(),
         };
         let call = |body: Value| jira_projects_handler(State(state.clone()), Json(body));
         let keys = |v: &Value| v.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -1064,6 +1067,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: "test".to_string(),
             embedder: Arc::new(crate::embedder::Embedder::new(settings)),
+            license: crate::license::shared_personal(),
         };
 
         let (st, _) = create_handler(

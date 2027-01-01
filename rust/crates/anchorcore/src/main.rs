@@ -463,12 +463,14 @@ fn build_state(data_dir: &std::path::Path) -> health::AppState {
     let jobs_svc = jobs::JobManager::new();
     let csrf_token = security::generate_csrf_token();
     let embedder = std::sync::Arc::new(embedder::Embedder::new(settings_svc.clone()));
+    let license_state = license::shared_for_dir(data_dir);
     health::AppState {
         data_dir: data_dir.to_string_lossy().to_string(),
         settings: settings_svc.clone(),
         jobs: jobs_svc.clone(),
         csrf_token: csrf_token.clone(),
         embedder: embedder.clone(),
+        license: license_state,
     }
 }
 
@@ -654,7 +656,7 @@ fn enforce_auth_and_bind_gates(host: &str) {
         std::process::exit(2);
     }
     let auth_enabled = auth::auth_enabled();
-    if std::env::var("ANCHOR_EDITION").as_deref() == Ok(license::TEAM_EDITION) {
+    if license::is_team_edition() {
         if let Err(msg) = team_auth_gate(true, host, auth_enabled) {
             tracing::error!("{}", msg);
             eprintln!("{msg}");
@@ -684,15 +686,6 @@ async fn serve(args: Args, tray_handoff: Option<TrayHandoff>) {
     std::fs::create_dir_all(&data_dir).ok();
     init_logging(&data_dir);
 
-    // Team edition (Docker image sets ANCHOR_EDITION=team): refuse to boot
-    // without a valid license; lapsed maintenance only warns (perpetual).
-    if std::env::var("ANCHOR_EDITION").as_deref() == Ok(license::TEAM_EDITION) {
-        if let Err(msg) = license::enforce_team_license() {
-            tracing::error!("{}", msg);
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    }
     // R25.4: CLI subcommands run the backup engine and exit — no server, no
     // watcher, no scheduler.
     if let Some(command) = args.command {

@@ -40,9 +40,10 @@ export function AuthGate({ children, onSignedOut }: { children: ReactNode; onSig
 
   if (state.kind === "checking") return null;
   if (state.kind === "off") return <>{children}</>;
-  if (state.kind === "out") return <SignInScreen notice={state.notice} onSignedIn={(email) => setState({ kind: "in", email })} />;
+  if (state.kind === "out") return <SignInScreen notice={state.notice} onSignedIn={(email, role) => setState({ kind: "in", email, role })} />;
   const info: AuthInfo = {
     email: state.email,
+    role: state.role,
     signOut: () => {
       signOut();
       onSignedOut?.();
@@ -54,7 +55,7 @@ export function AuthGate({ children, onSignedOut }: { children: ReactNode; onSig
 
 type Mode = "signin" | "create";
 
-export function SignInScreen({ notice, onSignedIn }: { notice: string | null; onSignedIn: (email: string) => void }) {
+export function SignInScreen({ notice, onSignedIn }: { notice: string | null; onSignedIn: (email: string, role?: string) => void }) {
   const [mode, setMode] = useState<Mode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -68,7 +69,7 @@ export function SignInScreen({ notice, onSignedIn }: { notice: string | null; on
     setError(null);
     try {
       const user = await (creating ? createFirstAccount : signIn)(email.trim(), password);
-      onSignedIn(user.email);
+      onSignedIn(user.email, user.role);
     } catch (err) {
       setError(errMsg(err));
       setBusy(false);

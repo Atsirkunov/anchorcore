@@ -4,6 +4,7 @@ import { initEmailCapture } from "./capture";
 import { initNavMenu } from "./nav";
 import { initThemeSwitch } from "./themeMode";
 import { initHeroArt } from "./heroArt";
+import { initCheckoutLinks } from "./pricingLinks";
 
 // Direct download assets (release.yml — keep these file names in sync).
 const WIN_ZIP = "https://github.com/Atsirkunov/anchorcore/releases/latest/download/AnchorCore-windows.zip";
@@ -192,6 +193,7 @@ if (!redirectLegacyTrack() && !redirectLegacyGuide()) initDownloadLinks();
 initHashNav();
 initNavMenu();
 initThemeSwitch();
+initCheckoutLinks();
 initSkillCopy();
 initHeroArt("hero-neurons");
 initClaudeSession("cs-hero");

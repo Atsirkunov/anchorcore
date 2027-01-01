@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Privacy notice — AnchorCore</title>
-  <meta name="description" content="AnchorCore privacy notice (GDPR Art. 13): no cookies, no analytics, no trackers. The only personal data we receive is what you type into a waitlist or Team quote form." />
+  <meta name="description" content="AnchorCore privacy notice (GDPR Art. 13) by Tsirkunov Holding OÜ: no cookies, no analytics, no trackers. Details on Stripe Managed Payments, Cloudflare trial emails, and Formspree forms." />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="canonical" href="https://anchorcore.dev/privacy" />
   <script>
@@ -17,15 +17,11 @@
     })();
   </script>
   <link rel="stylesheet" href="/src/style.css" />
-  <!-- Impressum (R18.11): deferred on purpose. §5 DDG requires a publishable
-       postal address, which the owner has not supplied yet - publishing a
-       placeholder would be worse than the deferral. Blocker + rationale:
-       website/README.md "Impressum" note. Add the block here once it exists. -->
 </head>
 <body>
   <header class="site-header">
     <div class="wrap">
-      <div class="brand"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</div>
+      <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
       <a class="nav-cta" href="/">← anchorcore.dev</a>
     </div>
   </header>
@@ -33,26 +29,25 @@
   <main>
     <section class="alt">
       <div class="wrap">
-        <h2>Privacy notice</h2>
-        <p class="sub">Short version: this site doesn't track you. The only personal data we receive is what you type into a waitlist or Team quote form.</p>
+        <h1>Privacy notice</h1>
+        <p class="sub">Short version: <code>anchorcore.dev</code> sets no cookies, runs no analytics, and loads zero third-party scripts. The only personal data we receive is what you intentionally submit to request a trial key, buy a license, or join a waitlist.</p>
         <div class="faq">
-          <div class="qa"><h3>Who is responsible?</h3><p>Aleksandr Tsirkunov, <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>.</p></div>
-          <div class="qa"><h3>Visiting this site</h3><p>No cookies, no analytics, no fingerprinting. Your browser only talks to this server (and to GitHub if you click a download or docs link; then GitHub's privacy policy applies). This site does not store anything in your browser.</p></div>
-          <div class="qa"><h3>AI agent bridge (Cloudflare WebMCP)</h3><p>Cloudflare's edge adds one script to this site, <code>/.webmcp/bridge.js</code>, so that browser-based AI agents can use structured tools here instead of scraping the page. It is the only script on this site that is not part of the site's own code. It runs on this origin, sets no cookies, stores nothing in your browser, and its code contains no third-party endpoints; its image-provenance tool can read images that are already on this page when an agent asks it to. It is served from this domain like any other asset, and your browser does not talk to Cloudflare because of it.</p></div>
-          <div class="qa"><h3>Waitlist signup</h3><p>If you join a waitlist we receive your email address plus which list you picked (updates / download link / Hosted). Legal basis is your consent (Art. 6(1)(a) GDPR), given by submitting the form. We use it only to email you product updates. To unsubscribe, reply to any update email or write to <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a> — your address is then deleted.</p></div>
-          <div class="qa"><h3>Team quote request</h3><p>If you request a Team quote on <a href="/team">/team</a> we receive your work email, company name, number of seats, deployment choice and the optional note you write. Legal basis is taking steps at your request before a contract (Art. 6(1)(b) GDPR). We use it only to reply to your request. To have it removed, write to <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a> — your data is then deleted.</p></div>
-          <div class="qa"><h3>Who processes the data?</h3><p>Form submissions are handled by Formspree Inc. (Austin, TX, USA) as our processor under a data-processing agreement; transfers to the US rely on standard contractual clauses. Nobody else receives your data.</p></div>
-          <div class="qa"><h3>Your rights</h3><p>Access, correction, deletion, restriction, portability, and objection (Art. 15–21 GDPR), plus the right to complain to your supervisory authority. Just email <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>.</p></div>
+          <div class="qa"><h3>Data controller</h3><p><strong>Tsirkunov Holding OÜ</strong> (Registry code <code>17541585</code>, Estonia), <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a>.</p></div>
+          <div class="qa"><h3>Visiting this website</h3><p>No cookies, no analytics, no tracking pixels, and no third-party font requests. Only your optional Light/Dark theme preference is saved in your own browser's <code>localStorage</code>. Clicking an external link (GitHub releases or Stripe Checkout) takes you to that service under its own privacy policy.</p></div>
+          <div class="qa"><h3>14-day Team trial keys</h3><p>When you request a free trial on <a href="/team#trial">/team</a>, our Cloudflare Worker receives your work email and organization name to sign and email your offline <code>anchorcore.lic</code> via Cloudflare Email Sending (Art. 6(1)(b) GDPR). A salted SHA-256 hash of your email and IP is stored temporarily in Cloudflare KV (30 days / 24 hours) strictly for abuse rate-limiting.</p></div>
+          <div class="qa"><h3>Purchases &amp; Stripe Managed Payments</h3><p>Commercial checkout runs off-domain on Stripe Managed Payments (Stripe acts as Merchant of Record for payment processing, tax/VAT, and invoicing). Stripe sends our licensing Worker only the webhook metadata needed to sign and email your offline license key and preserve your organization name for annual renewals (Art. 6(1)(b) GDPR). Neither the desktop app nor the Team container ever phones home to AnchorCore or Stripe.</p></div>
+          <div class="qa"><h3>Waitlist &amp; custom quote forms</h3><p>Waitlist signups (download link / Hosted waitlist) and 25+ seat quote requests are processed via Formspree Inc. under a data-processing agreement (Standard Contractual Clauses) solely to reply or send product updates (Art. 6(1)(a) / 6(1)(b) GDPR).</p></div>
+          <div class="qa"><h3>Your GDPR rights</h3><p>You have the right to access, correct, delete, restrict, port, or object to processing of your personal data (Art. 15–21 GDPR), and to lodge a complaint with a supervisory authority. Email <a href="mailto:alex@anchorcore.dev">alex@anchorcore.dev</a> anytime and we will handle your request promptly.</p></div>
         </div>
-        <p class="small">Last updated: 21 October 2026.</p>
+        <p class="small" style="margin-top:24px">Last updated: 1 January 2027 · See also <a href="/terms">Terms of Service</a> and <a href="/security">App Security Notes</a>.</p>
       </div>
     </section>
   </main>
 
   <footer>
     <div class="wrap foot">
-      <div><b>AnchorCore</b> · <a href="/">anchorcore.dev</a> · <a href="https://github.com/Atsirkunov/anchorcore">Source (GitHub)</a></div>
-      <div>Private by default · cited by design</div>
+      <div><b>AnchorCore</b> · <a href="/">anchorcore.dev</a> · <a href="/terms">Terms</a> · <a href="/security">Security</a> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
     </div>
   </footer>
   <script type="module" src="/src/guide.ts"></script>

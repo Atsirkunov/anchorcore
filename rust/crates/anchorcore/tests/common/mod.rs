@@ -157,6 +157,10 @@ impl TestServer {
             .env_remove("ANCHOR_CLOUD_TRUST")
             .env_remove("ANCHOR_TRUSTED_PROVIDERS")
             .env_remove("ANCHOR_QA_EXCLUDE_DISPUTED")
+            .env_remove("ANCHOR_EDITION")
+            .env_remove("ANCHOR_LICENSE")
+            .env_remove("ANCHOR_LICENSE_FILE")
+            .env_remove("ANCHOR_TEST_LICENSE_PUBKEY")
             .env("ANCHOR_SECRETS_NO_KEYRING", "1")
             // Never open a browser tab per test server on a dev machine.
             .env("ANCHOR_OPEN_BROWSER", "0")

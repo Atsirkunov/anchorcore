@@ -1,0 +1,6 @@
+# Local secrets for `npx wrangler dev` — copy to `.dev.vars` (gitignored, NEVER commit).
+ANCHOR_LICENSE_PRIVATE_KEY=replace_with_64_char_hex_ed25519_private_key
+STRIPE_WEBHOOK_SECRET=whsec_replace_with_stripe_webhook_signing_secret
+# Optional: enables server-side Checkout Session line_items lookup when Stripe
+# Payment Links don't carry metadata.plan = "team" | "pro_solo".
+STRIPE_API_KEY=sk_test_optional

@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AnchorCore for Teams — Self-hosted Private AI Search</title>
-  <meta name="description" content="Self-hosted private AI search for teams: one container on your infrastructure, source labels that gate cloud AI, cited answers. Request a quote." />
+  <title>AnchorCore for Teams — Self-Hosted Company Memory &amp; Cited Agent Context</title>
+  <meta name="description" content="Local-first company memory &amp; cited context for your team and coding agents. One Docker container, Admin/Member roles, Streamable HTTP /mcp, offline Ed25519 licensing with perpetual fallback. $490/yr up to 25 members." />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="canonical" href="https://anchorcore.dev/team" />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="AnchorCore for Teams — Self-hosted Private AI Search" />
-  <meta property="og:description" content="Self-hosted private AI search for teams: one container on your infrastructure, source labels that gate cloud AI, cited answers. Request a quote." />
+  <meta property="og:title" content="AnchorCore for Teams — Self-Hosted Company Memory &amp; Cited Agent Context" />
+  <meta property="og:description" content="Local-first company memory &amp; cited context for your team and coding agents. One Docker container, roles &amp; invites, Streamable HTTP /mcp, offline Ed25519 perpetual-fallback licensing." />
   <meta property="og:url" content="https://anchorcore.dev/team" />
   <meta property="og:image" content="https://anchorcore.dev/og-card.png" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -29,20 +29,20 @@
   <header class="site-header">
     <div class="wrap">
       <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
-      <!-- Nav IA (R18.3): every nav label matches its section heading verbatim; section ids stay stable (#roadmap is the legacy anchor for "Get started") -->
       <nav class="nav">
         <a href="/#how">How it works</a>
+        <a href="/security">Security</a>
         <a href="/guides">Guides</a>
         <a href="/#pricing">Pricing</a>
         <a href="/team" aria-current="page">For teams</a>
         <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
       </nav>
       <a class="nav-cta" href="/#download">Download</a>
-      <!-- header nav (≤1080px): same section links, collapsed behind the burger — keep in sync with .nav (R18.1/R18.3) -->
       <details class="navmenu" id="navmenu">
         <summary class="navmenu-btn"><span class="sr-only">Sections</span><span class="burger" aria-hidden="true"></span></summary>
         <nav class="nav-mobile">
           <a href="/#how">How it works</a>
+          <a href="/security">Security</a>
           <a href="/guides">Guides</a>
           <a href="/#pricing">Pricing</a>
           <a href="/team" aria-current="page">For teams</a>
@@ -53,65 +53,131 @@
   </header>
 
   <main>
-    <section>
+    <section class="hero">
       <div class="wrap">
-        <div class="eyebrow">FOR TEAMS · SELF-HOSTED</div>
-        <h1>Private AI search for your team, on your infrastructure.</h1>
-        <p class="sub page-lede">The same cited answers as the personal app, run as one container you host. Your index and your documents stay on your servers. Reach out for a quote.</p>
-        <p class="small"><strong>Today: single-tenant, trusted network only.</strong> Password sign-in is required on non-local addresses, sign-up closes after the first account, and there are no invites or roles yet. Run it for one team on a network you trust until invites and an admin role ship. Details: <a href="/security#access">security notes</a>.</p>
-        <div class="cta"><a class="btn primary" href="#quote">Request a quote</a></div>
+        <div class="eyebrow">TEAM SELF-HOSTED · $490/YR FLAT UP TO 25 MEMBERS</div>
+        <h1>Local-first company memory &amp; cited context for your team and coding agents.</h1>
+        <p class="sub page-lede">Run one Rust Docker container on your own VPC or air-gapped network. Index Drive, Jira, Linear, Miro, and docs into a single SQLite volume, then serve streaming cited answers and Streamable HTTP <code>/mcp</code> to every engineer and agent.</p>
+        <div class="cta">
+          <a class="btn primary" data-checkout="team" href="#trial">Buy Team — $490/yr</a>
+          <a class="btn secondary" href="#trial">Get 14-day free trial key</a>
+          <a class="btn secondary" href="#quote">25+ seats or PO invoice</a>
+        </div>
+        <p class="small">100% offline Ed25519 license · zero phone-home · perpetual fallback on paid keys · 30-day refund guarantee.</p>
+        <div class="video-standalone" id="walkthrough">
+          <video controls playsinline preload="metadata" poster="/demo-poster.png">
+            <source src="/demo.webm" type="video/webm" />
+            <source src="/demo.mp4" type="video/mp4" />
+          </video>
+        </div>
+      </div>
+    </section>
+
+    <section class="alt" id="differentiators">
+      <div class="wrap">
+        <h2>Built for self-hosted engineering teams</h2>
+        <p class="sec-lead">Every feature below ships in the public Rust binary — auditable in the repository, zero hidden sidecars. Full details in <a href="/security">Security notes</a>.</p>
+        <div class="cols">
+          <div class="col">
+            <h3>Admin &amp; Member roles + invites</h3>
+            <p>First signup creates the Admin; teammates join via one-time expiring invite codes with Argon2id password hashing and per-(IP, email) brute-force lockouts. Members read and ask; Admins manage sources, settings, and backups.</p>
+          </div>
+          <div class="col">
+            <h3>Streamable HTTP <code>/mcp</code> + scoped tokens</h3>
+            <p>Connect Claude Code, Cursor, Codex, Windsurf, or Zed straight to your Team URL using revocable, read-only <code>ac_tok_*</code> API tokens scoped to a specific project or <code>public_only</code>.</p>
+          </div>
+          <div class="col">
+            <h3>Per-document Sensitive cloud gate</h3>
+            <p>Mark entire sources or individual documents <code>Sensitive</code>. Sensitive content never reaches unapproved cloud models, cloud embedders, or AI agents — every opt-in is host-bound, UI-only, and audited.</p>
+          </div>
+          <div class="col">
+            <h3>Streaming answers + line-highlighted drawer</h3>
+            <p>Answers stream live over SSE with immediate citation chips. Click any <code>[S1]</code> badge to inspect the exact lines in the built-in document drawer or jump straight to Jira, Linear, or Drive.</p>
+          </div>
+          <div class="col">
+            <h3>Zero phone-home &amp; perpetual fallback</h3>
+            <p>Licenses verify 100% offline via a compiled-in Ed25519 public key. Drop <code>anchorcore.lic</code> in the browser UI or mount <code>ANCHOR_LICENSE_FILE</code>. Paid keys keep running indefinitely in <code>Lapsed</code> mode if you don't renew.</p>
+          </div>
+          <div class="col">
+            <h3>One container, one SQLite volume</h3>
+            <p>No Postgres, no Qdrant, no Redis. One Rust binary embeds the React UI and built-in Candle embedder on a single <code>/data</code> volume with portable <code>.anchorcore-backup</code> exports.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="trial">
+      <div class="wrap">
+        <h2>Get a 14-day free Team trial key</h2>
+        <p class="sec-lead">Test the full Team container on your own VPC with zero credit card. We email an offline Ed25519-signed <code>anchorcore.lic</code> immediately — drop it into the browser activation screen or mount via <code>ANCHOR_LICENSE_FILE</code>.</p>
+        <div class="trial-card">
+          <form class="quote" id="trial-form" novalidate style="margin-top:0">
+            <div>
+              <label for="t-email">Work email</label>
+              <input id="t-email" name="email" type="email" placeholder="you@company.com" autocomplete="email" required aria-describedby="trial-msg" />
+            </div>
+            <div>
+              <label for="t-org">Company or team name</label>
+              <input id="t-org" name="org" type="text" placeholder="Acme Engineering" autocomplete="organization" required aria-describedby="trial-msg" />
+            </div>
+            <div class="hp-field" aria-hidden="true">
+              <label for="t-website">Website</label>
+              <input id="t-website" name="website" type="text" tabindex="-1" autocomplete="off" />
+            </div>
+            <div>
+              <button class="btn primary" type="submit">Email me a 14-day trial key</button>
+            </div>
+          </form>
+          <div id="trial-msg" class="capture-msg" role="status"></div>
+          <p class="small" style="margin:10px 0 0">Trial keys expire after 14 days (your data stays intact). Upgrade anytime by dropping a paid key in <b>Settings → Status &amp; logs</b>. See <a href="/privacy">Privacy notice</a> &amp; <a href="/terms">Terms</a>.</p>
+        </div>
       </div>
     </section>
 
     <section class="alt" id="compare">
       <div class="wrap">
-        <h2>Personal vs Team</h2>
+        <h2>Personal vs Pro Solo vs Team</h2>
         <div class="compare-wrap">
           <table class="compare">
-            <caption>Both editions run the same Rust backend and retrieval.</caption>
-            <thead><tr><th scope="col"><span class="sr-only">Feature</span></th><th scope="col">Personal</th><th scope="col">Team · Self-hosted</th></tr></thead>
+            <caption>All editions run the same Rust retrieval engine, connectors, and Sensitive gate.</caption>
+            <thead>
+              <tr>
+                <th scope="col"><span class="sr-only">Feature</span></th>
+                <th scope="col">Personal ($0)</th>
+                <th scope="col">Pro Solo ($79/yr)</th>
+                <th scope="col">Team Self-Hosted ($490/yr)</th>
+              </tr>
+            </thead>
             <tbody>
-              <tr><th scope="row">Where it runs</th><td>The desktop app on your computer (macOS, Windows, Linux)</td><td>One Docker container on your infrastructure</td></tr>
-              <tr><th scope="row">Install</th><td>One download, no Docker</td><td><code>docker compose up</code> from the repo, or the prebuilt image</td></tr>
-              <tr><th scope="row">Where data lives</th><td>A database on your disk</td><td>A SQLite file on the container's <code>/data</code> volume &mdash; no database server</td></tr>
-              <tr><th scope="row">Models</th><td>Built-in embedder, local Ollama, or your own OpenAI-compatible API</td><td>Same</td></tr>
-              <tr><th scope="row">Sources</th><td>Folders, Drive, Jira, Linear, Miro, JSON APIs</td><td>Same</td></tr>
-              <tr><th scope="row">Sign-in</th><td>None &mdash; it only listens on your machine</td><td>Password sign-in in the browser and API, required before it will start on a non-local address. One account (sign-up closes after the first) and no roles yet: single-tenant, trusted network only</td></tr>
-              <tr><th scope="row">License</th><td>Free for personal use</td><td>Required for team and commercial use; checked offline at startup</td></tr>
+              <tr><th scope="row">Intended use</th><td>Private personal use + 30-day work evaluation</td><td>1 developer commercial desktop use</td><td>Up to 25 team members, shared VPC deployment</td></tr>
+              <tr><th scope="row">Runtime</th><td>Desktop app (macOS, Windows, Linux)</td><td>Desktop app (macOS, Windows, Linux)</td><td>One Docker container + <code>/data</code> SQLite volume</td></tr>
+              <tr><th scope="row">License key</th><td>None (key-free)</td><td>None (receipt-based, key-free)</td><td>Offline Ed25519 <code>anchorcore.lic</code> (perpetual fallback)</td></tr>
+              <tr><th scope="row">Auth &amp; roles</th><td>Loopback-only (no login)</td><td>Loopback-only (no login)</td><td>Argon2id sign-in, Admin &amp; Member roles, expiring invites</td></tr>
+              <tr><th scope="row">Agent access</th><td>Local stdio MCP + REST</td><td>Local stdio MCP + REST</td><td>Streamable HTTP <code>/mcp</code> + scoped <code>ac_tok_*</code> tokens</td></tr>
+              <tr><th scope="row">Sources &amp; models</th><td>All connectors · Candle, Ollama, or BYO API</td><td>Same</td><td>Same</td></tr>
             </tbody>
           </table>
         </div>
       </div>
     </section>
 
-    <section id="differentiators">
+    <section id="deploy">
       <div class="wrap">
-        <h2>What you can check</h2>
-        <p class="sub page-lede">Each of these is in the public source, not on a roadmap. Network calls, secrets storage and known limits are on the <a href="/security">security notes</a>; coming from NotebookLM? See <a href="/vs/notebooklm">the comparison</a>.</p>
-        <div class="cols">
-          <div class="col"><h3>Source labels gate cloud AI</h3><p>Label a source <code>internal</code>, <code>public</code> or <code>sensitive</code>. Sensitive sources are kept out of answers from a cloud model you have not approved.</p></div>
-          <div class="col"><h3>Refusals leave a record</h3><p>When the label gate excludes sources, the app writes an event to its system log. If nothing survives the gate, it refuses to answer instead of guessing. Every agent <code>ask</code> and <code>search</code> call is logged too.</p></div>
-          <div class="col"><h3>Public-only mode for agents</h3><p>The MCP server has a <code>public_only</code> switch: answers come only from sources labelled <code>public</code>, so a coding agent can be pointed at what is safe to share.</p></div>
-          <div class="col"><h3>Portable backups</h3><p>Export the whole index to one file and import it elsewhere, with a dry-run preview first. Records are matched by stable IDs, not local row numbers. Credentials stay behind unless you opt into a passphrase-encrypted bundle.</p></div>
-          <div class="col"><h3>Cited answers</h3><p>Every answer lists the document and section it came from, in the browser and for coding agents.</p></div>
-          <div class="col"><h3>Your model choice</h3><p>Run models locally with Ollama, or bring your own OpenAI-compatible API. Without any model, keyword search still works.</p></div>
-        </div>
+        <h2>Deploy in 60 seconds</h2>
+        <p class="sec-lead">One container, one process, state on one volume. Unlicensed Team containers boot cleanly and let the Admin activate via drag-and-drop in the browser — or mount <code>ANCHOR_LICENSE_FILE</code> for GitOps.</p>
+        <div class="code">docker run -d --name anchorcore -p 8000:8000 \<br/>
+  -v anchorcore-data:/data \<br/>
+  -e ANCHOR_AUTH_SECRET="$(openssl rand -hex 32)" \<br/>
+  -e ANCHOR_CORS_ORIGINS="https://memory.example.com" \<br/>
+  ghcr.io/atsirkunov/anchorcore:team</div>
+        <p class="small">Put TLS in front with your ingress or reverse proxy (Caddy, Traefik, Nginx, Cloudflare Tunnel). Full Compose guide: <a href="https://github.com/Atsirkunov/anchorcore/blob/main/hosting/README.md" target="_blank" rel="noopener noreferrer">hosting/README.md →</a></p>
       </div>
     </section>
 
-    <section class="alt" id="deploy">
+    <section class="alt" id="quote">
       <div class="wrap">
-        <h2>Deployment</h2>
-        <p class="sub page-lede">One container, one process, state on one volume. Copy the example environment file, add your license and model settings, then:</p>
-        <div class="code">docker compose -f hosting/docker-compose.yml up --build</div>
-        <p class="small">A prebuilt image is published with each release. Put TLS in front with your usual proxy. Full steps: <a href="https://github.com/Atsirkunov/anchorcore/blob/main/hosting/README.md" target="_blank" rel="noopener noreferrer">hosting/README</a>.</p>
-      </div>
-    </section>
-
-    <section id="quote">
-      <div class="wrap">
-        <h2>Request a quote</h2>
-        <p class="sub page-lede">Tell us a little about your team and we will reply by email.</p>
+        <h2>25+ seats or PO invoice? Request a quote</h2>
+        <p class="sec-lead">Need more than 25 seats, a purchase order / wire invoice, or a custom SLA? Tell us about your team and we'll reply by email. Looking for a managed cloud with 1-click Slack? <a href="/hosted">Join the Hosted waitlist →</a></p>
         <form class="quote" id="quote-form" novalidate>
           <div><label for="q-company">Company</label><input id="q-company" name="company" type="text" autocomplete="organization" required aria-describedby="quote-msg" /></div>
           <div><label for="q-seats">Seats</label><input id="q-seats" name="seats" type="number" min="1" step="1" inputmode="numeric" required aria-describedby="quote-msg" /></div>
@@ -119,23 +185,23 @@
             <select id="q-deploy" name="deployment" required aria-describedby="quote-msg">
               <option value="">Choose one</option>
               <option value="self-hosted">Self-hosted (Docker on our infrastructure)</option>
-              <option value="other">Other / not sure yet</option>
+              <option value="air-gapped">Air-gapped / regulated VPC</option>
+              <option value="other">Other / PO invoice</option>
             </select></div>
           <div><label for="q-email">Work email</label><input id="q-email" name="email" type="email" autocomplete="email" required aria-describedby="quote-msg" /></div>
           <div><label for="q-note">Note <span class="opt">(optional)</span></label><textarea id="q-note" name="note" rows="3"></textarea></div>
           <div><button class="btn primary" type="submit">Request a quote</button></div>
         </form>
         <div id="quote-msg" class="capture-msg" role="status"></div>
-        <p class="small">We use these details only to reply to your request. Handled by Formspree as our processor &mdash; see the <a href="/privacy">Privacy notice</a>.</p>
+        <p class="small">Used only to reply to your request. Processed via Formspree — see <a href="/privacy">Privacy notice</a>.</p>
       </div>
     </section>
-
   </main>
 
   <footer>
     <div class="wrap foot">
-      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> is free for personal use · Team self-hosted on request · Hosted soon. <a href="https://github.com/Atsirkunov/anchorcore">Source (GitHub)</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/privacy">Privacy notice</a> · <a href="/#trust">Trust &amp; verification</a> · <a href="/security">Security notes</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
-      <div>Private by default · cited by design</div>
+      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
     </div>
   </footer>
 

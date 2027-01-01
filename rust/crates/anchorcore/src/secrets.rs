@@ -45,7 +45,7 @@ fn create_new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// R51.16: write `data` to a new `0o600` temp file in the target directory and
 /// rename it into place so the file is never world-readable or partially written.
-fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("secret path has no parent: {}", path.display()))?;

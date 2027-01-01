@@ -7,6 +7,7 @@ import { AuthGate } from "./AuthGate";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { ProjectsProvider } from "./ProjectsContext";
 import { StartupGate } from "./StartupGate";
+import { TeamLicenseGate } from "./TeamLicenseGate";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 0, retry: 1, refetchOnWindowFocus: false } },
@@ -20,13 +21,16 @@ createRoot(document.getElementById("root")!).render(
     <StartupGate>
       {/* R50.3: with Team auth on, nothing below runs until someone signs in. */}
       <AuthGate onSignedOut={clearCache}>
-        <QueryClientProvider client={queryClient}>
-          <ProjectsProvider>
-            <ErrorBoundary label="app">
-              <App />
-            </ErrorBoundary>
-          </ProjectsProvider>
-        </QueryClientProvider>
+        {/* Team edition only: lets admins paste/drop a license before loading the workspace; Personal passes straight through. */}
+        <TeamLicenseGate>
+          <QueryClientProvider client={queryClient}>
+            <ProjectsProvider>
+              <ErrorBoundary label="app">
+                <App />
+              </ErrorBoundary>
+            </ProjectsProvider>
+          </QueryClientProvider>
+        </TeamLicenseGate>
       </AuthGate>
     </StartupGate>
   </StrictMode>,

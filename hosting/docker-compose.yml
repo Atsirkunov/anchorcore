@@ -2,8 +2,9 @@
 # local app (SQLite on the appdata volume, UI embedded, no Postgres sidecar).
 # Quickstart + license setup: hosting/README.md
 #
-#   cp .env.example .env
-#   docker compose -f hosting/docker-compose.yml up --build
+#   cp hosting/.env.example hosting/.env
+#   docker compose -f hosting/docker-compose.yml up -d
+#   # (add --build to compile from a local source checkout instead of pulling GHCR)
 name: anchorcore-team
 
 services:
@@ -11,10 +12,12 @@ services:
     build:
       context: ..
       dockerfile: hosting/Dockerfile
-    image: anchorcore:team
+    image: ${ANCHOR_IMAGE:-ghcr.io/atsirkunov/anchorcore:team}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8000:8000"
+      - "${ANCHOR_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
@@ -24,13 +27,15 @@ services:
       # stops here with this message instead. Put a fresh value in hosting/.env:
       #   ANCHOR_AUTH_SECRET=<output of: openssl rand -hex 32>
       ANCHOR_AUTH_SECRET: ${ANCHOR_AUTH_SECRET:?set ANCHOR_AUTH_SECRET in hosting/.env (openssl rand -hex 32)}
-      # Reach an Ollama running on the host (Linux uses the host-gateway below).
-      ANCHOR_OLLAMA_BASE_URL: http://host.docker.internal:11434
-      # Team license — mount it below and uncomment this:
-      # ANCHOR_LICENSE_FILE: /data/license.json
+      # Optional: point at Ollama on the host (set in hosting/.env if used; Team
+      # ships with the built-in embedder so Ollama is not required).
+      # ANCHOR_OLLAMA_BASE_URL: http://host.docker.internal:11434
+      # Optional headless/GitOps license — mount outside /data so browser upgrades
+      # to /data/license.json never hit EBUSY on a bind mount:
+      # ANCHOR_LICENSE_FILE: /etc/anchorcore/license.json
     volumes:
       - appdata:/data
-      # - ./license.json:/data/license.json:ro
+      # - ./license.json:/etc/anchorcore/license.json:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

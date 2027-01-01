@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{embedder::Embedder, jobs::JobManager, settings::SettingsService};
+use crate::{embedder::Embedder, jobs::JobManager, license::SharedLicense, settings::SettingsService};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -12,6 +12,7 @@ pub struct AppState {
     pub jobs: Arc<JobManager>,
     pub csrf_token: String,
     pub embedder: Arc<Embedder>,
+    pub license: SharedLicense,
 }
 
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -38,13 +39,20 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
     let ollama = if readiness.reachable { "ok" } else { "offline" };
     let answer_key = answer_provider(&state.settings);
     // R45.17: the model banner needs to know whether an offline Ollama takes
-    // search down with it (local embeds) or is irrelevant (cloud embeds).
+    // search down with it (local embeds) or is irrelevant (cloud or built-in).
+    // Skip the redundant second probe when model_readiness already found the
+    // default Ollama URL unreachable and no separate embed_base_url is set.
+    if readiness.reachable || state.settings.get("embed_base_url", None).is_some() {
+        crate::embedder::refresh_ollama_serving(&state.settings).await;
+    }
     let embed_base = state
         .settings
         .get("embed_base_url", None)
         .or_else(|| state.settings.get("ollama_base_url", None))
         .unwrap_or_else(|| "http://localhost:11434".to_string());
-    let embedder_provider = if crate::common::provider_is_local(&embed_base) {
+    let embedder_provider = if state.embedder.active_provider() == crate::embedder::Provider::Builtin {
+        "builtin"
+    } else if crate::common::provider_is_local(&embed_base) {
         "local"
     } else {
         "cloud"

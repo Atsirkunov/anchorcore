@@ -49,16 +49,15 @@ actions are read from record structure by rules.
 
 ## Editions
 
-- **Personal** — this app. Free forever for personal use (see [License](#license)).
-- **Team (self-hosted)** — one Docker container in your VPC, licensed per quote:
-  [request a quote](https://anchorcore.dev/team). See
-  [hosting/README.md](./hosting/README.md).
-- **Hosted** — coming soon; [join the waitlist](https://anchorcore.dev/hosted).
+- **Personal (Free)** — desktop app for macOS, Windows, and Linux. Free forever for private personal use, plus a **30-day work evaluation** carve-out (see [LICENSE.md](./LICENSE.md)).
+- **Pro Solo ($79/yr)** — commercial desktop license for one developer at work. Key-free binary, VAT-ready receipt, 30-day refund guarantee.
+- **Team Self-Hosted ($490/yr, up to 25 members)** — one Rust Docker container on your VPC with Admin/Member roles, one-time invites, Streamable HTTP `/mcp`, scoped read-only `ac_tok_*` API tokens, and offline Ed25519 perpetual-fallback licensing (14-day free trial at [anchorcore.dev/team#trial](https://anchorcore.dev/team#trial)). See [hosting/README.md](./hosting/README.md).
+- **Hosted (Managed Cloud)** — coming soon; [join the waitlist](https://anchorcore.dev/hosted).
 
 ## License
 
-Free for personal use under [LICENSE.md](./LICENSE.md) (source-available).
-Team and commercial use requires a paid license.
+Source-available under [LICENSE.md](./LICENSE.md) (Tsirkunov Holding OÜ).
+Personal use (plus a 30-day work evaluation) is free; ongoing commercial use requires Pro Solo or Team.
 
 ## Docs
 
@@ -80,6 +79,7 @@ rust/       Rust service (Axum): connectors, ingest, retrieval, MCP — the ship
 frontend/   React SPA (Vite), embedded into the binary at build time
 sample/     Mini-company demo corpus (guide: docs/sample-dataset.md); sample-ai/ is a second one
 hosting/    Team image — one container running the same binary (guide: hosting/README.md)
+licensing/  Cloudflare Worker (anchorcore-licensing): offline Ed25519 trials & Stripe webhooks
 website/    anchorcore.dev
 docs/       Architecture, guides, plans, release notes (index: docs/README.md)
 ```

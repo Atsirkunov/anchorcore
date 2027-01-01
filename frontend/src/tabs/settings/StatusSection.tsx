@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, errMsg } from "../../api";
+import { useAuth } from "../../authState";
 import { useJobsPoll } from "../../hooks/useJobsPoll";
 import { cancelledLine, isActiveJob } from "../../jobControlsText";
 import { JobStopButton, StopNoteLine } from "../../JobStopButton";
+import { LicenseDropzone } from "../../LicenseDropzone";
 import { useJobStop, type StopNote } from "../../useJobStop";
 import { useModelPull } from "../../useModelPull";
 import { theme, radius } from "../../theme";
-import type { Job, LogFile, SystemStatus } from "../../types";
+import type { Job, LicenseInfo, LogFile, SystemStatus } from "../../types";
 import { ErrorsPanel } from "../system/ErrorsPanel";
 import { LogDownloadLink } from "../../LogDownloadLink";
 
@@ -82,6 +84,7 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
             <div style={styles.cardTitle}>API</div>
             <div>version {status.version}</div>
           </div>
+          <EditionCard status={status} onUpdated={refresh} />
           <div style={styles.card}>
             <div style={styles.cardTitle}>
               Ollama{" "}
@@ -232,6 +235,92 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
   );
 }
 
+function licenseBadge(lic: LicenseInfo): { label: string; color: string } {
+  if (lic.status === "ok" && lic.trial) return { label: "Trial", color: theme.accentAlt };
+  if (lic.status === "ok") return { label: "Active", color: theme.green };
+  if (lic.status === "lapsed") return { label: "Updates lapsed", color: theme.amber };
+  return { label: "License required", color: theme.red };
+}
+
+function EditionCard({ status, onUpdated }: { status: SystemStatus; onUpdated: () => void }) {
+  const auth = useAuth();
+  const [editing, setEditing] = useState(false);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  if (status.edition !== "team") {
+    return (
+      <div style={styles.card}>
+        <div style={styles.cardTitle}>Edition</div>
+        <div style={{ fontSize: 14 }}>Personal · Free for personal use &amp; 30-day work evaluation</div>
+        <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 6 }}>
+          Using AnchorCore at work?{" "}
+          <a href="https://anchorcore.dev/#pricing" target="_blank" rel="noopener noreferrer" style={styles.editionLink}>
+            Pro Solo &amp; Team plans →
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  const lic = status.license;
+  const badge = lic ? licenseBadge(lic) : { label: "Unlicensed", color: theme.red };
+  const canEdit = !auth || !auth.role || auth.role === "admin";
+
+  return (
+    <div style={styles.card}>
+      <div style={{ ...styles.cardTitle, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <span>Edition</span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: badge.color }}>{badge.label}</span>
+      </div>
+      <div style={{ fontSize: 14 }}>
+        Team{lic?.org ? ` · ${lic.org}` : ""}
+      </div>
+      {lic?.maintenance_until && (
+        <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 4 }}>
+          {lic.trial ? "Trial expires: " : "Updates & support until: "}
+          <code style={{ fontFamily: theme.mono }}>{lic.maintenance_until}</code>
+        </div>
+      )}
+      {lic?.status === "lapsed" && (
+        <div style={{ fontSize: 13, color: theme.amber, marginTop: 4 }}>
+          App keeps running (perpetual fallback); renew for updates &amp; support.
+        </div>
+      )}
+      {savedMsg && <div style={{ fontSize: 13, color: theme.green, marginTop: 6 }}>{savedMsg}</div>}
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => {
+              setEditing((v) => !v);
+              setSavedMsg(null);
+            }}
+            style={{ ...styles.button, background: theme.bgHover, border: `1px solid ${theme.border}`, fontSize: 13, padding: "0.3rem 0.65rem" }}
+          >
+            {editing ? "Cancel" : "Replace / renew license"}
+          </button>
+        )}
+        <a href="https://anchorcore.dev/team" target="_blank" rel="noopener noreferrer" style={{ ...styles.editionLink, fontSize: 13 }}>
+          Renew license →
+        </a>
+      </div>
+      {editing && canEdit && (
+        <div style={{ marginTop: 10 }}>
+          <LicenseDropzone
+            compact
+            submitLabel="Update license"
+            onActivated={(res) => {
+              setEditing(false);
+              setSavedMsg(res.license?.org ? `Activated for ${res.license.org}` : "License updated");
+              onUpdated();
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function jobStatusColor(status: Job["status"]): string {
   if (status === "failed") return theme.red;
   if (status === "cancelled") return theme.amber;
@@ -275,4 +364,5 @@ const styles: Record<string, React.CSSProperties> = {
   cardTitle: { fontWeight: 600, marginBottom: 4 },
   row: { display: "flex", flexDirection: "column", gap: 2, background: theme.bgCard, border: `1px solid ${theme.border}`, borderRadius: radius, padding: "0.6rem 0.9rem" },
   link: { color: theme.accentAlt, fontSize: 15, textDecoration: "none" },
+  editionLink: { color: theme.text, textDecoration: "underline" },
 };

@@ -7,12 +7,15 @@ ANCHOR_LICENSE_PRIVATE_KEY (hex) or --private-key.
     # one-time setup: create the signing keypair
     python scripts/make_license.py gen-keypair
 
-    # per sale: issue a license (maintenance = 1 year by default)
+    # per sale: issue a paid license (maintenance = 1 year by default)
     export ANCHOR_LICENSE_PRIVATE_KEY=<hex from gen-keypair>
-    python scripts/make_license.py issue --org "Acme Corp" --years 1 > license-acme.json
+    python scripts/make_license.py issue --org "Acme Corp" --years 1 > anchorcore.lic
 
-Ship license-acme.json to the customer; they mount it as
-ANCHOR_LICENSE_FILE (or paste it into ANCHOR_LICENSE).
+    # 14-day evaluation trial key (hard-expires after maintenance_until)
+    python scripts/make_license.py issue --org "Acme Corp" --days 14 --trial > anchorcore-trial.lic
+
+Ship anchorcore.lic to the customer; they can drop/paste it in the Team UI
+or mount it as ANCHOR_LICENSE_FILE (or set ANCHOR_LICENSE).
 """
 from __future__ import annotations
 
@@ -48,15 +51,16 @@ def issue(args: argparse.Namespace) -> int:
         print("error: invalid --private-key / ANCHOR_LICENSE_PRIVATE_KEY", file=sys.stderr)
         return 2
     today = datetime.date.today()
+    delta_days = args.days if args.days is not None else int(args.years * 365)
     payload = {
         "org": args.org,
         "edition": "team",
         "issued": today.isoformat(),
-        "maintenance_until": (
-            today + datetime.timedelta(days=int(args.years * 365))
-        ).isoformat(),
+        "maintenance_until": (today + datetime.timedelta(days=delta_days)).isoformat(),
         "key_id": priv.public_key().public_bytes_raw().hex()[:8],
     }
+    if args.trial:
+        payload["trial"] = "true"
     sig = priv.sign(_canonical(payload))
     print(json.dumps({"payload": payload, "signature": base64.b64encode(sig).decode()}))
     return 0
@@ -68,7 +72,9 @@ def main() -> int:
     sub.add_parser("gen-keypair", help="create a new signing keypair")
     iss = sub.add_parser("issue", help="sign a team license")
     iss.add_argument("--org", required=True, help="customer org name")
-    iss.add_argument("--years", type=float, default=1.0, help="maintenance window (default 1)")
+    iss.add_argument("--years", type=float, default=1.0, help="maintenance window in years (default 1)")
+    iss.add_argument("--days", type=int, default=None, help="maintenance window in days (overrides --years)")
+    iss.add_argument("--trial", action="store_true", help="mark as a time-limited trial key (no perpetual fallback)")
     iss.add_argument("--private-key", default="", help="signing key hex (or env)")
     args = p.parse_args()
     return gen_keypair() if args.cmd == "gen-keypair" else issue(args)

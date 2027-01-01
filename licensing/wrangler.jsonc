@@ -1,0 +1,43 @@
+// AnchorCore Licensing Worker — offline Ed25519 license issuer & Stripe webhook handler.
+// Deploy: cd licensing && npx wrangler deploy
+// Enable Email Sending once: npx wrangler email sending enable anchorcore.dev
+// Create KV once: npx wrangler kv namespace create LICENSING_KV
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "anchorcore-licensing",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-31",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "anchorcore.dev/api/licensing/*",
+      "zone_name": "anchorcore.dev"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "LICENSING_KV",
+      "id": "REPLACE_WITH_LICENSING_KV_ID"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  "vars": {
+    "FROM_EMAIL": "licenses@anchorcore.dev",
+    "FROM_NAME": "AnchorCore Licensing",
+    "REPLY_TO_EMAIL": "alex@anchorcore.dev",
+    "BCC_EMAIL": "alex@anchorcore.dev",
+    "ALLOWED_ORIGINS": "https://anchorcore.dev,https://www.anchorcore.dev",
+    "STRIPE_PRICE_PRO_SOLO": "",
+    "STRIPE_PRICE_TEAM": "",
+    "STRIPE_BILLING_PORTAL_URL": ""
+  }
+}

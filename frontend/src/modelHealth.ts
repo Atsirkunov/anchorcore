@@ -18,7 +18,7 @@ export function modelIssues(health: Health | undefined): string[] {
   if (c.ollama === "offline") {
     const answersDown = !ready;
     // Absent (old backend) counts as local: the narrow note is the safe side.
-    const searchDown = c.embedder?.provider !== "cloud";
+    const searchDown = c.embedder?.provider !== "cloud" && c.embedder?.provider !== "builtin";
     if (answersDown && searchDown) {
       issues.push("Ollama is offline: local answers stay basic and search stays keyword-only.");
     } else if (answersDown) {

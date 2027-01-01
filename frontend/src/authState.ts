@@ -3,14 +3,14 @@ import { authMe, authStatus, getAuthToken } from "./api";
 
 /** R50.3: who is signed in, for the header's sign-out control. Null when the
  *  server runs without auth (personal mode), so nothing extra renders there. */
-export type AuthInfo = { email: string; signOut: () => void };
+export type AuthInfo = { email: string; role?: string; signOut: () => void };
 export const AuthContext = createContext<AuthInfo | null>(null);
 export const useAuth = () => useContext(AuthContext);
 
 export type GateState =
   | { kind: "checking" }
   | { kind: "off" }
-  | { kind: "in"; email: string }
+  | { kind: "in"; email: string; role?: string }
   | { kind: "out"; notice: string | null };
 
 export const SESSION_ENDED = "Your session has ended. Sign in again.";
@@ -28,7 +28,8 @@ export async function resolveAuth(notice: string | null = null): Promise<GateSta
   if (!enabled) return { kind: "off" };
   if (!getAuthToken()) return { kind: "out", notice };
   try {
-    return { kind: "in", email: (await authMe()).email };
+    const me = await authMe();
+    return { kind: "in", email: me.email, role: me.role };
   } catch {
     return { kind: "out", notice: notice ?? SESSION_ENDED };
   }

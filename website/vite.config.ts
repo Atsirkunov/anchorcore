@@ -7,7 +7,7 @@ import { heroArt } from "./scripts/hero-art";
 // Guides are prerendered by scripts/build-guides.mjs into guides/<slug>.html (R44.15);
 // the same list drives the Vite entries and the sitemap, so they cannot drift.
 const guides: { slug: string }[] = JSON.parse(readFileSync(new URL("./scripts/guides.json", import.meta.url), "utf8"));
-const STATIC_PAGES = ["/", "/privacy", "/team", "/hosted", "/security", "/vs/notebooklm"];
+const STATIC_PAGES = ["/", "/privacy", "/terms", "/team", "/hosted", "/security", "/vs/notebooklm"];
 const ORIGIN = "https://anchorcore.dev";
 
 function sitemap(): Plugin {
@@ -37,6 +37,7 @@ export default defineConfig({
       input: {
         main: "index.html",
         privacy: "privacy.html",
+        terms: "terms.html",
         team: "team.html",
         hosted: "hosted.html",
         security: "security.html",

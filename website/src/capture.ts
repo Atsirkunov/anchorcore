@@ -111,6 +111,67 @@ export function initQuoteForm(ids: { form: string; msg: string; source: string }
   });
 }
 
+export function initTrialForm(ids: { form: string; email: string; org: string; honeypot?: string; msg: string }): void {
+  const form = document.getElementById(ids.form) as HTMLFormElement | null;
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const emailEl = field(ids.email);
+    const orgEl = field(ids.org);
+    const hpEl = ids.honeypot ? field(ids.honeypot) : null;
+    const msg = document.getElementById(ids.msg);
+    const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+
+    const email = emailEl?.value.trim() ?? "";
+    const org = orgEl?.value.trim() ?? "";
+    const website = hpEl?.value.trim() ?? "";
+
+    const setStatus = (text: string, cls: "" | "ok" | "err" = "") => {
+      if (!msg) return;
+      msg.textContent = text;
+      msg.className = cls ? `capture-msg ${cls}` : "capture-msg";
+    };
+
+    if (!EMAIL_RE.test(email)) {
+      setInvalid(emailEl, true);
+      setInvalid(orgEl, false);
+      setStatus("Enter a valid work email address.", "err");
+      emailEl?.focus();
+      return;
+    }
+    if (org.length < 2 || org.length > 120) {
+      setInvalid(emailEl, false);
+      setInvalid(orgEl, true);
+      setStatus("Enter your company or team name (2–120 characters).", "err");
+      orgEl?.focus();
+      return;
+    }
+    setInvalid(emailEl, false);
+    setInvalid(orgEl, false);
+    if (submitBtn) submitBtn.disabled = true;
+    setStatus("Issuing your 14-day offline trial key…");
+
+    try {
+      const res = await fetch("/api/licensing/trial", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ email, org, website }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; expires?: string; message?: string; error?: string };
+      if (!res.ok) {
+        setStatus(data.error || "Could not issue trial key right now. Email alex@anchorcore.dev and we'll send one right away.", "err");
+        return;
+      }
+      setStatus(data.message || `14-day trial license emailed to ${email} (valid through ${data.expires ?? "14 days"}).`, "ok");
+      form.reset();
+    } catch {
+      setStatus("Couldn't reach the licensing service. Check your connection or email alex@anchorcore.dev.", "err");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
 export function initEmailCapture(): void {
   initWaitlistForm({ form: "capture-form-2", email: "email2", msg: "capture2-msg", source: "roadmap" });
 }

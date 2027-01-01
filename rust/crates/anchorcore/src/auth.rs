@@ -449,6 +449,7 @@ fn is_admin_route(path: &str, method: &axum::http::Method) -> bool {
         || path == "/projects"
         || path.starts_with("/projects/")
         || path == "/system/sample"
+        || path == "/system/license"
         || path.starts_with("/system/embed-model/")
 }
 
@@ -1265,6 +1266,7 @@ mod tests {
             jobs,
             csrf_token: "test-csrf".to_string(),
             embedder,
+            license: crate::license::shared_personal(),
         };
         let db_path = crate::db::resolve_db_path(&state.data_dir);
         let _ = crate::db::init_db(&db_path).unwrap();
@@ -1338,6 +1340,7 @@ mod tests {
             jobs,
             csrf_token: "test-csrf".to_string(),
             embedder,
+            license: crate::license::shared_personal(),
         };
         let db_path = crate::db::resolve_db_path(&state.data_dir);
         let _ = crate::db::init_db(&db_path).unwrap();
@@ -1396,6 +1399,7 @@ mod tests {
             ("GET", "/settings"), ("PUT", "/settings"),
             ("POST", "/settings/test-connection"),
             ("GET", "/system/status"),
+            ("GET", "/system/license"), ("PUT", "/system/license"),
             ("GET", "/system/onboarding"),
             ("GET", "/system/update"),
             ("GET", "/system/errors"),

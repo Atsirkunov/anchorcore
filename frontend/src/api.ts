@@ -1,4 +1,4 @@
-import type { ApiToken, AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Citation, CreatedApiToken, CreatedTeamInvite, Entity, FolderListing, Health, Job, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TeamInvite, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
+import type { ApiToken, AppSettings, AskResponse, AskTurn, BackupExportOptions, BackupImportOptions, BackupImportReport, CancelJobResult, Citation, CreatedApiToken, CreatedTeamInvite, Entity, FolderListing, Health, Job, LicenseResponse, LogFile, McpClient, McpInfo, OnboardingState, Project, PullProgress, SensitiveSharing, SharingDestinationId, Source, EventGroup, EventLevel, EventMatch, EventSummary, SystemStatus, TeamInvite, TestConnectionResult, UpdateStatus, ActionFilters, ActionRecord, DecisionFilters, DecisionRecord, EmbedModelStatus, GlossaryEntry, ItemDetail, ItemList, MediaList, MediaPatch, MediaRow, RecordListing, ReportBundle, Section, Tag } from "./types";
 import type { SkillInstallResult } from "./skillHandle";
 
 export class RequestAbortedError extends Error {
@@ -113,6 +113,21 @@ function handleUnauthorized(path: string, res: Response): void {
   unauthorizedListeners.forEach((listener) => listener());
 }
 
+const licenseRequiredListeners = new Set<() => void>();
+
+/** Called on any 402 Payment Required from Team edition (never fires in Personal mode). */
+export function onLicenseRequired(listener: () => void): () => void {
+  licenseRequiredListeners.add(listener);
+  return () => {
+    licenseRequiredListeners.delete(listener);
+  };
+}
+
+function handleLicenseRequired(res: Response): void {
+  if (res.status !== 402) return;
+  licenseRequiredListeners.forEach((listener) => listener());
+}
+
 export type AuthUser = { id: number; email: string; role?: string };
 type AuthSession = { access_token: string; token_type: string; user: AuthUser };
 
@@ -175,6 +190,7 @@ async function send(path: string, init: RequestInit = {}, timeoutMs: number | nu
     res = await attempt();
   }
   handleUnauthorized(path, res);
+  handleLicenseRequired(res);
   return res;
 }
 
@@ -470,6 +486,13 @@ export const api = {
   },
 
   systemStatus: () => request<SystemStatus>("/system/status"),
+  systemLicense: () => request<LicenseResponse>("/system/license"),
+  putSystemLicense: (license: string) =>
+    request<LicenseResponse>("/system/license", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ license }),
+    }),
   /** R47.0: redacted bundle for the last query ("it's wrong" flow). */
   getReport: (index = 0) =>
     request<ReportBundle>(`/system/report${index > 0 ? `?index=${index}` : ""}`),

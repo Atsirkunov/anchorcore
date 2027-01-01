@@ -109,7 +109,7 @@ export type Health = {
 };
 
 export type EmbedderStatus = {
-  provider: "local" | "cloud";
+  provider: "builtin" | "local" | "cloud";
   base_url: string;
   model: string;
 };
@@ -131,8 +131,29 @@ export type OnboardingState = {
   };
 };
 
+export type Edition = "personal" | "team";
+
+export type LicenseStatus = "ok" | "lapsed" | "missing" | "invalid" | "trial_expired";
+
+export type LicenseInfo = {
+  status: LicenseStatus;
+  org: string | null;
+  maintenance_until: string | null;
+  trial: boolean;
+  message: string;
+  license_required: boolean;
+};
+
+export type LicenseResponse = {
+  edition: Edition;
+  license: LicenseInfo | null;
+  license_required: boolean;
+};
+
 export type SystemStatus = {
   version: string;
+  edition?: Edition;
+  license?: LicenseInfo | null;
   ollama: {
     reachable: boolean;
     base_url: string;

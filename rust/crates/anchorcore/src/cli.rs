@@ -134,8 +134,34 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+fn auth_token_from_env() -> Option<String> {
+    std::env::var("ANCHOR_AUTH_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+async fn server_auth_enabled(client: &reqwest::Client, base: &str) -> bool {
+    let Ok(resp) = client
+        .get(format!("{base}/auth/status"))
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// The running app's base URL, if one answers `/health`. `ANCHOR_BACKEND_URL`
-/// is an explicit override — when set, only that URL is tried.
+/// is an explicit override — when set, only that URL is tried. When talking to
+/// a local auth-enabled server (e.g. `docker exec anchorcore anchorcore export`
+/// in Team mode) without `ANCHOR_AUTH_TOKEN`, skip the HTTP hop so the CLI uses
+/// the local SQLite WAL path directly instead of failing with 401.
 async fn api_base(port: u16) -> Option<String> {
     let override_url = std::env::var("ANCHOR_BACKEND_URL")
         .ok()
@@ -152,6 +178,7 @@ async fn api_base(port: u16) -> Option<String> {
         }
     }
     let client = client().ok()?;
+    let has_token = auth_token_from_env().is_some();
     for base in candidates {
         let probe = client
             .get(format!("{}/health", base))
@@ -159,6 +186,9 @@ async fn api_base(port: u16) -> Option<String> {
             .send()
             .await;
         if probe.map(|r| r.status().is_success()).unwrap_or(false) {
+            if override_url.is_none() && !has_token && server_auth_enabled(&client, &base).await {
+                return None;
+            }
             return Some(base);
         }
     }
@@ -205,13 +235,14 @@ async fn export_via_api(base: &str, opts: &ExportOptions, out: &Option<PathBuf>)
     use std::io::Write as _;
     let client = client()?;
     let token = csrf_token(&client, base).await?;
-    let mut resp = client
+    let mut req = client
         .post(format!("{}/backup/export", base))
         .header("x-csrf-token", token)
-        .json(opts)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .json(opts);
+    if let Some(bearer) = auth_token_from_env() {
+        req = req.bearer_auth(bearer);
+    }
+    let mut resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("export failed: {} {}", resp.status(), resp.text().await.unwrap_or_default()));
     }
@@ -234,6 +265,17 @@ async fn export_via_api(base: &str, opts: &ExportOptions, out: &Option<PathBuf>)
     Ok(path)
 }
 
+/// Move `src` to `dst`, falling back to copy + remove across filesystems
+/// (e.g. Docker `/data` volume -> `/tmp`).
+fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
 async fn export_direct(data_dir: &Path, opts: &ExportOptions, out: &Option<PathBuf>) -> Result<PathBuf, String> {
     let res = backup::export_to_file(data_dir, opts).map_err(|e| locked_hint(e, data_dir))?;
     println!(
@@ -243,7 +285,7 @@ async fn export_direct(data_dir: &Path, opts: &ExportOptions, out: &Option<PathB
     );
     let path = match out {
         Some(p) => {
-            std::fs::rename(&res.path, p).map_err(|e| format!("{}: {e}", p.display()))?;
+            move_file(&res.path, p)?;
             p.clone()
         }
         None => res.path.clone(),
@@ -363,13 +405,14 @@ async fn import_via_api(base: &str, file: &Path, opts: &ImportOptions) -> Result
     let form = reqwest::multipart::Form::new()
         .text("options", serde_json::to_string(opts).map_err(|e| e.to_string())?)
         .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-    let resp = client
+    let mut req = client
         .post(format!("{}/backup/import", base))
         .header("x-csrf-token", token)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .multipart(form);
+    if let Some(bearer) = auth_token_from_env() {
+        req = req.bearer_auth(bearer);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {

@@ -1,24 +1,25 @@
 # AnchorCore
 
-> AnchorCore is a private AI search app. It indexes your folders, Jira, Linear, Google Drive, Miro and JSON APIs on your own machine and answers questions with cited answers that name the document and section. Models are your choice: your coding agent can write the answers from cited passages, or a local Ollama model or your own OpenAI-compatible API can; indexing uses no chat model, and without an embedding model keyword search still works. Source-available; the Personal app is free for personal use.
+> AnchorCore is a local-first private AI search and company memory app built for you and your coding agents. It indexes folders, Obsidian vaults, Google Drive, Jira, Linear, Miro and JSON APIs into one local SQLite database and returns streaming cited answers with exact file, section, and line provenance. Models are your choice: coding agents can query cited passages over MCP (local stdio or Team Streamable HTTP `/mcp`) with zero server chat model, or a local Ollama / BYO OpenAI-compatible model can answer in the browser. Source-available under LICENSE.md (Tsirkunov Holding OÜ).
 
-Key facts, each stated on the pages below:
+Key facts:
 
-- Runs locally by default. The index is a database on your disk; there is no telemetry code in the source.
-- Source labels (internal, public, sensitive) keep chosen sources out of cloud models and AI agents you have not approved; one document can also be marked Sensitive.
-- Coding agents can use the same cited search through an MCP server.
-- Team edition is one self-hosted container, quote-based, with password sign-in (required on non-local addresses; single account for now). No SSO, no roles.
-- Hosted edition is a waitlist only.
-- No SOC 2, ISO 27001 or third-party penetration test. The macOS build is Developer ID signed and Apple-notarized; Windows and Linux downloads are not code-signed.
+- **Personal ($0):** Free forever for private personal use, plus a 30-day work evaluation carve-out. Desktop app for macOS, Windows, and Linux — 100% key-free, no Docker, no account.
+- **Pro Solo ($79/yr):** Annual commercial desktop license for 1 developer. Key-free binary, VAT-ready Stripe Managed Payments receipt, 30-day refund guarantee.
+- **Team Self-Hosted ($490/yr, flat up to 25 members):** One Rust Docker container on a single `/data` SQLite volume. Includes Admin & Member roles, one-time expiring invite links, Argon2id password hashing, Streamable HTTP `/mcp`, scoped read-only `ac_tok_*` API tokens, and browser-activatable offline Ed25519 licensing (zero phone-home, perpetual fallback on paid keys, 14-day free trial keys at `/team#trial`, 30-day refund guarantee).
+- **Managed Cloud (Hosted):** Waitlist only (`/hosted`), planned with 1-click verified Slack & Drive OAuth.
+- **Privacy & Sensitive gate:** Zero telemetry, zero phone-home. Source labels (`internal`, `public`, `sensitive`) and per-document `Sensitive` marks keep protected content out of unapproved cloud embedders, cloud LLMs, and AI agents (independent host-bound UI-only switches, audited in `system_events`).
+- **Known limits:** No SOC 2, ISO 27001, external SSO/SAML, or third-party penetration test yet. The macOS DMG is Developer ID signed and Apple-notarized; Windows and Linux downloads are not code-signed.
 
 ## Pages
 
-- [Home](https://anchorcore.dev/): what it is, how it works, demo, FAQ, pricing, trust summary
-- [For teams](https://anchorcore.dev/team): Personal vs Team (self-hosted) and request a quote
-- [Hosted waitlist](https://anchorcore.dev/hosted): early-access waitlist, not yet available
-- [Security notes](https://anchorcore.dev/security): every network call, label gate, credential storage, known limits
-- [AnchorCore vs NotebookLM](https://anchorcore.dev/vs/notebooklm): comparison with NotebookLM (now Gemini Notebook)
-- [Privacy notice](https://anchorcore.dev/privacy): what this website collects
+- [Home](https://anchorcore.dev/): overview, interactive 3-tab demo, architecture, trust summary, FAQ, 3-tier pricing, download
+- [For teams](https://anchorcore.dev/team): Team Self-Hosted features, 14-day free trial key form, comparison table, 25+ seat quote form
+- [Hosted waitlist](https://anchorcore.dev/hosted): early-access Managed Cloud waitlist
+- [Security notes](https://anchorcore.dev/security): every outbound network call, Sensitive gate, Argon2id auth, roles, tokens, known limits
+- [AnchorCore vs NotebookLM](https://anchorcore.dev/vs/notebooklm): comparison with NotebookLM
+- [Terms of Service](https://anchorcore.dev/terms): Tsirkunov Holding OÜ terms, 30-day refunds, perpetual fallback, liability cap
+- [Privacy notice](https://anchorcore.dev/privacy): zero cookies/analytics, Stripe Managed Payments, Cloudflare Email Sending, GDPR rights
 
 ## Guides
 

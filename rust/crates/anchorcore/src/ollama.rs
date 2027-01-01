@@ -109,7 +109,8 @@ pub(crate) async fn fetch_ollama_tags(base: &str) -> Option<Value> {
     }
     let url = format!("{}/api/tags", base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;
     let resp = client.get(&url).send().await.ok()?;

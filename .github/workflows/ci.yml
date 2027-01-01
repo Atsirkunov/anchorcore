@@ -189,38 +189,7 @@ jobs:
           file: hosting/Dockerfile
           tags: anchorcore:team
           load: true
-          cache-from: type=gha,scope=team-image
-          cache-to: type=gha,mode=max,scope=team-image
-      - name: Refuses to boot without a license
-        run: |
-          if timeout 90 docker run --rm anchorcore:team; then
-            echo "FAIL: Team image booted without a license"; exit 1
-          fi
-      - name: Boots (edition override) and serves /health
-        run: |
-          docker run -d --name ac-smoke -e ANCHOR_EDITION=personal -p 8000:8000 anchorcore:team
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8000/health; then break; fi
-            sleep 1
-          done
-          curl -sf http://127.0.0.1:8000/health
-      - name: Boots with ANCHOR_AUTH_SECRET — signup, Bearer route 200, no token 401 (R50.3)
-        # A real Team boot needs ANCHOR_AUTH_SECRET (0.0.0.0 is refused without it).
-        # The secret is a throwaway per run; the edition override stands in for the license.
-        run: |
-          docker rm -f ac-smoke
-          docker run -d --name ac-auth -e ANCHOR_EDITION=personal \
-            -e ANCHOR_AUTH_SECRET="$(openssl rand -hex 32)" -p 8000:8000 anchorcore:team
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8000/health > /dev/null; then break; fi
-            sleep 1
-          done
-          bash scripts/ci_team_auth_smoke.sh http://127.0.0.1:8000
-      - name: Container logs on failure
-        if: failure()
-        run: |
-          docker logs ac-smoke || true
-          docker logs ac-auth || true
-      - name: Cleanup
-        if: always()
-        run: docker rm -f ac-smoke ac-auth || true
+          cache-from: type=gha,scope=team-image-amd64
+          cache-to: type=gha,mode=max,scope=team-image-amd64
+      - name: Smoke test Team image (auth gates, built-in model, 402/422 license gate, CLI export)
+        run: bash scripts/ci_docker_team_smoke.sh anchorcore:team 8000

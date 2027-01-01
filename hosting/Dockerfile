@@ -5,8 +5,10 @@
 #
 #   docker build -f hosting/Dockerfile -t anchorcore:team .
 #
-# The image bakes ANCHOR_EDITION=team and refuses to boot without a valid
-# license (see hosting/README.md). For a bare smoke, override the env:
+# The image bakes ANCHOR_EDITION=team and requires ANCHOR_AUTH_SECRET (>= 32
+# chars) when binding 0.0.0.0. Unlicensed containers boot cleanly and let the
+# Admin activate a key in the browser UI (see hosting/README.md). For a bare
+# personal smoke without auth:
 #   docker run -e ANCHOR_EDITION=personal -p 8000:8000 anchorcore:team
 
 # ---------- 1) frontend (embedded into the binary via include_dir!) ----------
@@ -34,15 +36,22 @@ COPY .agents/skills/ .agents/skills/
 # written under /data/sample on request — same rule, include outside rust/.
 COPY sample/ sample/
 COPY --from=frontend /src/frontend/dist frontend/dist
+ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/rust/target \
+    --mount=type=cache,id=anchorcore-target-${TARGETARCH},target=/src/rust/target \
     cargo build --release -p anchorcore --manifest-path rust/Cargo.toml \
   && cp rust/target/release/anchorcore /usr/local/bin/anchorcore
 # R45.4: prefetch the built-in embedder (pinned revision, SHA-256 checked,
 # converted to f16) so the Team image embeds with no Ollama and no download
-# at runtime. Its own layer: re-runs only when the binary changes.
-RUN ANCHOR_MODELS_DIR=/opt/anchorcore/models ANCHOR_TRAY=0 \
-    anchorcore --data-dir /tmp/anchorcore-build embed-model fetch
+# at runtime. Cache mount id is pinned to the revision prefix in
+# model_store.rs so code rebuilds skip re-downloading 547 MB while a revision
+# bump gets a fresh cache.
+RUN --mount=type=cache,id=anchorcore-embed-e9b67630,target=/var/cache/anchorcore-models \
+    ANCHOR_MODELS_DIR=/var/cache/anchorcore-models ANCHOR_TRAY=0 \
+    anchorcore --data-dir /tmp/anchorcore-build embed-model fetch \
+  && rm -rf /opt/anchorcore/models \
+  && mkdir -p /opt/anchorcore/models \
+  && cp -a /var/cache/anchorcore-models/nomic-embed-text-v1.5 /opt/anchorcore/models/nomic-embed-text-v1.5
 
 # ---------- 3) runtime — one process, one volume ----------
 FROM debian:bookworm-slim
@@ -51,16 +60,17 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --system --uid 10001 --create-home --home-dir /home/anchorcore anchorcore \
   && install -d -o anchorcore -g anchorcore /data
-COPY --from=builder /usr/local/bin/anchorcore /usr/local/bin/anchorcore
 COPY --from=builder /opt/anchorcore/models /opt/anchorcore/models
+COPY --from=builder /usr/local/bin/anchorcore /usr/local/bin/anchorcore
 ENV ANCHOR_DATA_DIR=/data \
     ANCHOR_MODELS_DIR=/opt/anchorcore/models \
     ANCHOR_SECRETS_NO_KEYRING=1 \
     ANCHOR_EDITION=team \
+    ANCHOR_TRAY=0 \
     ANCHOR_OPEN_BROWSER=0
 USER anchorcore
 WORKDIR /home/anchorcore
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8000/health || exit 1
+HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
+  CMD curl -fsS --max-time 10 http://127.0.0.1:8000/health || exit 1
 CMD ["anchorcore", "--host", "0.0.0.0", "--port", "8000", "--data-dir", "/data"]

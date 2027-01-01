@@ -403,6 +403,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: String::new(),
             embedder,
+            license: crate::license::shared_personal(),
         };
         Fixture { _dir: dir, state, conn, sensitive }
     }

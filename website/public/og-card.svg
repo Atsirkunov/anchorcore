@@ -1,39 +1,50 @@
-<!-- AnchorCore social card (R16.5). Source of truth for og:image; crawlers
-     that require PNG: export with `rsvg-convert -w 1200 og-card.svg -o og-card.png`
-     and point og:image at the PNG (see website README). -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" font-family="Georgia, 'Times New Roman', serif">
-  <rect width="1200" height="630" fill="#F2F0EB"/>
-  <!-- brand mark, large -->
-  <g transform="translate(96,150)">
-    <rect x="0" y="0" width="120" height="120" rx="28" fill="#F2F0EB" stroke="#9A8B7A" stroke-width="6"/>
-    <rect x="30" y="22" width="20" height="76" rx="6" fill="#4A5A52"/>
-    <rect x="60" y="32" width="32" height="11" rx="5.5" fill="#9A8B7A"/>
-    <rect x="60" y="55" width="24" height="11" rx="5.5" fill="#9A8B7A"/>
-    <rect x="60" y="78" width="32" height="11" rx="5.5" fill="#9A8B7A"/>
+<!-- AnchorCore social card (Workstream C — architectural Light palette). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+  <rect width="1200" height="630" fill="#FFFFFF"/>
+  <rect x="24" y="24" width="1152" height="582" rx="16" fill="#F8F9FB" stroke="#E2E6EE" stroke-width="2"/>
+  <!-- Brand mark -->
+  <g transform="translate(84,116)">
+    <rect x="0" y="0" width="84" height="84" rx="20" fill="#FFFFFF" stroke="#CBD2DF" stroke-width="4"/>
+    <rect x="21" y="16" width="14" height="52" rx="4" fill="#9F2A2A"/>
+    <rect x="43" y="22" width="22" height="8" rx="4" fill="#94A3B8"/>
+    <rect x="43" y="38" width="16" height="8" rx="4" fill="#94A3B8"/>
+    <rect x="43" y="54" width="22" height="8" rx="4" fill="#94A3B8"/>
   </g>
-  <text x="96" y="330" font-size="20" letter-spacing="1.5" fill="#6b7280" font-family="ui-monospace, Menlo, monospace">PRIVATE AI SEARCH &#183; RUNS ON YOUR COMPUTER</text>
-  <text x="92" y="410" font-size="68" fill="#1a1d1a" letter-spacing="-1">Ask your files.</text>
-  <text x="92" y="492" font-size="68" fill="#1a1d1a" letter-spacing="-1">Get the exact source.</text>
-  <text x="96" y="560" font-size="24" fill="#6b7280" font-family="ui-monospace, Menlo, monospace">AnchorCore &#8212; cited answers, on your computer</text>
-  <!-- cited-answer card -->
-  <g transform="translate(740,115)">
-    <rect x="0" y="0" width="364" height="400" rx="16" fill="#ffffff" stroke="#e2ddd6" stroke-width="2"/>
-    <rect x="28" y="28" width="308" height="26" rx="6" fill="#4A5A52"/>
-    <rect x="28" y="70" width="308" height="18" rx="6" fill="#EDE8E0"/>
-    <rect x="28" y="96" width="240" height="18" rx="6" fill="#EDE8E0"/>
-    <g transform="translate(28,132)">
-      <rect x="0" y="0" width="6" height="104" rx="3" fill="#4A5A52"/>
-      <rect x="20" y="0" width="180" height="16" rx="6" fill="#1a1d1a"/>
-      <rect x="20" y="26" width="288" height="14" rx="6" fill="#9aa0a8"/>
-      <rect x="20" y="48" width="260" height="14" rx="6" fill="#9aa0a8"/>
-      <text x="20" y="92" font-size="20" fill="#4A5A52" font-family="ui-monospace, Menlo, monospace">people.md</text>
+  <text x="190" y="168" font-size="36" font-weight="600" fill="#0F172A" letter-spacing="-0.8">AnchorCore</text>
+  <text x="84" y="256" font-size="18" font-weight="600" letter-spacing="1.2" fill="#9F2A2A" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">PRIVATE AI SEARCH · LOCAL &amp; SELF-HOSTED</text>
+  <text x="84" y="336" font-size="58" font-weight="600" fill="#0F172A" letter-spacing="-1.6">Cited context for you</text>
+  <text x="84" y="406" font-size="58" font-weight="600" fill="#0F172A" letter-spacing="-1.6">and your coding agents.</text>
+  <text x="84" y="476" font-size="22" fill="#475467">Folders · Drive · Jira · Linear · Miro · MCP</text>
+  <text x="84" y="542" font-size="18" fill="#667085" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">anchorcore.dev · zero cloud upload · exact citations</text>
+
+  <!-- Cited passage card -->
+  <g transform="translate(744,108)">
+    <rect x="0" y="0" width="376" height="414" rx="12" fill="#FFFFFF" stroke="#E2E6EE" stroke-width="2"/>
+    <rect x="0" y="0" width="376" height="44" rx="12" fill="#F1F3F7"/>
+    <rect x="0" y="32" width="376" height="12" fill="#F1F3F7"/>
+    <line x1="0" y1="44" x2="376" y2="44" stroke="#E2E6EE" stroke-width="1.5"/>
+    <text x="20" y="28" font-size="14" fill="#475467" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">mcp · anchorcore.search</text>
+
+    <rect x="22" y="64" width="332" height="62" rx="8" fill="#F8F9FB" stroke="#E2E6EE"/>
+    <text x="36" y="88" font-size="15" font-weight="600" fill="#0F172A">Billing migration rollback plan?</text>
+    <text x="36" y="112" font-size="13" fill="#15803D" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">✓ 3 cited passages · 100% local</text>
+
+    <g transform="translate(22,146)">
+      <rect x="0" y="0" width="332" height="114" rx="8" fill="#FDF2F2" stroke="#9F2A2A" stroke-width="1.5"/>
+      <rect x="14" y="14" width="42" height="24" rx="5" fill="#9F2A2A"/>
+      <text x="24" y="31" font-size="13" font-weight="600" fill="#FFFFFF" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">S1</text>
+      <text x="68" y="31" font-size="14" font-weight="600" fill="#0F172A" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">runbook.md · L6-20</text>
+      <text x="14" y="64" font-size="15" fill="#0F172A">“Feature flag flips any tenant back</text>
+      <text x="14" y="86" font-size="15" fill="#0F172A">to legacy within five minutes.”</text>
     </g>
-    <g transform="translate(28,264)">
-      <rect x="0" y="0" width="6" height="104" rx="3" fill="#9A8B7A"/>
-      <rect x="20" y="0" width="150" height="16" rx="6" fill="#1a1d1a"/>
-      <rect x="20" y="26" width="288" height="14" rx="6" fill="#9aa0a8"/>
-      <rect x="20" y="48" width="220" height="14" rx="6" fill="#9aa0a8"/>
-      <text x="20" y="92" font-size="20" fill="#9A8B7A" font-family="ui-monospace, Menlo, monospace">m2-q3-planning.md</text>
+
+    <g transform="translate(22,276)">
+      <rect x="0" y="0" width="332" height="114" rx="8" fill="#F8F9FB" stroke="#E2E6EE" stroke-width="1.5"/>
+      <rect x="14" y="14" width="42" height="24" rx="5" fill="#0F172A"/>
+      <text x="24" y="31" font-size="13" font-weight="600" fill="#FFFFFF" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">S2</text>
+      <text x="68" y="31" font-size="14" font-weight="600" fill="#475467" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace">d2-approval.md · L1-18</text>
+      <text x="14" y="64" font-size="15" fill="#475467">“Approved by Sarah. Sensitive docs</text>
+      <text x="14" y="86" font-size="15" fill="#475467">never leave unapproved clouds.”</text>
     </g>
   </g>
 </svg>

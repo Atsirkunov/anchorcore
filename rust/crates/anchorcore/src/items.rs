@@ -792,6 +792,7 @@ mod tests {
             jobs: crate::jobs::JobManager::new(),
             csrf_token: String::new(),
             embedder,
+            license: crate::license::shared_personal(),
         }
     }
 

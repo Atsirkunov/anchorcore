@@ -423,14 +423,24 @@ jobs:
   #     - run: cross build --release --target x86_64-apple-darwin --manifest-path rust/Cargo.toml
 
 
-  docker-team:
-    name: Team image — publish to GHCR
-    runs-on: ubuntu-latest
+  docker-team-build:
+    name: Team image — build + smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -446,16 +456,91 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=raw,value=team
-      - name: Build + push
+      - name: Lowercase image name
+        id: repo
+        run: echo "image=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - name: Build local image for smoke
         uses: docker/build-push-action@v6
         with:
           context: .
           file: hosting/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          tags: anchorcore:team-smoke
+          load: true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=team-image
-          cache-to: type=gha,mode=max,scope=team-image
+          cache-from: type=gha,scope=team-image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=team-image-${{ matrix.arch }}
+      - name: Smoke test before push
+        run: bash scripts/ci_docker_team_smoke.sh anchorcore:team-smoke 8000
+      - name: Push ${{ matrix.arch }} image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: hosting/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=team-image-${{ matrix.arch }}
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-team:
+    name: Team image — publish multi-arch manifest to GHCR
+    needs: [docker-team-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: docker-digest-*
+          merge-multiple: true
+      - name: Image metadata (tags + labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=team
+      - name: Create multi-arch manifest list and push tags
+        working-directory: /tmp/digests
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          TAG_ARGS=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && TAG_ARGS+=(-t "$t")
+          done <<< "$TAGS"
+          DIGEST_ARGS=()
+          for f in *; do
+            DIGEST_ARGS+=("${IMAGE}@sha256:${f}")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_ARGS[@]}"
+          docker buildx imagetools inspect "${IMAGE}:team"
 
   deploy-website:
     name: Website — deploy to anchorcore.dev (when changed)

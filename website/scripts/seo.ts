@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 
 const ORIGIN = "https://anchorcore.dev";
 const OG_IMAGE = `${ORIGIN}/og-card.png`;
-const OG_ALT = "AnchorCore: private AI search. Ask your files, get the exact source.";
+const OG_ALT = "AnchorCore: private AI search & cited context for you and your coding agents.";
 const RELEASES = "https://github.com/Atsirkunov/anchorcore/releases";
 const CARGO = new URL("../../rust/Cargo.toml", import.meta.url);
 
@@ -98,12 +98,17 @@ function landingJsonLd(html: string, warn: (m: string) => void): string[] {
     url: `${ORIGIN}/`,
     screenshot: OG_IMAGE,
     publisher: {
-      "@type": "Person",
-      name: "Aleksandr Tsirkunov",
-      sameAs: "https://ee.linkedin.com/in/a-tsirkunov",
+      "@type": "Organization",
+      name: "AnchorCore",
+      legalName: "Tsirkunov Holding OÜ",
+      url: `${ORIGIN}/`,
+      sameAs: "https://github.com/Atsirkunov/anchorcore",
     },
-    // free personal app only: Team is quote-based and has no machine-readable offer
-    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+    offers: [
+      { "@type": "Offer", name: "Personal", price: "0", priceCurrency: "USD" },
+      { "@type": "Offer", name: "Pro Solo", price: "79", priceCurrency: "USD" },
+      { "@type": "Offer", name: "Team Self-Hosted (up to 25 members)", price: "490", priceCurrency: "USD" },
+    ],
   };
   const faqLd = {
     "@context": "https://schema.org",
