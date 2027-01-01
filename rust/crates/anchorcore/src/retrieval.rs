@@ -22,12 +22,7 @@ pub const RRF_K: f64 = 60.0;
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Shared query terms for FTS matching and match-centered snippets:
-/// Unicode word runs, lowercased, len ≥ 2, stopwords removed.
-/// Crate-visible for `vocab.rs` (multiword-expansion subset checks).
-pub(crate) fn query_terms(question: &str) -> Vec<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}_§\-]+").unwrap());
+fn is_stopword(w: &str) -> bool {
     static STOPWORDS: OnceLock<HashSet<&str>> = OnceLock::new();
     let stopwords = STOPWORDS.get_or_init(|| {
         [
@@ -40,10 +35,104 @@ pub(crate) fn query_terms(question: &str) -> Vec<String> {
         ]
         .into()
     });
-    re.find_iter(&question.to_lowercase())
-        .map(|m| m.as_str().to_string())
-        .filter(|t| t.len() >= 2 && !stopwords.contains(t.as_str()))
+    stopwords.contains(w)
+}
+
+/// Split one alphanumeric segment on camelCase, PascalCase, acronym (`HTTPResponse`),
+/// and digit-to-Upper (`oauth2Token`, `v2Api`) boundaries.
+fn split_camel_segment(seg: &str) -> Vec<String> {
+    let chars: Vec<char> = seg.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+        let split_before = curr.is_uppercase()
+            && (prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower));
+        if split_before {
+            parts.push(chars[start..i].iter().collect::<String>().to_lowercase());
+            start = i;
+        }
+    }
+    parts.push(chars[start..].iter().collect::<String>().to_lowercase());
+    parts
+}
+
+/// R52.3: split a compound code identifier (`camelCase`, `PascalCase`, `snake_case`,
+/// `kebab-case`, dotted/slashed paths, leading-underscore `_auth`) into lowercased
+/// sub-tokens of length ≥ 2. Returns empty for plain prose words and single-letter
+/// splits like `iOS` or `e-mail`.
+pub(crate) fn split_identifier_parts(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for seg in raw.split(|c: char| !c.is_alphanumeric()) {
+        if !seg.is_empty() {
+            parts.extend(split_camel_segment(seg));
+        }
+    }
+    let kept: Vec<String> = parts.into_iter().filter(|p| p.chars().count() >= 2).collect();
+    if kept.len() >= 2 || (raw.contains('_') && kept.len() == 1 && kept[0] != raw.to_lowercase()) {
+        kept
+    } else {
+        Vec::new()
+    }
+}
+
+/// R52.3: extract space-separated sub-tokens for compound identifiers
+/// (`camelCase`, `PascalCase`, `snake_case`, acronyms) in `content` so SQLite
+/// FTS5 (`unicode61`, where `_` is a token char and case transitions don't split)
+/// indexes the sub-tokens alongside the intact original identifier.
+/// Pure function of `content`; returns empty string for plain prose.
+pub fn ident_tokens_for_content(content: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}_]+").unwrap());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    for m in re.find_iter(content) {
+        let parts = split_identifier_parts(m.as_str());
+        if parts.is_empty() {
+            continue;
+        }
+        let phrase = parts.join(" ");
+        if seen.insert(phrase.clone()) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&phrase);
+        }
+    }
+    out
+}
+
+/// Case-preserving query tokens paired with split identifier sub-parts and
+/// whether the token is a code-style identifier (camelCase/PascalCase/snake_case,
+/// vs pure hyphenated prose/filenames like `internal-launch-plan`).
+fn raw_query_tokens(question: &str) -> Vec<(String, Vec<String>, bool)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}_§\-]+").unwrap());
+    re.find_iter(question)
+        .filter_map(|m| {
+            let raw = m.as_str();
+            let lower = raw.to_lowercase();
+            if lower.len() < 2 || is_stopword(&lower) {
+                return None;
+            }
+            let parts = split_identifier_parts(raw);
+            let is_code_ident = !parts.is_empty()
+                && (raw.contains('_') || raw.split('-').any(|seg| split_camel_segment(seg).len() >= 2));
+            Some((lower, parts, is_code_ident))
+        })
         .collect()
+}
+
+/// Shared query terms for FTS matching and match-centered snippets:
+/// Unicode word runs, lowercased, len ≥ 2, stopwords removed.
+/// Crate-visible for `vocab.rs` (multiword-expansion subset checks).
+pub(crate) fn query_terms(question: &str) -> Vec<String> {
+    raw_query_tokens(question).into_iter().map(|(lower, _, _)| lower).collect()
 }
 
 /// R40.6: curated synonym clusters for the FTS keyword leg only — never the
@@ -88,11 +177,22 @@ fn expand_fts_terms(terms: &[String]) -> Vec<String> {
 /// This stays the pure curated-only form (unit-pinned, no DB) — production
 /// legs call [`fts_match_query_scoped`] for the vocabulary merge.
 pub fn fts_match_query(question: &str) -> Option<String> {
-    let terms = query_terms(question);
-    if terms.is_empty() {
+    let raw = raw_query_tokens(question);
+    if raw.is_empty() {
         return None;
     }
-    let expanded = expand_fts_terms(&terms);
+    let terms: Vec<String> = raw.iter().map(|(t, _, _)| t.clone()).collect();
+    let mut expanded = expand_fts_terms(&terms);
+    for (_, parts, is_code_ident) in &raw {
+        if !*is_code_ident {
+            continue;
+        }
+        for p in parts {
+            if !is_stopword(p) && !expanded.iter().any(|t| t == p) {
+                expanded.push(p.clone());
+            }
+        }
+    }
     Some(expanded.iter().map(|t| format!("\"{}\"", t)).collect::<Vec<_>>().join(" OR "))
 }
 
@@ -300,41 +400,110 @@ fn expand_one_term(
     group
 }
 
-/// R51.7: per-original-term expanded FTS groups (deduped originals, preserving
-/// order). Used to construct multi-term `AND` queries before falling back to
-/// `OR`, and to compute query-term coverage for the relevance gate.
+/// One query token's expanded FTS forms (R51.7 + R52.3).
+struct FtsTermGroup {
+    /// Original term first, followed by plural stem, synonyms, scoped vocab,
+    /// and non-stopword identifier sub-parts (used for fallback `OR`).
+    or_terms: Vec<String>,
+    /// Non-split expansions of the original token (original + stem/synonyms/vocab).
+    base_terms: Vec<String>,
+    /// Split sub-parts when the original token was a compound identifier with ≥ 2 parts.
+    ident_parts: Vec<String>,
+}
+
+fn push_plural_stem(out: &mut Vec<String>, term: &str) {
+    if term.len() >= 4 && !term.ends_with("ss") {
+        if let Some(stem) = term.strip_suffix('s') {
+            if !out.iter().any(|t| t == stem) {
+                out.push(stem.to_string());
+            }
+        }
+    }
+}
+
+/// R51.7 + R52.3: per-original-term expanded FTS groups (deduped originals,
+/// preserving order). Compound code identifiers keep their original intact and
+/// also expand into split sub-parts (`("orig" OR ("p1" AND "p2"))` on strict
+/// AND; non-stopword parts on OR fallback).
 fn fts_term_groups(
     conn: &Connection,
     question: &str,
     source_ids: Option<&HashSet<i64>>,
-) -> Vec<Vec<String>> {
+) -> Vec<FtsTermGroup> {
     let mut seen = HashSet::new();
     let mut groups = Vec::new();
-    for term in query_terms(question) {
-        if seen.insert(term.clone()) {
-            groups.push(expand_one_term(conn, &term, source_ids));
+    for (term, parts, is_code_ident) in raw_query_tokens(question) {
+        if !seen.insert(term.clone()) {
+            continue;
         }
+        let base_terms = expand_one_term(conn, &term, source_ids);
+        let mut or_terms = base_terms.clone();
+        if is_code_ident {
+            for p in &parts {
+                if !is_stopword(p) {
+                    if !or_terms.iter().any(|t| t == p) {
+                        or_terms.push(p.clone());
+                    }
+                    push_plural_stem(&mut or_terms, p);
+                }
+            }
+        }
+        let ident_parts = if parts.len() >= 2 { parts } else { Vec::new() };
+        groups.push(FtsTermGroup { or_terms, base_terms, ident_parts });
     }
     groups
 }
 
-/// R51.7: strict multi-term `AND` FTS expression over expanded term groups.
-/// Returns `None` for single-term queries (no difference from `OR`).
-fn fts_and_query(groups: &[Vec<String>]) -> Option<String> {
-    if groups.len() < 2 {
+fn format_or_terms(terms: &[String]) -> String {
+    if terms.len() == 1 {
+        format!("\"{}\"", terms[0])
+    } else {
+        format!("({})", terms.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+    }
+}
+
+fn format_ident_part(part: &str) -> String {
+    if part.len() >= 4 && !part.ends_with("ss") {
+        if let Some(stem) = part.strip_suffix('s') {
+            return format!("(\"{part}\" OR \"{stem}\")");
+        }
+    }
+    format!("\"{part}\"")
+}
+
+/// R51.7 + R52.3: strict multi-term `AND` FTS expression over expanded term groups.
+/// Also fires for a single compound identifier (`("orig" OR ("p1" AND "p2"))`) so
+/// cross-style identifier lookups (`billingProviderMigration` ↔ `billing_provider_migration`)
+/// prefer full-component matches before falling back to partial `OR`.
+fn fts_and_query(groups: &[FtsTermGroup]) -> Option<String> {
+    let has_compound = groups.len() == 1 && !groups[0].ident_parts.is_empty();
+    if groups.len() < 2 && !has_compound {
         return None;
     }
     let parts: Vec<String> = groups
         .iter()
         .map(|g| {
-            if g.len() == 1 {
-                format!("\"{}\"", g[0])
+            if g.ident_parts.len() >= 2 {
+                let base = format_or_terms(&g.base_terms);
+                let sub = g.ident_parts.iter().map(|p| format_ident_part(p)).collect::<Vec<_>>().join(" AND ");
+                format!("({base} OR ({sub}))")
             } else {
-                format!("({})", g.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+                format_or_terms(&g.or_terms)
             }
         })
         .collect();
     Some(parts.join(" AND "))
+}
+
+/// Effective query-term count for `quorum_keyword_match`: unchanged for all
+/// multi-word queries, and uses the non-stopword sub-part count for a single
+/// compound identifier so partial 1-subtoken noise abstains.
+fn effective_query_terms(groups: &[FtsTermGroup]) -> usize {
+    if groups.len() == 1 && !groups[0].ident_parts.is_empty() {
+        groups[0].ident_parts.iter().filter(|p| !is_stopword(p)).count().max(1)
+    } else {
+        groups.len().max(1)
+    }
 }
 
 /// R51.7: quorum keyword match for the relevance gate — filters out thin
@@ -367,7 +536,7 @@ pub fn fts_match_query_scoped(
     }
     let mut expanded = Vec::new();
     for g in groups {
-        for t in g {
+        for t in g.or_terms {
             if !expanded.contains(&t) {
                 expanded.push(t);
             }
@@ -416,10 +585,13 @@ fn marked_terms(marked: &str) -> HashSet<String> {
     segments.pop(); // tail past the last close was never opened
     for segment in segments {
         if let Some(start) = segment.rfind(PIERCE_MARK_OPEN) {
-            let span: String =
-                segment[start + PIERCE_MARK_OPEN.len_utf8()..].to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-            if !span.is_empty() {
-                out.insert(span);
+            let raw = segment[start + PIERCE_MARK_OPEN.len_utf8()..].to_lowercase();
+            // Split phrase highlights (`\x01auth token hours\x02`) into individual
+            // matched tokens so an exact phrase hit counts all matched terms.
+            for word in raw.split(|c: char| !c.is_alphanumeric()) {
+                if !word.is_empty() {
+                    out.insert(word.to_string());
+                }
             }
         }
     }
@@ -456,7 +628,16 @@ pub fn match_snippet(content: &str, query: &str, n: usize) -> String {
     // Window math runs on the lowercased copy: case mapping can shift byte
     // offsets (e.g. 'İ'), so the original must never be sliced at them.
     let lower = content.to_lowercase();
-    let Some((byte, term_len)) = earliest_term_pos(&lower, &query_terms(query)) else {
+    let terms = query_terms(query);
+    let pos = earliest_term_pos(&lower, &terms).or_else(|| {
+        let sub: Vec<String> = raw_query_tokens(query)
+            .into_iter()
+            .flat_map(|(_, parts, _)| parts)
+            .filter(|p| !is_stopword(p))
+            .collect();
+        earliest_term_pos(&lower, &sub)
+    });
+    let Some((byte, term_len)) = pos else {
         return chars[..n].iter().collect();
     };
     let match_char = lower[..byte].chars().count().min(chars.len());
@@ -867,7 +1048,9 @@ fn run_fts_query(
     let filters = active_search_filters();
     let use_symbol = matches!(scope, KindScope::Leaf) && filters.symbol.is_some();
     let mut sql = String::from(
-        "SELECT c.id, bm25(chunks_fts) AS rank, highlight(chunks_fts, 0, '\x01', '\x02') AS marked FROM chunks_fts \
+        "SELECT c.id, bm25(chunks_fts, 1.0, 0.85) AS rank, \
+         highlight(chunks_fts, 0, '\x01', '\x02') || ' ' || highlight(chunks_fts, 1, '\x01', '\x02') AS marked \
+         FROM chunks_fts \
          JOIN chunks c ON c.id=chunks_fts.rowid \
          LEFT JOIN entities e ON e.id = c.entity_id \
          LEFT JOIN ingested_items i ON i.id = COALESCE(c.item_id, e.item_id)",
@@ -932,7 +1115,8 @@ fn exec_fts_search(
         }
     }
     let groups = fts_term_groups(conn, query, source_ids);
-    let q_terms = groups.len().max(1);
+    let q_terms = effective_query_terms(&groups);
+    let single_compound = groups.len() == 1 && groups[0].ident_parts.len() >= 2;
     let limit = (top_k * CANDIDATE_MULT) as i64;
     let mut rows = fts_and_query(&groups)
         .map(|and_q| run_fts_query(conn, &and_q, source_ids, section_ids, limit, scope))
@@ -940,6 +1124,13 @@ fn exec_fts_search(
     if rows.len() < top_k.saturating_mul(2).max(1) {
         let mut seen: HashSet<i64> = rows.iter().map(|(id, _, _)| *id).collect();
         for row in run_fts_query(conn, &or_q, source_ids, section_ids, limit, scope) {
+            // R52.3: for a single compound identifier (e.g. `crimson_payroll_token`),
+            // require ≥ 2 matched sub-parts in OR fallback so unrelated identifiers
+            // sharing one common suffix (`_token`, `_id`) never flood results or
+            // mask a gated-provider refusal.
+            if single_compound && marked_terms(&row.2).len() < 2 {
+                continue;
+            }
             if seen.insert(row.0) {
                 rows.push(row);
                 if rows.len() >= limit as usize {
@@ -2610,7 +2801,7 @@ fn best_item_for_name(conn: &Connection, name: &str, scope: Option<&HashSet<i64>
 fn best_chunk_for_item(conn: &Connection, item_id: i64, match_q: &str) -> Option<i64> {
     let mut stmt = conn
         .prepare(
-            "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ? AND c.item_id = ? AND c.kind IN ('document','caption') ORDER BY bm25(chunks_fts) LIMIT 1",
+            "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ? AND c.item_id = ? AND c.kind IN ('document','caption') ORDER BY bm25(chunks_fts, 1.0, 0.85) LIMIT 1",
         )
         .ok()?;
     let rows: Vec<i64> = stmt
@@ -6178,5 +6369,105 @@ status: None, content_truncated: false,
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].chunk_id, target_cid);
+    }
+
+    #[test]
+    fn r52_3_identifier_splitting_handles_code_styles_and_skips_plain_prose() {
+        assert_eq!(split_identifier_parts("billingProviderMigration"), vec!["billing", "provider", "migration"]);
+        assert_eq!(split_identifier_parts("BillingProviderMigration"), vec!["billing", "provider", "migration"]);
+        assert_eq!(split_identifier_parts("auth_token_hours"), vec!["auth", "token", "hours"]);
+        assert_eq!(split_identifier_parts("auth-token-hours"), vec!["auth", "token", "hours"]);
+        assert_eq!(split_identifier_parts("config.auth.tokenHours"), vec!["config", "auth", "token", "hours"]);
+        assert_eq!(split_identifier_parts("parseHTTPResponse"), vec!["parse", "http", "response"]);
+        assert_eq!(split_identifier_parts("getUserID"), vec!["get", "user", "id"]);
+        assert_eq!(split_identifier_parts("HTMLParser"), vec!["html", "parser"]);
+        assert_eq!(split_identifier_parts("oauth2Token"), vec!["oauth2", "token"]);
+        assert_eq!(split_identifier_parts("MAX_RETRY_COUNT"), vec!["max", "retry", "count"]);
+        assert_eq!(split_identifier_parts("__init__"), vec!["init"]);
+        // Plain prose & 1-char splits stay unsplit.
+        assert!(split_identifier_parts("Phoenix").is_empty());
+        assert!(split_identifier_parts("HTTP").is_empty());
+        assert!(split_identifier_parts("hello").is_empty());
+        assert!(split_identifier_parts("iOS").is_empty());
+        assert!(split_identifier_parts("e-mail").is_empty());
+        // Prose content emits empty ident_tokens (zero overhead).
+        assert_eq!(ident_tokens_for_content("The billing provider migration was approved in Q3."), "");
+        assert_eq!(
+            ident_tokens_for_content("pub fn billingProviderMigration(auth_token_hours: u64) { billingProviderMigration(); }"),
+            "billing provider migration auth token hours"
+        );
+    }
+
+    #[test]
+    fn r52_3_identifier_fts_matches_cross_style_and_preserves_exact_ranking() {
+        let (_dir, conn) = harness_db();
+        let sid = insert_source(&conn, "code", "internal");
+        let code_iid = insert_item(&conn, sid, "src/billing.ts");
+        let rust_iid = insert_item(&conn, sid, "src/auth.rs");
+        let prose_iid = insert_item(&conn, sid, "docs/notes.md");
+
+        let insert_with_ident = |iid: i64, content: &str| -> i64 {
+            let ident = ident_tokens_for_content(content);
+            conn.execute(
+                "INSERT INTO chunks (item_id, kind, content, ident_tokens, source_ref, created_at) VALUES (?1,'document',?2,?3,'ref',datetime('now'))",
+                rusqlite::params![iid, content, ident],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let camel_cid = insert_with_ident(
+            code_iid,
+            "export async function billingProviderMigration(ctx: Context) { return parseHTTPResponse(ctx); }",
+        );
+        let snake_cid = insert_with_ident(
+            rust_iid,
+            "const DEFAULT_AUTH_TOKEN_HOURS: u64 = 24; fn load_auth_token_hours() -> u64 { DEFAULT_AUTH_TOKEN_HOURS }",
+        );
+        let prose_cid = insert_with_ident(
+            prose_iid,
+            "The billing provider migration rolls out over two weeks with zero downtime.",
+        );
+
+        // Prose query ("billing provider") finds camelCase identifier AND marks keyword_matched.
+        let hits = keyword_search(&conn, "billing provider", None, 5, true);
+        let camel_hit = hits.iter().find(|h| h.chunk_id == camel_cid).expect("camelCase hit via prose query");
+        assert!(camel_hit.keyword_matched, "ident_tokens match must satisfy quorum keyword_matched");
+
+        // camelCase query finds BOTH camelCase exact match (ranked #1) AND prose doc.
+        let hits = keyword_search(&conn, "billingProviderMigration", None, 5, true);
+        assert_eq!(hits.first().map(|h| h.chunk_id), Some(camel_cid), "exact camelCase must rank #1");
+        assert!(hits.iter().any(|h| h.chunk_id == prose_cid), "camelCase query must also match prose");
+
+        // snake_case query finds camelCase code.
+        let hits = keyword_search(&conn, "billing_provider_migration", None, 5, true);
+        assert!(hits.iter().any(|h| h.chunk_id == camel_cid), "snake_case query must match camelCase code");
+
+        // Prose query finds snake_case code (`auth_token_hours`).
+        let hits = keyword_search(&conn, "auth token hours", None, 5, true);
+        let snake_hit = hits.iter().find(|h| h.chunk_id == snake_cid).expect("snake_case hit via prose query");
+        assert!(snake_hit.keyword_matched);
+
+        // camelCase & kebab-case & dotted queries all find snake_case code.
+        for q in ["authTokenHours", "auth-token-hours", "config.auth.tokenHours"] {
+            let hits = keyword_search(&conn, q, None, 5, true);
+            assert!(hits.iter().any(|h| h.chunk_id == snake_cid), "query `{q}` must find auth_token_hours");
+        }
+
+        // Acronym split: "http response" matches parseHTTPResponse.
+        let hits = keyword_search(&conn, "http response", None, 5, true);
+        assert!(hits.iter().any(|h| h.chunk_id == camel_cid), "acronym split must find parseHTTPResponse");
+
+        // Unanswerable compound identifier where only one sub-part ("auth") exists must not pass quorum.
+        let hits = keyword_search(&conn, "quantumFluxAuth", None, 5, true);
+        assert!(
+            hits.iter().all(|h| !h.keyword_matched),
+            "single-subpart noise on 3-part compound query must abstain: {hits:?}"
+        );
+
+        // match_snippet centers on prose match when queried with camelCase identifier.
+        let long_prose = format!("{}billing provider migration{}", "xy ".repeat(400), " zw".repeat(400));
+        let snip = match_snippet(&long_prose, "billingProviderMigration", 80);
+        assert!(snip.contains("billing provider migration"), "snippet must center on split sub-tokens: {snip}");
     }
 }

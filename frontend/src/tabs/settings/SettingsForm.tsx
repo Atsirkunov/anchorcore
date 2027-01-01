@@ -16,6 +16,16 @@ function isLocalUrl(url: string): boolean {
   return u === "" || u.startsWith("http://localhost") || u.startsWith("http://127.0.0.1");
 }
 
+const POLL_CONNECTORS: { key: keyof AppSettings; label: string; placeholder: string }[] = [
+  { key: "folder_scan_minutes", label: "Folders (catch-up scan)", placeholder: "60" },
+  { key: "jira_poll_minutes", label: "Jira", placeholder: "15" },
+  { key: "linear_poll_minutes", label: "Linear", placeholder: "15" },
+  { key: "gdrive_poll_minutes", label: "Google Drive", placeholder: "30" },
+  { key: "miro_poll_minutes", label: "Miro", placeholder: "60" },
+  { key: "rest_poll_minutes", label: "Generic REST API", placeholder: "60" },
+  { key: "github_poll_minutes", label: "GitHub", placeholder: "15" },
+];
+
 /** The sections of Settings that edit `app_settings` through one form (R49.9
  *  splits them across the rail; each keeps its own Save). Sensitive sharing
  *  sits here too so a saved provider change re-reads its switches. */
@@ -215,6 +225,33 @@ export function SettingsForm({ section }: { section: FormSection }) {
         )}
 
         {section === "advanced" && (
+        <>
+        <div style={styles.section}>
+          <div style={styles.sectionTitle}>Scheduled auto-sync (minutes)</div>
+          <div style={{ fontSize: 14, color: theme.textDim, lineHeight: 1.5, marginBottom: 8 }}>
+            How often enabled sources check for updates automatically. Set <code>0</code> to disable background polling for a connector (max 10,080 = 7 days). Individual sources can override their interval in Library → Edit.
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+            {POLL_CONNECTORS.map((c) => (
+              <div key={c.key}>
+                <label style={{ ...styles.label, marginTop: 2 }} htmlFor={`poll-${c.key}`}>{c.label}</label>
+                <input
+                  id={`poll-${c.key}`}
+                  style={styles.input}
+                  type="number"
+                  min={0}
+                  max={10080}
+                  value={(form[c.key] as string | undefined) ?? c.placeholder}
+                  onChange={set(c.key)}
+                  placeholder={c.placeholder}
+                />
+              </div>
+            ))}
+          </div>
+          <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 8 }}>
+            Local folders also watch for file changes live; the folder interval is a periodic catch-up scan. Changes apply immediately on Save.
+          </div>
+        </div>
         <div style={styles.section}>
           <div style={styles.sectionTitle}>Sections and tags</div>
           <div style={{ fontSize: 14, color: theme.textDim, lineHeight: 1.5 }}>
@@ -231,6 +268,7 @@ export function SettingsForm({ section }: { section: FormSection }) {
             Higher values reuse an existing tag only for very close keywords, so you get more tags; lower values merge more. Applies to documents indexed after the change. Env <code>ANCHOR_TAG_REUSE_THRESHOLD</code> overrides.
           </div>
         </div>
+        </>
         )}
 
         {section === "updates" && <UpdateCard />}

@@ -181,6 +181,7 @@ pub async fn create_handler(State(state): State<AppState>, Json(payload): Json<V
         use crate::common::db_err;
         check_label(&label)?;
         check_folder_config(&connector, &config_val, &data_dir)?;
+        check_poll_minutes_config(&config_val)?;
         let conn = crate::common::try_open_data_db(&data_dir).map_err(db_err)?;
         // R48.4: the row is inserted once with its secret-free config; the
         // secrets (keyed by the new id) are stored only after that succeeded.
@@ -192,9 +193,9 @@ pub async fn create_handler(State(state): State<AppState>, Json(payload): Json<V
         .map_err(db_err)?;
         let id = conn.last_insert_rowid();
         apply_secrets(&data_dir, id, &secrets);
-        // R11.1: reload scheduler on CRUD
+        // R52.4: reload only this newly created source instead of all pollers.
         if let Some(sched) = scheduler::global() {
-            sched.reload_sources(&conn);
+            sched.reload_source(&conn, id);
         }
         Ok((StatusCode::CREATED, read_source(&conn, id)?))
     }).await.map_err(crate::common::db_err)?;
@@ -302,6 +303,21 @@ fn validate_label_update(current_label: &str, new_label: Option<&str>, ui_caller
     Ok(())
 }
 
+fn check_poll_minutes_config(cfg: &Value) -> Result<(), ApiErr> {
+    let Some(v) = cfg.get("poll_minutes") else { return Ok(()) };
+    if v.is_null() {
+        return Ok(());
+    }
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err(unprocessable("poll_minutes must be an integer between 0 and 10080 (0 disables polling)")),
+    };
+    crate::settings::validate_poll_minutes_str(&raw, "poll_minutes")
+        .map(|_| ())
+        .map_err(|detail| unprocessable(&detail))
+}
+
 fn prepare_config_update(
     data_dir: &str,
     source_id: i64,
@@ -316,6 +332,7 @@ fn prepare_config_update(
     let mut merged = merge_config_values(old_cfg.clone(), &new_cfg);
     check_url_secret_mutation(data_dir, source_id, &old_cfg, &new_cfg, &merged)?;
     check_folder_config(connector, &merged, data_dir)?;
+    check_poll_minutes_config(&merged)?;
     let secrets = take_secrets(&mut merged);
     Ok((Some(merged.to_string()), secrets))
 }
@@ -368,7 +385,7 @@ fn update_source(
     tx.commit().map_err(db_err)?;
     apply_secrets(data_dir, source_id, &secrets);
     if let Some(sched) = scheduler::global() {
-        sched.reload_sources(&conn);
+        sched.reload_source(&conn, source_id);
     }
     read_source(&conn, source_id)
 }
@@ -438,7 +455,7 @@ fn delete_source(data_dir: &str, source_id: i64) -> Result<Json<Value>, (StatusC
         secret_store.delete(&crate::secrets::source_secret_key(source_id, field));
     }
     if let Some(sched) = scheduler::global() {
-        sched.reload_sources(&conn);
+        sched.remove_source(source_id);
     }
     Ok(Json(serde_json::json!({"deleted": true})))
 }

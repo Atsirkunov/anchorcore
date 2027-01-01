@@ -95,6 +95,13 @@ export function SourceRow({
       ].filter(Boolean);
       return parts.length ? `Miro: ${parts.join(" · ")}` : "Miro source";
     }
+    if (source.connector === "github") {
+      const parts = [
+        config.repos ? config.repos : "",
+        config.orgs ? `org: ${config.orgs}` : "",
+      ].filter(Boolean);
+      return parts.length ? `GitHub: ${parts.join(" · ")}` : "GitHub source";
+    }
     if (source.connector === "rest") return config.base_url ? (config.base_url + (config.list_path ?? "")).slice(0, 48) : "REST source";
     if (source.connector === "jira") {
       const parts = [config.base_url, config.project].filter(Boolean);

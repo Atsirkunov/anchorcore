@@ -186,18 +186,19 @@ pub fn materialize(conn: &Connection, asset_id: i64) -> Result<(), String> {
 /// Update in place (keeping the vector when content + path are unchanged),
 /// else insert.
 fn write_caption_chunk(conn: &Connection, chunk_uid: &str, (item, section): (i64, Option<i64>), path: &str, source_ref: &str, caption: &str) -> Result<(), String> {
+    let ident_tokens = crate::retrieval::ident_tokens_for_content(caption);
     let changed = conn
         .execute(
-            "UPDATE chunks SET item_id=?2, section_id=?3, path=?4, source_ref=?5, content=?6, \
+            "UPDATE chunks SET item_id=?2, section_id=?3, path=?4, source_ref=?5, content=?6, ident_tokens=?7, \
              embedding = CASE WHEN content=?6 AND path=?4 THEN embedding END, \
              embed_fp = CASE WHEN content=?6 AND path=?4 THEN embed_fp END WHERE uid=?1",
-            params![chunk_uid, item, section, path, source_ref, caption],
+            params![chunk_uid, item, section, path, source_ref, caption, ident_tokens],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
         conn.execute(
-            "INSERT INTO chunks (item_id, kind, source_ref, content, section_id, level, path, created_at, uid) VALUES (?1,?2,?3,?4,?5,0,?6,datetime('now'),?7)",
-            params![item, CAPTION_KIND, source_ref, caption, section, path, chunk_uid],
+            "INSERT INTO chunks (item_id, kind, source_ref, content, ident_tokens, section_id, level, path, created_at, uid) VALUES (?1,?2,?3,?4,?5,?6,0,?7,datetime('now'),?8)",
+            params![item, CAPTION_KIND, source_ref, caption, ident_tokens, section, path, chunk_uid],
         )
         .map_err(|e| e.to_string())?;
     }

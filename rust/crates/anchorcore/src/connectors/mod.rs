@@ -1,5 +1,6 @@
 pub mod folder;
 pub mod gdrive;
+pub mod github;
 pub mod jira;
 pub mod linear;
 pub mod miro;

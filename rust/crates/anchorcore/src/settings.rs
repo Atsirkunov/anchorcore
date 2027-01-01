@@ -3,6 +3,34 @@ use rusqlite::Connection;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
+/// R52.4 / R50.23: per-connector scheduled polling defaults `(connector, setting_key, default_minutes)`.
+/// `0` disables automatic background polling for that connector; max is 7 days (10,080 minutes).
+pub const MAX_POLL_MINUTES: i64 = 10_080;
+pub const POLL_SETTING_KEYS: &[(&str, &str, i64)] = &[
+    ("folder", "folder_scan_minutes", 60),
+    ("jira", "jira_poll_minutes", 15),
+    ("linear", "linear_poll_minutes", 15),
+    ("gdrive", "gdrive_poll_minutes", 30),
+    ("miro", "miro_poll_minutes", 60),
+    ("rest", "rest_poll_minutes", 60),
+    ("github", "github_poll_minutes", 15),
+];
+
+pub fn is_poll_setting_key(key: &str) -> bool {
+    POLL_SETTING_KEYS.iter().any(|(_, k, _)| *k == key)
+}
+
+pub fn validate_poll_minutes_str(raw: &str, label: &str) -> Result<Option<i64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<i64>() {
+        Ok(n) if (0..=MAX_POLL_MINUTES).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{label} must be an integer between 0 and {MAX_POLL_MINUTES} (0 disables polling)")),
+    }
+}
+
 pub const SETTING_KEYS: &[&str] = &[
     "ollama_base_url",
     "embed_model",
@@ -19,6 +47,13 @@ pub const SETTING_KEYS: &[&str] = &[
     "acronym_expansion",
     "asset_max_bytes",
     "embed_provider",
+    "folder_scan_minutes",
+    "jira_poll_minutes",
+    "linear_poll_minutes",
+    "gdrive_poll_minutes",
+    "miro_poll_minutes",
+    "rest_poll_minutes",
+    "github_poll_minutes",
 ];
 pub const SECRET_KEYS: &[&str] = &["answer_api_key", "embed_api_key"];
 pub const ALL_KEYS: &[&str] = &[
@@ -37,6 +72,13 @@ pub const ALL_KEYS: &[&str] = &[
     "acronym_expansion",
     "asset_max_bytes",
     "embed_provider",
+    "folder_scan_minutes",
+    "jira_poll_minutes",
+    "linear_poll_minutes",
+    "gdrive_poll_minutes",
+    "miro_poll_minutes",
+    "rest_poll_minutes",
+    "github_poll_minutes",
     "answer_api_key",
     "embed_api_key",
 ];
@@ -68,8 +110,16 @@ pub fn is_agent_mode(settings: &SettingsService) -> bool {
 /// serves, else the built-in model once downloaded — `embedder::resolve_provider`).
 pub const EMBED_PROVIDERS: &[&str] = &["auto", "builtin", "ollama"];
 
-/// R45.2/R45.4: reject values the effective read would silently coerce.
+/// R45.2/R45.4/R52.4: reject values the effective read would silently coerce.
 fn invalid_value(key: &str, value: &Value) -> Option<String> {
+    if is_poll_setting_key(key) {
+        let s = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return Some(format!("{key} must be an integer between 0 and {MAX_POLL_MINUTES} (0 disables polling)")),
+        };
+        return validate_poll_minutes_str(&s, key).err();
+    }
     let allowed: &[&str] = match key {
         "llm_mode" => &[LLM_MODE_AGENT, LLM_MODE_LOCAL],
         "embed_provider" => EMBED_PROVIDERS,
@@ -147,7 +197,10 @@ fn env_value(key: &str) -> Option<String> {
         "extract_entities" => Some("rules".to_string()),
         "llm_mode" => Some(LLM_MODE_LOCAL.to_string()),
         "embed_provider" => Some("auto".to_string()),
-        _ => None,
+        _ => POLL_SETTING_KEYS
+            .iter()
+            .find(|(_, k, _)| *k == key)
+            .map(|(_, _, default)| default.to_string()),
     }
 }
 
@@ -491,11 +544,18 @@ pub async fn put_handler(
     if let Some(detail) = obj.iter().find_map(|(k, v)| if v.is_null() { None } else { invalid_value(k, v) }) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"detail": detail}))));
     }
+    let poll_changed = obj.keys().any(|k| is_poll_setting_key(k));
     let data_dir = state.data_dir.clone();
     let settings = state.settings.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::try_open_data_db(&data_dir).map_err(crate::common::db_err)?;
-        apply_settings_update(&settings, &conn, &obj)
+        let snap = apply_settings_update(&settings, &conn, &obj)?;
+        if poll_changed {
+            if let Some(sched) = crate::scheduler::global() {
+                sched.reload_sources(&conn);
+            }
+        }
+        Ok(snap)
     })
     .await
     .map_err(crate::common::db_err)??;
@@ -909,5 +969,29 @@ mod tests {
             Some(v) => std::env::set_var("ANCHOR_SECRETS_NO_KEYRING", v),
             None => std::env::remove_var("ANCHOR_SECRETS_NO_KEYRING"),
         }
+    }
+
+    #[test]
+    fn r52_4_poll_setting_defaults_and_validation() {
+        let dir = tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = SettingsService::new(store);
+        svc.set_data_dir(dir.path());
+        let conn = crate::common::try_open_data_db(dir.path().to_str().unwrap()).unwrap();
+        let snap = svc.snapshot(Some(&conn));
+        assert_eq!(snap["folder_scan_minutes"], "60");
+        assert_eq!(snap["jira_poll_minutes"], "15");
+        assert_eq!(snap["linear_poll_minutes"], "15");
+        assert_eq!(snap["gdrive_poll_minutes"], "30");
+        assert_eq!(snap["miro_poll_minutes"], "60");
+        assert_eq!(snap["rest_poll_minutes"], "60");
+        assert_eq!(snap["github_poll_minutes"], "15");
+
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("0")).is_none());
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("45")).is_none());
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("")).is_none());
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("-1")).is_some());
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("10081")).is_some());
+        assert!(invalid_value("linear_poll_minutes", &serde_json::json!("soon")).is_some());
     }
 }

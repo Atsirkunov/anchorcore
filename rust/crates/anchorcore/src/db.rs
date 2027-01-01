@@ -547,6 +547,60 @@ fn backfill_chunk_vectors(tx: &rusqlite::Transaction) -> rusqlite_migration::Hoo
     Ok(())
 }
 
+fn backfill_ident_batch(tx: &rusqlite::Transaction, last_id: &mut i64) -> rusqlite::Result<bool> {
+    let mut select = tx.prepare_cached(
+        "SELECT id, COALESCE(content, '') FROM chunks WHERE id > ?1 ORDER BY id LIMIT 1000",
+    )?;
+    let mut updates: Vec<(i64, String)> = Vec::new();
+    let mut seen = 0usize;
+    {
+        let mut rows = select.query([*last_id])?;
+        while let Some(r) = rows.next()? {
+            seen += 1;
+            let id: i64 = r.get(0)?;
+            let content: String = r.get(1)?;
+            *last_id = id;
+            let tok = crate::retrieval::ident_tokens_for_content(&content);
+            if !tok.is_empty() {
+                updates.push((id, tok));
+            }
+        }
+    }
+    let mut upd = tx.prepare_cached("UPDATE chunks SET ident_tokens = ?1 WHERE id = ?2")?;
+    for (id, tok) in updates {
+        upd.execute(rusqlite::params![tok, id])?;
+    }
+    Ok(seen == 1000)
+}
+
+/// R52.3 / R36.5 hook for migration 42: add `chunks.ident_tokens`, backfill
+/// split sub-tokens for existing chunks with compound identifiers in bounded
+/// batches, recreate 2-column `chunks_fts(content, ident_tokens)` + triggers
+/// (update trigger scoped to `content, ident_tokens` so embedding writes still
+/// never re-index FTS), and rebuild the FTS index once.
+fn backfill_ident_tokens(tx: &rusqlite::Transaction) -> rusqlite_migration::HookResult {
+    if !column_exists(tx, "chunks", "ident_tokens") {
+        tx.execute("ALTER TABLE chunks ADD COLUMN ident_tokens TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    let mut last_id: i64 = 0;
+    while backfill_ident_batch(tx, &mut last_id)? {}
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE chunks_fts USING fts5(content, ident_tokens, content='chunks', content_rowid='id');
+         CREATE TRIGGER chunks_fts_ai AFTER INSERT ON chunks BEGIN
+           INSERT INTO chunks_fts(rowid, content, ident_tokens) VALUES (new.id, new.content, new.ident_tokens);
+         END;
+         CREATE TRIGGER chunks_fts_ad AFTER DELETE ON chunks BEGIN
+           INSERT INTO chunks_fts(chunks_fts, rowid, content, ident_tokens) VALUES('delete', old.id, old.content, old.ident_tokens);
+         END;
+         CREATE TRIGGER chunks_fts_au AFTER UPDATE OF content, ident_tokens ON chunks BEGIN
+           INSERT INTO chunks_fts(chunks_fts, rowid, content, ident_tokens) VALUES('delete', old.id, old.content, old.ident_tokens);
+           INSERT INTO chunks_fts(rowid, content, ident_tokens) VALUES (new.id, new.content, new.ident_tokens);
+         END;
+         INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');",
+    )?;
+    Ok(())
+}
+
 /// A migration hook (runs inside the migration's transaction).
 type Hook = fn(&rusqlite::Transaction) -> rusqlite_migration::HookResult;
 
@@ -634,6 +688,8 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     (include_str!("../migrations/40_chunk_vectors.sql"), Some(backfill_chunk_vectors), "building the vector scan table"),
     // R43.18 / R51.15: user roles, invites, and revocable scoped read-only API tokens
     (include_str!("../migrations/41_team_tokens_and_roles.sql"), None, "adding roles, invites, and API tokens"),
+    // R52.3 / R36.5: identifier-split FTS column + 2-column chunks_fts rebuild
+    (include_str!("../migrations/42_fts_ident_tokens.sql"), Some(backfill_ident_tokens), "indexing code identifiers for keyword search"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -1239,14 +1295,43 @@ mod tests {
             // A real v10 DB also predates R51.8 — drop doc_updated_at so
             // migration 38 has real work to do.
             conn.execute("ALTER TABLE ingested_items DROP COLUMN doc_updated_at", []).unwrap();
-            // A real v10 DB also predates R51.5 — restore the old trigger and
-            // drop the FK indexes so migration 37 has real work to do.
+            // A real v10 DB also predates R51.5 and R52.3 — restore 1-column
+            // chunks_fts + old triggers and drop chunks.ident_tokens + FK
+            // indexes so migrations 37 and 42 have real work to do.
+            conn.execute("DROP TRIGGER IF EXISTS chunks_fts_ai", []).unwrap();
+            conn.execute("DROP TRIGGER IF EXISTS chunks_fts_ad", []).unwrap();
             conn.execute("DROP TRIGGER IF EXISTS chunks_fts_au", []).unwrap();
+            conn.execute("DROP TABLE IF EXISTS chunks_fts", []).unwrap();
+            conn.execute("ALTER TABLE chunks DROP COLUMN ident_tokens", []).unwrap();
+            conn.execute(
+                "CREATE VIRTUAL TABLE chunks_fts USING fts5(content, content='chunks', content_rowid='id')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TRIGGER chunks_fts_ai AFTER INSERT ON chunks BEGIN \
+                 INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content); END",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TRIGGER chunks_fts_ad AFTER DELETE ON chunks BEGIN \
+                 INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.id, old.content); END",
+                [],
+            )
+            .unwrap();
             conn.execute(
                 "CREATE TRIGGER chunks_fts_au AFTER UPDATE ON chunks BEGIN \
                  INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.id, old.content); \
                  INSERT INTO chunks_fts(rowid, content) VALUES (new.id, new.content); END",
                 [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", []).unwrap();
+            let item_for_ident: i64 = conn.query_row("SELECT id FROM ingested_items LIMIT 1", [], |r| r.get(0)).unwrap();
+            conn.execute(
+                "INSERT INTO chunks (item_id, content) VALUES (?1, 'fn billingProviderMigration(auth_token_hours: u64)')",
+                [item_for_ident],
             )
             .unwrap();
             for idx in ["ix_assets_section_id", "ix_vocabulary_item_id", "ix_system_events_source_id"] {
@@ -1282,7 +1367,12 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 41);
+        assert_eq!(v, 42);
+        assert!(column_exists(&conn, "chunks", "ident_tokens"), "migration 42 adds chunks.ident_tokens");
+        let ident_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'provider AND token'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ident_hits, 1, "migration 42 must backfill identifier sub-tokens into chunks_fts");
         assert!(column_exists(&conn, "users", "role"), "migration 41 adds users.role");
         assert!(table_exists(&conn, "invites"), "migration 41 creates invites");
         assert!(table_exists(&conn, "api_tokens"), "migration 41 creates api_tokens");
@@ -1295,11 +1385,14 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ingested_items WHERE doc_updated_at IS NULL", [], |r| r.get(0))
             .unwrap();
         assert!(doc_upd_null > 0, "migration 38 must add nullable doc_updated_at column");
-        // R51.5 (migration 37): FTS update trigger scoped to content + missing FK indexes.
+        // R51.5 / R52.3: FTS update trigger scoped to content/ident_tokens + missing FK indexes.
         let fts_au_sql: String = conn
             .query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='chunks_fts_au'", [], |r| r.get(0))
             .unwrap();
-        assert!(fts_au_sql.contains("AFTER UPDATE OF content ON chunks"), "migration 37 must scope chunks_fts_au: {fts_au_sql}");
+        assert!(
+            fts_au_sql.contains("AFTER UPDATE OF content, ident_tokens ON chunks"),
+            "migration 42 must keep chunks_fts_au scoped off embedding writes: {fts_au_sql}"
+        );
         for (table, index) in [
             ("assets", "ix_assets_section_id"),
             ("vocabulary", "ix_vocabulary_item_id"),
@@ -1492,7 +1585,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 41);
+        assert_eq!(v, 42);
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
         let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
@@ -1564,7 +1657,7 @@ mod tests {
         let trigger_sql: String = conn
             .query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='chunks_fts_au'", [], |r| r.get(0))
             .unwrap();
-        assert!(trigger_sql.contains("AFTER UPDATE OF content ON chunks"), "{trigger_sql}");
+        assert!(trigger_sql.contains("AFTER UPDATE OF content, ident_tokens ON chunks"), "{trigger_sql}");
 
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         let sid = conn.last_insert_rowid();
@@ -1650,7 +1743,7 @@ mod tests {
 
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 41);
+        assert_eq!(v, 42);
 
         // Leaf chunks backfilled & normalized; summary chunk excluded.
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();

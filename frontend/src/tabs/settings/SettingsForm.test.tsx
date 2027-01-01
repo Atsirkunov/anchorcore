@@ -74,3 +74,48 @@ describe("SettingsForm Answers section (R51.18)", () => {
     expect(container.textContent).not.toContain("Agent mode active");
   });
 });
+
+describe("SettingsForm Advanced polling schedules (R52.4)", () => {
+  it("renders per-connector auto-sync intervals and saves updated values", async () => {
+    vi.spyOn(api, "getSettings").mockResolvedValue(
+      mkSettings({
+        folder_scan_minutes: "60",
+        jira_poll_minutes: "15",
+        linear_poll_minutes: "15",
+        gdrive_poll_minutes: "30",
+        miro_poll_minutes: "60",
+        rest_poll_minutes: "60",
+        github_poll_minutes: "15",
+      }),
+    );
+    const updateSpy = vi.spyOn(api, "updateSettings").mockImplementation(async (patch) => mkSettings(patch));
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(<SettingsForm section="advanced" />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Scheduled auto-sync (minutes)");
+    const linearInput = container.querySelector("#poll-linear_poll_minutes") as HTMLInputElement;
+    expect(linearInput).toBeTruthy();
+    expect(linearInput.value).toBe("15");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(linearInput, "0");
+      linearInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+
+    expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ linear_poll_minutes: "0", gdrive_poll_minutes: "30" }));
+  });
+});

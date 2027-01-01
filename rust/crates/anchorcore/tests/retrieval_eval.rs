@@ -245,9 +245,10 @@ fn insert_chunk(
     embed_text: &str,
 ) -> i64 {
     let embedding = embedder::pack_single(&hash_embed(embed_text));
+    let ident_tokens = retrieval::ident_tokens_for_content(content);
     conn.execute(
-        "INSERT INTO chunks (item_id, entity_id, source_ref, content, embedding, kind, section_id, level, path, created_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, 0, '', datetime('now'))",
-        params![item_id, source_ref, content, embedding, kind, section_id],
+        "INSERT INTO chunks (item_id, entity_id, source_ref, content, ident_tokens, embedding, kind, section_id, level, path, created_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, 0, '', datetime('now'))",
+        params![item_id, source_ref, content, ident_tokens, embedding, kind, section_id],
     )
     .expect("insert chunk");
     conn.last_insert_rowid()
@@ -263,9 +264,10 @@ fn insert_captioned_image(conn: &Connection, source_id: i64, doc: &EvalDoc, capt
     let item_id = conn.last_insert_rowid();
     let path = anchorcore::captions::CAPTION_CRUMB;
     let embedding = embedder::pack_single(&hash_embed(&format!("{path}\n{caption}")));
+    let ident_tokens = retrieval::ident_tokens_for_content(caption);
     conn.execute(
-        "INSERT INTO chunks (item_id, source_ref, content, embedding, kind, section_id, level, path, created_at) VALUES (?1, ?2, ?3, ?4, 'caption', NULL, 0, ?5, datetime('now'))",
-        params![item_id, doc.file, caption, embedding, path],
+        "INSERT INTO chunks (item_id, source_ref, content, ident_tokens, embedding, kind, section_id, level, path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'caption', NULL, 0, ?6, datetime('now'))",
+        params![item_id, doc.file, caption, ident_tokens, embedding, path],
     )
     .expect("insert caption chunk");
 }
@@ -603,4 +605,78 @@ fn r39_2_exact_code_is_keyword_floor_only() {
         assert_eq!(toc_r.0, 0.0, "pair {}: TOC leg must MISS (no code in summaries)", pair.id);
         assert_eq!(fused_r.0, 1.0, "pair {}: fused must HIT via the keyword floor", pair.id);
     }
+}
+
+/// R52.3 regression pin: code + docs identifier recall across camelCase,
+/// PascalCase, snake_case, kebab-case, dotted paths, and acronyms.
+#[test]
+fn r52_3_code_identifier_retrieval_eval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = db::init_db(&dir.path().join("ident_eval.db")).expect("init_db");
+    conn.execute("INSERT INTO sources (name, connector, label) VALUES ('repo', 'folder', 'internal')", [])
+        .expect("source");
+    let sid = conn.last_insert_rowid();
+
+    let fixtures = [
+        (
+            "src/billing/migrate.ts",
+            "export async function billingProviderMigration(cfg: BillingConfig) { return runDualWriteSwitch(cfg); }",
+        ),
+        (
+            "src/auth/jwt.rs",
+            "pub const AUTH_TOKEN_HOURS: u64 = 168;\npub fn validate_auth_token_hours(exp: i64) -> bool { exp > 0 }",
+        ),
+        (
+            "src/http/client.go",
+            "func parseHTTPResponse(resp *http.Response) (*RetryPolicy, error) { return nil, nil }",
+        ),
+        (
+            "docs/adr-auth.md",
+            "We rotate signing keys every 90 days; oauth2Token refresh runs through config.auth.tokenHours.",
+        ),
+    ];
+    let mut item_by_file: HashMap<&str, i64> = HashMap::new();
+    for (file, body) in &fixtures {
+        conn.execute(
+            "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, doc_type, stale, created_at) \
+             VALUES (?1, ?2, ?2, ?3, ?4, '', 'code', 0, datetime('now'))",
+            params![sid, file, body, format!("h-{:016x}", fnv1a64(body))],
+        )
+        .expect("item");
+        let iid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO sections (item_id, parent_id, level, title, path, chunk_range, summary, summary_hash, created_at) VALUES (?1, NULL, 1, ?2, ?2, '', '', '', datetime('now'))",
+            params![iid, file],
+        )
+        .expect("section");
+        let sec = conn.last_insert_rowid();
+        insert_chunk(&conn, iid, sec, "document", file, body, body);
+        item_by_file.insert(file, iid);
+    }
+
+    let queries = [
+        ("billing provider", "src/billing/migrate.ts"),
+        ("billing_provider_migration", "src/billing/migrate.ts"),
+        ("dual write switch", "src/billing/migrate.ts"),
+        ("auth token hours", "src/auth/jwt.rs"),
+        ("authTokenHours", "src/auth/jwt.rs"),
+        ("auth-token-hours", "src/auth/jwt.rs"),
+        ("http response retry policy", "src/http/client.go"),
+        ("parse_http_response", "src/http/client.go"),
+        ("oauth2 token", "docs/adr-auth.md"),
+        ("config.auth.tokenHours", "docs/adr-auth.md"),
+    ];
+    let mut hits_ok = 0usize;
+    for (query, expected_file) in &queries {
+        let qemb = hash_embed(query);
+        let hits = retrieval::orchestrate_fusion(&conn, query, Some(&qemb), None, 3, 1.0, 365.0, 2, true);
+        let expected_iid = item_by_file[expected_file];
+        assert!(
+            hits.iter().any(|h| h.item_id == Some(expected_iid) && h.keyword_matched),
+            "query `{query}` missed expected file `{expected_file}` (got {:?})",
+            hits.iter().map(|h| (&h.source_ref, h.keyword_matched)).collect::<Vec<_>>()
+        );
+        hits_ok += 1;
+    }
+    assert_eq!(hits_ok, queries.len(), "all code-identifier eval queries must pass");
 }

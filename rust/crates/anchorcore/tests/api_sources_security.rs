@@ -167,3 +167,55 @@ async fn sensitive_source_label_downgrade_requires_ui_caller() {
     let updated: Value = allowed.json().await.expect("updated source");
     assert_eq!(updated["label"], "internal");
 }
+
+#[tokio::test]
+async fn r52_github_source_secrets_and_poll_settings_contract() {
+    let srv = TestServer::start().await;
+
+    // Create GitHub source with PAT + per-source poll_minutes override.
+    let created = srv
+        .post(
+            "/sources",
+            &json!({
+                "connector": "github",
+                "name": "Eng GitHub",
+                "label": "sensitive",
+                "config": {
+                    "token": "ghp_super_secret_token",
+                    "repos": "acme/api,acme/docs",
+                    "include": "issues,prs,docs",
+                    "poll_minutes": "10"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let src: Value = created.json().await.expect("github source");
+    let sid = src["id"].as_i64().unwrap();
+
+    // GET /sources masks the PAT and never leaks plaintext.
+    let list: Value = srv.get("/sources").await.json().await.expect("sources list");
+    let raw_list = list.to_string();
+    assert!(!raw_list.contains("ghp_super_secret_token"), "PAT must never leak in GET /sources");
+    let entry = list.as_array().unwrap().iter().find(|s| s["id"] == sid).expect("entry");
+    assert_eq!(entry["config"]["token"], "***set***");
+    assert_eq!(entry["config"]["poll_minutes"], "10");
+
+    // Invalid per-source poll_minutes -> 422.
+    let bad_poll = srv
+        .put(&format!("/sources/{sid}"), &json!({"config": {"poll_minutes": "-5"}}))
+        .await;
+    assert_eq!(bad_poll.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Connector-level polling settings in PUT /settings validate and persist.
+    let bad_setting = srv.put("/settings", &json!({"github_poll_minutes": "99999"})).await;
+    assert_eq!(bad_setting.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ok_setting = srv
+        .put("/settings", &json!({"github_poll_minutes": "0", "linear_poll_minutes": "20"}))
+        .await;
+    assert_eq!(ok_setting.status(), StatusCode::OK);
+    let snap: Value = ok_setting.json().await.expect("settings");
+    assert_eq!(snap["github_poll_minutes"], "0");
+    assert_eq!(snap["linear_poll_minutes"], "20");
+}

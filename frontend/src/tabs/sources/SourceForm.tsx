@@ -250,6 +250,7 @@ export function SourceEditForm({
   const [editName, setEditName] = useState(source.name);
   const [editEnabled, setEditEnabled] = useState(source.enabled);
   const [editLabel, setEditLabel] = useState<string>(source.label);
+  const [editPollMinutes, setEditPollMinutes] = useState(config.poll_minutes ?? "");
   const [editPath, setEditPath] = useState(config.path ?? "");
   const [editPickerOpen, setEditPickerOpen] = useState(false);
   const [editJira, setEditJira] = useState({
@@ -277,6 +278,15 @@ export function SourceEditForm({
     boards: config.boards ?? "",
     team_id: config.team_id ?? "",
   });
+  const [editGithub, setEditGithub] = useState({
+    token: config.token ?? "",
+    repos: config.repos ?? "",
+    orgs: config.orgs ?? "",
+    include: config.include ?? "issues,prs,docs",
+    docs_paths: config.docs_paths ?? "",
+    branch: config.branch ?? "",
+    base_url: config.base_url ?? "",
+  });
   const [editRest, setEditRest] = useState<Record<string, string>>({ ...REST_DEFAULTS, ...config });
   const [error, setError] = useState<string | null>(null);
 
@@ -296,12 +306,20 @@ export function SourceEditForm({
         payload.config = stripPlaceholders({ api_key: editLinear.api_key, team: editLinear.team }) as Record<string, string>;
       } else if (source.connector === "miro") {
         payload.config = stripPlaceholders({ ...editMiro }) as Record<string, string>;
+      } else if (source.connector === "github") {
+        payload.config = stripPlaceholders({ ...editGithub }) as Record<string, string>;
       } else if (source.connector === "rest") {
         payload.config = stripPlaceholders({ ...editRest }) as Record<string, string>;
       } else {
         // strip the "***set***" token placeholder so it never overwrites the
         // stored secret (B36: shared helper with SettingsTab)
         payload.config = stripPlaceholders({ ...editJira }) as Record<string, string>;
+      }
+      if (payload.config) {
+        const trimmedPoll = editPollMinutes.trim();
+        if (trimmedPoll !== "" || config.poll_minutes !== undefined) {
+          payload.config.poll_minutes = trimmedPoll;
+        }
       }
       await api.updateSource(source.id, payload);
       onSaved();
@@ -389,6 +407,21 @@ export function SourceEditForm({
           />
           <input style={commonStyles.input} placeholder="Team key, e.g. ENG or ENG,PM" value={editLinear.team} onChange={(e) => setEditLinear({ ...editLinear, team: e.target.value })} />
         </>
+      ) : source.connector === "github" ? (
+        <>
+          <input
+            style={commonStyles.input}
+            type="password"
+            placeholder={editGithub.token === "***set***" ? "•••••••• (stored; type to replace)" : "GitHub PAT (optional for public repos)"}
+            value={editGithub.token}
+            onChange={(e) => setEditGithub({ ...editGithub, token: e.target.value })}
+          />
+          <input style={commonStyles.input} placeholder="Repositories, e.g. acme/api, acme/docs" value={editGithub.repos} onChange={(e) => setEditGithub({ ...editGithub, repos: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Organizations (optional)" value={editGithub.orgs} onChange={(e) => setEditGithub({ ...editGithub, orgs: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Include: issues,prs,docs,discussions" value={editGithub.include} onChange={(e) => setEditGithub({ ...editGithub, include: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Docs paths (optional)" value={editGithub.docs_paths} onChange={(e) => setEditGithub({ ...editGithub, docs_paths: e.target.value })} />
+          <input style={commonStyles.input} placeholder="GitHub Enterprise API URL (optional)" value={editGithub.base_url} onChange={(e) => setEditGithub({ ...editGithub, base_url: e.target.value })} />
+        </>
       ) : source.connector === "miro" ? (
         <>
           <input
@@ -419,6 +452,19 @@ export function SourceEditForm({
         </>
       )}
       <LabelSelect value={editLabel} onChange={setEditLabel} />
+      <label style={{ display: "grid", gap: 4, fontSize: 12, color: theme.textMuted }}>
+        Auto-sync interval override (minutes; blank uses Settings default, 0 disables)
+        <input
+          style={commonStyles.input}
+          type="number"
+          min={0}
+          max={10080}
+          aria-label="Auto-sync interval override"
+          placeholder="Default from Settings → Advanced (0 = off)"
+          value={editPollMinutes}
+          onChange={(e) => setEditPollMinutes(e.target.value)}
+        />
+      </label>
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: theme.textMuted }}>
         <input type="checkbox" checked={editEnabled} onChange={(e) => setEditEnabled(e.target.checked)} />
         Enabled (syncs and watchers respect this)

@@ -9,7 +9,7 @@ Read this before doing anything. It holds what a fresh session needs so it doesn
 
 ## What this is
 
-Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro, REST) → extract and chunk with provenance → hybrid search and cited Q&A for people and agents. One Axum process serves the React SPA. Stack: **Rust (Axum) + SQLite (FTS5, embedding scan)** · React/Vite · built-in candle embedder (nomic v1.5, one explicit download), Ollama or BYO OpenAI-compatible for embeddings and local-mode answers. Ships as a single binary (`frontend/dist` embedded); `hosting/` is the one-container Team image. Version: `rust/Cargo.toml` (`workspace.package.version`). Repo: `git@github.com:Atsirkunov/anchorcore.git`. System view: `docs/architecture.md`.
+Local-first "company memory": connect sources (folder, GitHub, Jira, Linear, Drive, Miro, REST) → extract and chunk with provenance → hybrid search and cited Q&A for people and agents. One Axum process serves the React SPA. Stack: **Rust (Axum) + SQLite (FTS5, embedding scan)** · React/Vite · built-in candle embedder (nomic v1.5, one explicit download), Ollama or BYO OpenAI-compatible for embeddings and local-mode answers. Ships as a single binary (`frontend/dist` embedded); `hosting/` is the one-container Team image. Version: `rust/Cargo.toml` (`workspace.package.version`). Repo: `git@github.com:Atsirkunov/anchorcore.git`. System view: `docs/architecture.md`.
 
 ## Run / test / release
 
@@ -96,6 +96,7 @@ Local-first "company memory": connect sources (folder, Jira, Linear, Drive, Miro
 - Every chunk-vector write stamps `chunks.embed_fp` (`Embedder::stamp_embed_fp` does it); vectors are compared only within a family (`SHARED_FAMILIES` is an explicit allowlist). The backfill (startup + 15 min) is deliberately ungated; backup-import re-embed stays gated.
 - PDF extraction is adaptive: the repair pass runs only when the split-word detector trips and wins only on strict improvement.
 - The PDF-suspect verdict is stored, not derived (R50.18): `ingested_items.pdf_suspect` (migration 36) is scored by `extract::pdf_suspect_verdict` wherever item text is written (`upsert_doc`, backup import) — a new text writer must set it too; retrieval and `/items` only read the column.
+- Code-identifier FTS tokens (R52.3): `chunks.ident_tokens` (migration 42, 2-column `chunks_fts(content, ident_tokens)`) is derived by `retrieval::ident_tokens_for_content(&content)` at every chunk write (`pipeline.rs`, `captions.rs`, `backup.rs`) — a new chunk writer must set it too so `camelCase`/`PascalCase`/`snake_case` sub-tokens are indexed alongside intact `content`.
 - Job concurrency: `MAX_CONCURRENT=2`, excess queues as `pending`. At most one sync/reclassify per source — explicit POSTs get 409 with the live `job_id`, watcher/scheduler triggers coalesce. Job `total` is set by the run phase, not `finish_job`.
 - Job bodies run through `Pipeline::finish_guarded` (`jobs::guard_job` catches panics → `failed`, slot freed); a new job kind must too. Extractor panics are caught in `extract.rs` → file skipped. Take `PROMOTE_LOCK` via `promote_lock()` (poison-recovering), never `.lock().unwrap()`.
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::classifier::Classifier;
-use crate::connectors::{folder::{FolderConnector, FolderListing, ListedFile}, gdrive::GDriveConnector, jira::JiraConnector, linear::LinearConnector, miro::MiroConnector, rest::RestConnector, IngestionDoc};
+use crate::connectors::{folder::{FolderConnector, FolderListing, ListedFile}, gdrive::GDriveConnector, github::{GitHubConnector, GitHubCursor}, jira::JiraConnector, linear::LinearConnector, miro::MiroConnector, rest::RestConnector, IngestionDoc};
 use crate::embedder::Embedder;
 use crate::secrets::SecretStore;
 use crate::settings::SettingsService;
@@ -210,6 +210,10 @@ async fn fetch_docs(connector_type: &str, config: &serde_json::Value, source_id:
             let mc = MiroConnector::new(config).map_err(|e| e.to_string())?;
             (fetch_miro(&mc, data_dir, source_id).await?, Vec::new())
         }
+        "github" => {
+            let gh = GitHubConnector::new(config).map_err(|e| e.to_string())?;
+            (fetch_github(&gh, data_dir, source_id).await?, Vec::new())
+        }
         _ => (fetch_api_docs(connector_type, config, source_id).await?, Vec::new()),
     };
     Ok((docs, skipped))
@@ -295,6 +299,29 @@ async fn fetch_miro(mc: &MiroConnector, data_dir: &str, source_id: i64) -> Resul
     let cursor = serde_json::json!({"miro": next}).to_string();
     run_db(data_dir, move |conn| {
         conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![cursor, source_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await?;
+    Ok(docs)
+}
+
+/// R52.2a: incremental GitHub fetch (PRs, Issues, Discussions, repo docs/ADRs).
+/// Persists `{"github": {"since": "...", "blobs": {...}}}` in `sources.last_sync_cursor`
+/// so subsequent syncs fetch only updated threads and changed doc blobs.
+async fn fetch_github(gh: &GitHubConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
+    let raw_cursor = run_db(data_dir, move |conn| {
+        let cur: String = conn
+            .query_row("SELECT COALESCE(last_sync_cursor, '') FROM sources WHERE id=?1", [source_id], |r| r.get(0))
+            .unwrap_or_default();
+        Ok::<_, String>(cur)
+    })
+    .await?;
+    let prev = GitHubCursor::from_source_cursor(&raw_cursor);
+    let (docs, next) = gh.fetch(&prev).await.map_err(|e| e.to_string())?;
+    let next_raw = next.to_source_cursor();
+    run_db(data_dir, move |conn| {
+        conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![next_raw, source_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     })
     .await?;
@@ -1552,9 +1579,10 @@ fn summarize_section(conn: &Connection, item_id: i64, base_ref: &str, force: boo
     let e = |e: rusqlite::Error| e.to_string();
     conn.execute("UPDATE sections SET summary=?1, summary_hash=?2 WHERE id=?3", rusqlite::params![summary, new_hash, sec.id]).map_err(e)?;
     conn.execute("DELETE FROM chunks WHERE section_id=?1 AND kind='section_summary'", [sec.id]).map_err(e)?;
+    let ident_tokens = crate::retrieval::ident_tokens_for_content(&summary);
     conn.execute(
-        "INSERT INTO chunks (item_id, section_id, kind, source_ref, content, level, path, line_start, line_end, created_at, uid) VALUES (?1,?2,'section_summary',?3,?4,?5,?6,?7,?8,datetime('now'),?9)",
-        rusqlite::params![item_id, sec.id, src_ref, summary, sec.level, sec.path, sec.line_start, sec.line_end, crate::db::new_uid()],
+        "INSERT INTO chunks (item_id, section_id, kind, source_ref, content, ident_tokens, level, path, line_start, line_end, created_at, uid) VALUES (?1,?2,'section_summary',?3,?4,?5,?6,?7,?8,?9,datetime('now'),?10)",
+        rusqlite::params![item_id, sec.id, src_ref, summary, ident_tokens, sec.level, sec.path, sec.line_start, sec.line_end, crate::db::new_uid()],
     )
     .map_err(e)?;
     Ok(())
@@ -1579,9 +1607,10 @@ fn write_doc_summary(conn: &Connection, item_id: i64, base_ref: &str, force: boo
         return Ok(());
     }
     conn.execute("DELETE FROM chunks WHERE item_id=?1 AND kind='doc_summary'", [item_id]).map_err(e)?;
+    let ident_tokens = crate::retrieval::ident_tokens_for_content(&doc_summary);
     conn.execute(
-        "INSERT INTO chunks (item_id, kind, source_ref, content, level, path, line_start, line_end, created_at, uid) VALUES (?1,'doc_summary',?2,?3,0,'',1,?4,datetime('now'),?5)",
-        rusqlite::params![item_id, format!("{} summary", base_ref), doc_summary, full_text.split('\n').count().max(1) as i64, crate::db::new_uid()],
+        "INSERT INTO chunks (item_id, kind, source_ref, content, ident_tokens, level, path, line_start, line_end, created_at, uid) VALUES (?1,'doc_summary',?2,?3,?4,0,'',1,?5,datetime('now'),?6)",
+        rusqlite::params![item_id, format!("{} summary", base_ref), doc_summary, ident_tokens, full_text.split('\n').count().max(1) as i64, crate::db::new_uid()],
     )
     .map_err(e)?;
     Ok(())
@@ -1746,7 +1775,8 @@ async fn store_batch(ctx: &ClassifyCtx, items: Vec<crate::classifier::Classified
             conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning, confidence, author, source_ref, window_text, window_index, status, owner, record_id, record_status, due, done, supersedes, superseded_by, created_at, updated_at, uid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'unverified',?10,?11,?12,?13,?14,?15,?16,datetime('now'),datetime('now'),?17)", rusqlite::params![item_id, it.kind, it.summary, it.reasoning, it.confidence, it.author, it.source_ref, it.window_text, it.window_index, it.owner, r.record_id, r.record_status, r.due, r.done, r.supersedes, r.superseded_by, crate::db::new_uid()]).unwrap();
             let eid = conn.last_insert_rowid();
             for chunk_content in crate::chunking::chunk_text(&it.summary) {
-                conn.execute("INSERT INTO chunks (entity_id, kind, source_ref, content, created_at, uid) VALUES (?1,'entity',?2,?3,datetime('now'),?4)", rusqlite::params![eid, it.source_ref, chunk_content, crate::db::new_uid()]).map_err(|e| e.to_string())?;
+                let ident_tokens = crate::retrieval::ident_tokens_for_content(&chunk_content);
+                conn.execute("INSERT INTO chunks (entity_id, kind, source_ref, content, ident_tokens, created_at, uid) VALUES (?1,'entity',?2,?3,?4,datetime('now'),?5)", rusqlite::params![eid, it.source_ref, chunk_content, ident_tokens, crate::db::new_uid()]).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -2030,9 +2060,10 @@ fn insert_doc_chunks(
             Some((blob, fp)) => (Some(blob), fp.as_deref()),
             None => (None, None),
         };
+        let ident_tokens = crate::retrieval::ident_tokens_for_content(&cm.content);
         conn.execute(
-            "INSERT INTO chunks (item_id, kind, source_ref, content, section_id, level, path, line_start, line_end, embedding, embed_fp, created_at, uid) VALUES (?1,'document',?2,?3,?4,?5,?6,?7,?8,?9,?10,datetime('now'),?11)",
-            rusqlite::params![item_id, r, cm.content, sec_db, cm.level, cm.path, cm.line_start, cm.line_end, embedding, embed_fp, crate::db::new_uid()],
+            "INSERT INTO chunks (item_id, kind, source_ref, content, ident_tokens, section_id, level, path, line_start, line_end, embedding, embed_fp, created_at, uid) VALUES (?1,'document',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,datetime('now'),?12)",
+            rusqlite::params![item_id, r, cm.content, ident_tokens, sec_db, cm.level, cm.path, cm.line_start, cm.line_end, embedding, embed_fp, crate::db::new_uid()],
         )
         .map_err(|e| e.to_string())?;
     }

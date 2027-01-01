@@ -146,4 +146,14 @@ describe("SourceRow configSummary (R51.6)", () => {
     expect(empty.textContent).toContain("Miro source");
     expect(empty.textContent).not.toContain("Jira source");
   });
+
+  it("formats github sources with repos and orgs (R52.2a)", async () => {
+    vi.spyOn(api, "listItems").mockResolvedValue({ items: [], total: 12 });
+    const withRepos = await renderRow(mkSource({ connector: "github", name: "Eng GitHub" }), [], {
+      repos: "acme/api,acme/docs",
+      orgs: "acme",
+    });
+    expect(withRepos.textContent).toContain("GitHub: acme/api,acme/docs · org: acme");
+    expect(withRepos.textContent).not.toContain("Jira source");
+  });
 });

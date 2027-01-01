@@ -1733,6 +1733,7 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     }
     let source_ref = str_field(rec, "source_ref");
     let content = str_field(rec, "content");
+    let ident_tokens = crate::retrieval::ident_tokens_for_content(&content);
     let level = i64_field(rec, "level").unwrap_or(0);
     let path = str_field(rec, "path");
     let line_start = i64_field(rec, "line_start").unwrap_or(0);
@@ -1743,9 +1744,9 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     if action == Action::Insert {
         ctx.conn
             .execute(
-                "INSERT INTO chunks (item_id, entity_id, section_id, kind, source_ref, content, level, path, line_start, line_end, embedding, uid, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))",
-                rusqlite::params![item_id, entity_id, section_id, kind, source_ref, content, level, path, line_start, line_end, embedding, uid],
+                "INSERT INTO chunks (item_id, entity_id, section_id, kind, source_ref, content, ident_tokens, level, path, line_start, line_end, embedding, uid, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, datetime('now'))",
+                rusqlite::params![item_id, entity_id, section_id, kind, source_ref, content, ident_tokens, level, path, line_start, line_end, embedding, uid],
             )
             .map_err(|e| e.to_string())?;
         let id = ctx.conn.last_insert_rowid();
@@ -1761,8 +1762,8 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let id = existing.unwrap();
     ctx.conn
         .execute(
-            "UPDATE chunks SET item_id=?2, entity_id=?3, section_id=?4, kind=?5, source_ref=?6, content=?7, level=?8, path=?9, line_start=?10, line_end=?11 WHERE id=?1",
-            rusqlite::params![id, item_id, entity_id, section_id, kind, source_ref, content, level, path, line_start, line_end],
+            "UPDATE chunks SET item_id=?2, entity_id=?3, section_id=?4, kind=?5, source_ref=?6, content=?7, ident_tokens=?8, level=?9, path=?10, line_start=?11, line_end=?12 WHERE id=?1",
+            rusqlite::params![id, item_id, entity_id, section_id, kind, source_ref, content, ident_tokens, level, path, line_start, line_end],
         )
         .map_err(|e| e.to_string())?;
     if let Some(blob) = embedding {

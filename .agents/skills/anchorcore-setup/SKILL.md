@@ -201,11 +201,14 @@ environment"). If the user is not comfortable sharing, use a local model.
 | Connector | `config` fields |
 |---|---|
 | `folder` | `path` (absolute). A watcher auto-syncs edits. |
+| `github` | `repos` (`owner/repo`, comma-separated) and/or `orgs`, optional `token` (PAT/fine-grained token in SecretStore; required for private repos & Discussions), optional `include` (`issues,prs,docs,discussions`, default `issues,prs,docs`), optional `docs_paths`, `branch`, `base_url` (default `https://api.github.com`). |
 | `jira` | `base_url`, `email`, `token`, `project` (keys, comma-separated). List accessible projects with `POST /sources/jira/projects {"base_url","email","token"}` (or pass `source_id` + `token: "***set***"` for a saved source) → `[{key, name}]`. |
 | `linear` | `api_key`, `team` (`ENG` or `ENG,PM`) |
 | `gdrive` | `folder_id`, `token` (OAuth bearer) |
 | `miro` | `token` (access token), `boards` (board IDs, comma-separated or JSON array) and/or `team_id` (all boards of the team), optional `base_url` (default `https://api.miro.com`). |
 | `rest` | `base_url`, `list_path`, `method` (`GET`/`POST`), `auth_mode` (`none`/`bearer`/`basic`/`header`) plus `token` / `email`+`password` / `header_name`+`api_key`; `items_path`; `map_id`, `map_title`, `map_text` (comma-separated pointers), `map_author`, `map_updated`; pagination `page_mode` (`none`/`token`/`page`/`offset`) + params; `since_param`; `ref_prefix` |
+
+Any connector also accepts an optional `poll_minutes` override in `config` (`0` disables auto-sync for that source; blank inherits the connector default in Settings → Advanced `*_poll_minutes` / `folder_scan_minutes`).
 
 For `rest`, always preview first:
 `POST /sources/rest/preview {"config":{…}}` fetches one page and shows the

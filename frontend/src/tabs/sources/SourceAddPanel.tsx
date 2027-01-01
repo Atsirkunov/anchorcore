@@ -9,6 +9,7 @@ import { REST_DEFAULTS } from "./restDefaults";
 
 const CONNECTORS = [
   { value: "folder", label: "Folder on this computer", section: "Folder" },
+  { value: "github", label: "GitHub", section: "GitHub" },
   { value: "jira", label: "Jira", section: "Jira" },
   { value: "linear", label: "Linear", section: "Linear" },
   { value: "miro", label: "Miro", section: "Miro" },
@@ -107,6 +108,15 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
   const [gdrive, setGdrive] = useState({ folder_id: "", token: "" });
   const [linear, setLinear] = useState({ api_key: "", team: "" });
   const [miro, setMiro] = useState({ token: "", boards: "", team_id: "" });
+  const [github, setGithub] = useState({
+    token: "",
+    repos: "",
+    orgs: "",
+    include: "issues,prs,docs",
+    docs_paths: "",
+    branch: "",
+    base_url: "",
+  });
   const [rest, setRest] = useState<Record<string, string>>({ ...REST_DEFAULTS });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -126,9 +136,11 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
               ? { api_key: linear.api_key, team: linear.team }
               : connector === "miro"
                 ? { token: miro.token, boards: miro.boards, team_id: miro.team_id }
-                : connector === "rest"
-                  ? { ...rest }
-                  : { base_url: jira.base_url, email: jira.email, token: jira.token, project: jira.project };
+                : connector === "github"
+                  ? { ...github }
+                  : connector === "rest"
+                    ? { ...rest }
+                    : { base_url: jira.base_url, email: jira.email, token: jira.token, project: jira.project };
       // Creating never syncs on its own (sources.rs inserts the row only),
       // so the button starts the first sync itself; the jobs poll shows it.
       const created = await api.createSource({ connector, name, config, label });
@@ -202,6 +214,41 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
             <input style={commonStyles.input} type="password" placeholder="Linear API key (lin_api_...)" value={linear.api_key} onChange={(e) => setLinear({ ...linear, api_key: e.target.value })} />
             <input style={commonStyles.input} placeholder="Team key, e.g. ENG or ENG,PM" value={linear.team} onChange={(e) => setLinear({ ...linear, team: e.target.value })} />
             <div style={{ fontSize: 12, color: theme.textDim }}>Find API key at linear.app/settings/api · Team key is the 2–3 letter prefix (e.g. ENG). Token stored in OS keychain.</div>
+          </div>
+        ) : connector === "github" ? (
+          <div style={{ display: "grid", gap: 8 }}>
+            <input style={commonStyles.input} type="password" placeholder="GitHub PAT (optional for public repos; stored in keychain)" value={github.token} onChange={(e) => setGithub({ ...github, token: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Repositories, e.g. acme/api, acme/docs" value={github.repos} onChange={(e) => setGithub({ ...github, repos: e.target.value })} />
+            <input style={commonStyles.input} placeholder="or Organizations, e.g. acme (optional)" value={github.orgs} onChange={(e) => setGithub({ ...github, orgs: e.target.value })} />
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, fontSize: 13 }}>
+              {(
+                [
+                  ["issues", "Issues"],
+                  ["prs", "Pull requests"],
+                  ["docs", "Repo docs & ADRs"],
+                  ["discussions", "Discussions"],
+                ] as const
+              ).map(([key, labelText]) => {
+                const active = github.include.split(",").map((s) => s.trim()).filter(Boolean);
+                const checked = active.includes(key);
+                return (
+                  <label key={key} style={{ display: "flex", gap: 4, alignItems: "center", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => {
+                        const next = checked ? active.filter((k) => k !== key) : [...active, key];
+                        setGithub({ ...github, include: next.join(",") });
+                      }}
+                    />
+                    {labelText}
+                  </label>
+                );
+              })}
+            </div>
+            <input style={commonStyles.input} placeholder="Docs paths (optional, default: README, docs/, adr/, rfcs/)" value={github.docs_paths} onChange={(e) => setGithub({ ...github, docs_paths: e.target.value })} />
+            <input style={commonStyles.input} placeholder="GitHub Enterprise API URL (optional, default api.github.com)" value={github.base_url} onChange={(e) => setGithub({ ...github, base_url: e.target.value })} />
+            <div style={{ fontSize: 12, color: theme.textDim }}>Syncs issues, PRs + review comments, Discussions, and repo docs/ADRs incrementally with clickable GitHub citations.</div>
           </div>
         ) : connector === "miro" ? (
           <div style={{ display: "grid", gap: 8 }}>

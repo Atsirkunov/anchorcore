@@ -194,3 +194,52 @@ describe("Google Drive edit form: OAuth refresh fields (R43.14)", () => {
     });
   });
 });
+
+describe("GitHub edit form & per-source poll override (R52.2a + R52.4)", () => {
+  it("strips masked GitHub PAT placeholder and sends poll_minutes override", async () => {
+    const GH: Source = {
+      id: 33,
+      connector: "github",
+      name: "Core Repo",
+      enabled: true,
+      label: "internal",
+      last_synced_at: null,
+      last_error: null,
+      error_count: 0,
+      created_at: "2027-01-02T00:00:00+00:00",
+    };
+    const fetchMock = stubFetch(json(GH));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <SourceEditForm
+          source={GH}
+          config={{ token: "***set***", repos: "acme/api", include: "issues,prs,docs" }}
+          onSaved={() => {}}
+          onCancel={() => {}}
+        />,
+      );
+    });
+    const pollInput = container.querySelector('input[aria-label="Auto-sync interval override"]') as HTMLInputElement;
+    expect(pollInput).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(pollInput, "10");
+      pollInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    const call = fetchMock.mock.calls.find((c) => c[0] === "/sources/33") as unknown as [string, RequestInit] | undefined;
+    expect(call).toBeTruthy();
+    const body = JSON.parse(call![1].body as string) as { config: Record<string, string> };
+    expect(body.config.repos).toBe("acme/api");
+    expect(body.config.poll_minutes).toBe("10");
+    expect(body.config.token).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain("***set***");
+  });
+});

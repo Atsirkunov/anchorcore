@@ -2,6 +2,8 @@
 //! Port of `backend/app/scheduler.py`.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +20,19 @@ pub fn global() -> Option<Arc<Scheduler>> {
     GLOBAL_SCHEDULER.get().cloned()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSchedule {
     pub source_id: i64,
     pub connector: String,
     pub poll_minutes: i64,
+}
+
+struct ActivePoll {
+    handle: tokio::task::JoinHandle<()>,
+    connector: String,
+    poll_minutes: i64,
+    #[cfg(test)]
+    generation: u64,
 }
 
 /// R28.2: embedding backfill — port of Python `scheduler.py:_backfill_loop`
@@ -38,7 +48,9 @@ const BACKFILL_RETRIES: u32 = 5;
 
 pub struct Scheduler {
     jobs: Arc<JobManager>,
-    handles: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
+    handles: Mutex<HashMap<i64, ActivePoll>>,
+    #[cfg(test)]
+    next_gen: AtomicU64,
     data_dir: String,
     settings: Arc<crate::settings::SettingsService>,
     // R11.1: keep AppState pieces to actually run Pipeline (was dead code — only created jobs)
@@ -47,7 +59,15 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(jobs: Arc<JobManager>, data_dir: String, settings: Arc<crate::settings::SettingsService>, embedder: Arc<crate::embedder::Embedder>) -> Arc<Self> {
-        Arc::new(Self { jobs, handles: Mutex::new(HashMap::new()), data_dir, settings, embedder })
+        Arc::new(Self {
+            jobs,
+            handles: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            next_gen: AtomicU64::new(1),
+            data_dir,
+            settings,
+            embedder,
+        })
     }
     // legacy new for tests (uses temp dir + empty settings + dummy embedder)
     pub fn new_for_test(jobs: Arc<JobManager>) -> Arc<Self> {
@@ -55,56 +75,173 @@ impl Scheduler {
         let store = crate::secrets::SecretStore::new(std::path::PathBuf::from(&dir).join("secrets.enc"));
         let settings = Arc::new(crate::settings::SettingsService::new(store));
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
-        Arc::new(Self { jobs, handles: Mutex::new(HashMap::new()), data_dir: dir, settings, embedder })
+        Arc::new(Self {
+            jobs,
+            handles: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            next_gen: AtomicU64::new(1),
+            data_dir: dir,
+            settings,
+            embedder,
+        })
     }
     pub fn new_with_state(state: crate::health::AppState) -> Arc<Self> {
         Arc::new(Self {
             jobs: state.jobs.clone(),
             handles: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            next_gen: AtomicU64::new(1),
             data_dir: state.data_dir.clone(),
             settings: state.settings.clone(),
             embedder: state.embedder.clone(),
         })
     }
 
-    /// Load all enabled sources and (re)spawn poll tasks. Call on startup and on CRUD.
+    /// Resolve the default poll interval (minutes) for a connector from Settings.
+    /// Returns 0 for unknown connectors or when explicitly disabled (`0`).
+    pub fn poll_minutes_for_connector(&self, connector: &str, settings: &crate::settings::SettingsService) -> i64 {
+        let Some((_, key, default)) = crate::settings::POLL_SETTING_KEYS
+            .iter()
+            .find(|(c, _, _)| *c == connector)
+        else {
+            return 0;
+        };
+        settings
+            .get(key, None)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|n| n.clamp(0, crate::settings::MAX_POLL_MINUTES))
+            .unwrap_or(*default)
+    }
+
+    /// Effective poll interval for one source: optional per-source `config.poll_minutes`
+    /// override takes precedence over the connector-level Settings default.
+    pub fn effective_poll_minutes(&self, connector: &str, config_json: &str) -> i64 {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(config_json) {
+            let override_raw = match val.get("poll_minutes") {
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(raw) = override_raw {
+                if let Ok(Some(mins)) = crate::settings::validate_poll_minutes_str(&raw, "poll_minutes") {
+                    return mins;
+                }
+            }
+        }
+        self.poll_minutes_for_connector(connector, &self.settings)
+    }
+
+    fn desired_schedules(&self, conn: &rusqlite::Connection) -> Option<HashMap<i64, (String, i64)>> {
+        let mut stmt = conn.prepare("SELECT id, connector, COALESCE(config, '{}') FROM sources WHERE enabled = 1").ok()?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        let mut desired = HashMap::new();
+        for (id, connector, config_json) in rows {
+            let minutes = self.effective_poll_minutes(&connector, &config_json);
+            if minutes > 0 {
+                desired.insert(id, (connector, minutes));
+            }
+        }
+        Some(desired)
+    }
+
+    /// Reconcile all enabled sources against active poll tasks. Only sources
+    /// that were added, removed, disabled, or changed connector/interval are
+    /// aborted or respawned; untouched sources keep their live timer running.
     pub fn reload_sources(&self, conn: &rusqlite::Connection) {
         tracing::info!("scheduler reload_sources called");
-        // Cancel old tasks
-        let mut h = self.handles.lock().unwrap();
-        for (_, handle) in h.drain() {
-            handle.abort();
-        }
-        // Read enabled sources
-        let (jira_poll, folder_poll) = self.poll_intervals_minutes(&self.settings);
-        let mut stmt = match conn.prepare("SELECT id, connector, enabled FROM sources WHERE enabled = 1") {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let rows: Vec<(i64, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(|r| r.ok()).collect();
-        drop(h);
-        for (id, connector, _enabled) in rows {
-            let minutes = match connector.as_str() {
-                "jira" => jira_poll,
-                "folder" => folder_poll,
-                _ => continue,
-            };
-            if minutes <= 0 {
-                continue;
+        let Some(desired) = self.desired_schedules(conn) else { return };
+        let mut to_spawn: Vec<SourceSchedule> = Vec::new();
+        {
+            let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let stale_ids: Vec<i64> = h
+                .iter()
+                .filter_map(|(&id, active)| match desired.get(&id) {
+                    Some((conn_kind, mins)) if active.connector == *conn_kind && active.poll_minutes == *mins => None,
+                    _ => Some(id),
+                })
+                .collect();
+            for id in stale_ids {
+                if let Some(old) = h.remove(&id) {
+                    old.handle.abort();
+                }
             }
-            let schedule = SourceSchedule {
-                source_id: id,
-                connector,
-                poll_minutes: minutes,
-            };
+            for (id, (connector, poll_minutes)) in desired {
+                if !h.contains_key(&id) {
+                    to_spawn.push(SourceSchedule { source_id: id, connector, poll_minutes });
+                }
+            }
+        }
+        for schedule in to_spawn {
             self.spawn_for_source(schedule);
         }
     }
 
+    /// R52.4: reload only one mutated source without touching sibling pollers.
+    pub fn reload_source(&self, conn: &rusqlite::Connection, source_id: i64) {
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT connector, COALESCE(config, '{}'), enabled FROM sources WHERE id = ?1",
+                [source_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let next = row.and_then(|(connector, cfg, enabled)| {
+            if enabled == 0 {
+                return None;
+            }
+            let minutes = self.effective_poll_minutes(&connector, &cfg);
+            if minutes > 0 { Some((connector, minutes)) } else { None }
+        });
+        let unchanged = {
+            let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            match (&next, h.get(&source_id)) {
+                (Some((c, m)), Some(active)) if active.connector == *c && active.poll_minutes == *m => true,
+                _ => {
+                    if let Some(old) = h.remove(&source_id) {
+                        old.handle.abort();
+                    }
+                    false
+                }
+            }
+        };
+        if !unchanged {
+            if let Some((connector, poll_minutes)) = next {
+                self.spawn_for_source(SourceSchedule { source_id, connector, poll_minutes });
+            }
+        }
+    }
+
+    /// R52.4: stop and remove the poller for one deleted source only.
+    pub fn remove_source(&self, source_id: i64) {
+        if let Some(old) = self.handles.lock().unwrap_or_else(|e| e.into_inner()).remove(&source_id) {
+            old.handle.abort();
+        }
+    }
+
+    /// Snapshot of currently active source schedules (sorted by `source_id`).
+    pub fn active_schedules(&self) -> Vec<SourceSchedule> {
+        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<SourceSchedule> = h
+            .iter()
+            .map(|(&source_id, a)| SourceSchedule {
+                source_id,
+                connector: a.connector.clone(),
+                poll_minutes: a.poll_minutes,
+            })
+            .collect();
+        out.sort_by_key(|s| s.source_id);
+        out
+    }
+
     pub fn poll_intervals_minutes(&self, settings: &crate::settings::SettingsService) -> (i64, i64) {
-        let jira: i64 = settings.get("jira_poll_minutes", None).and_then(|v| v.parse().ok()).unwrap_or(15);
-        let folder: i64 = settings.get("folder_scan_minutes", None).and_then(|v| v.parse().ok()).unwrap_or(60);
-        (jira, folder)
+        (
+            self.poll_minutes_for_connector("jira", settings),
+            self.poll_minutes_for_connector("folder", settings),
+        )
     }
 
     /// Spawn a periodic job creator for one source (used by reload). R11.1: actually creates sync jobs AND runs Pipeline (was stranded running).
@@ -117,13 +254,15 @@ impl Scheduler {
         let settings = self.settings.clone();
         let embedder = self.embedder.clone();
         let sid = source.source_id;
+        let connector_log = source.connector.clone();
+        let poll_minutes = source.poll_minutes;
         let handle = tokio::spawn(async move {
-            let secs = if source.poll_minutes <= 0 { 60 } else { source.poll_minutes as u64 * 60 };
+            let secs = (poll_minutes as u64).saturating_mul(60).max(60);
             let mut interval = tokio::time::interval(Duration::from_secs(secs));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                tracing::info!("scheduler tick source {} ({})", sid, source.connector);
+                tracing::info!("scheduler tick source {} ({})", sid, connector_log);
                 let db_path = crate::db::resolve_db_path(&data_dir);
                 let conn = match crate::db::init_db(&db_path) {
                     Ok(c) => c,
@@ -150,7 +289,21 @@ impl Scheduler {
                 }));
             }
         });
-        self.handles.lock().unwrap().insert(source.source_id, handle);
+        #[cfg(test)]
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.insert(
+            source.source_id,
+            ActivePoll {
+                handle,
+                connector: source.connector,
+                poll_minutes,
+                #[cfg(test)]
+                generation,
+            },
+        ) {
+            old.handle.abort();
+        }
     }
 
     /// Spawn the backfill task: one run at startup, then every 15 minutes.
@@ -671,5 +824,95 @@ mod tests {
         let (jira, folder) = sched.poll_intervals_minutes(&svc_arc);
         assert_eq!(jira, 15);
         assert_eq!(folder, 60);
+    }
+
+    #[tokio::test]
+    async fn r52_4_wires_all_connectors_and_respects_zero_disable() {
+        let dir = tempdir().unwrap();
+        let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy());
+        let conn = crate::db::init_db(&db_path).unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
+        svc.set_data_dir(dir.path());
+        let embedder = std::sync::Arc::new(crate::embedder::Embedder::new(svc.clone()));
+        let sched = Scheduler::new(JobManager::new(), dir.path().to_string_lossy().to_string(), svc.clone(), embedder);
+
+        for (name, kind) in [
+            ("f", "folder"),
+            ("j", "jira"),
+            ("l", "linear"),
+            ("g", "gdrive"),
+            ("m", "miro"),
+            ("r", "rest"),
+            ("gh", "github"),
+        ] {
+            conn.execute("INSERT INTO sources (name, connector, enabled) VALUES (?1, ?2, 1)", [name, kind]).unwrap();
+        }
+        sched.reload_sources(&conn);
+        let active = sched.active_schedules();
+        assert_eq!(active.len(), 7, "all 7 connectors must be scheduled: {active:?}");
+        let by_conn: HashMap<String, i64> = active.iter().map(|s| (s.connector.clone(), s.poll_minutes)).collect();
+        assert_eq!(by_conn["folder"], 60);
+        assert_eq!(by_conn["jira"], 15);
+        assert_eq!(by_conn["linear"], 15);
+        assert_eq!(by_conn["gdrive"], 30);
+        assert_eq!(by_conn["miro"], 60);
+        assert_eq!(by_conn["rest"], 60);
+        assert_eq!(by_conn["github"], 15);
+
+        // Disable linear via Settings (0) and bump gdrive to 10m; untouched connectors keep their task generation.
+        let gen_jira_before = sched.handles.lock().unwrap().values().find(|a| a.connector == "jira").unwrap().generation;
+        svc.set("linear_poll_minutes", "0", &conn).unwrap();
+        svc.set("gdrive_poll_minutes", "10", &conn).unwrap();
+        sched.reload_sources(&conn);
+
+        let active2 = sched.active_schedules();
+        assert_eq!(active2.len(), 6);
+        assert!(!active2.iter().any(|s| s.connector == "linear"), "linear must stop when set to 0");
+        assert_eq!(active2.iter().find(|s| s.connector == "gdrive").unwrap().poll_minutes, 10);
+        let gen_jira_after = sched.handles.lock().unwrap().values().find(|a| a.connector == "jira").unwrap().generation;
+        assert_eq!(gen_jira_before, gen_jira_after, "untouched jira poller must not be restarted");
+    }
+
+    #[tokio::test]
+    async fn r52_4_reload_source_is_surgical_and_honors_per_source_override() {
+        let dir = tempdir().unwrap();
+        let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy());
+        let conn = crate::db::init_db(&db_path).unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
+        let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
+        svc.set_data_dir(dir.path());
+        let embedder = std::sync::Arc::new(crate::embedder::Embedder::new(svc.clone()));
+        let sched = Scheduler::new(JobManager::new(), dir.path().to_string_lossy().to_string(), svc.clone(), embedder);
+
+        conn.execute("INSERT INTO sources (name, connector, config, enabled) VALUES ('a', 'linear', '{}', 1)", []).unwrap();
+        let id_a = conn.last_insert_rowid();
+        conn.execute("INSERT INTO sources (name, connector, config, enabled) VALUES ('b', 'linear', '{\"poll_minutes\":\"5\"}', 1)", []).unwrap();
+        let id_b = conn.last_insert_rowid();
+
+        sched.reload_source(&conn, id_a);
+        sched.reload_source(&conn, id_b);
+        let gen_a = sched.handles.lock().unwrap().get(&id_a).unwrap().generation;
+        let gen_b = sched.handles.lock().unwrap().get(&id_b).unwrap().generation;
+        assert_eq!(sched.active_schedules(), vec![
+            SourceSchedule { source_id: id_a, connector: "linear".into(), poll_minutes: 15 },
+            SourceSchedule { source_id: id_b, connector: "linear".into(), poll_minutes: 5 },
+        ]);
+
+        // Disable source B via per-source override `poll_minutes = "0"` — A's task stays untouched.
+        conn.execute("UPDATE sources SET config = '{\"poll_minutes\":\"0\"}' WHERE id = ?1", [id_b]).unwrap();
+        sched.reload_source(&conn, id_b);
+        assert_eq!(sched.handles.lock().unwrap().get(&id_a).unwrap().generation, gen_a, "sibling A must stay untouched");
+        assert!(!sched.handles.lock().unwrap().contains_key(&id_b), "source B override 0 must disable polling");
+
+        // Re-enable source B at 25m, then remove it.
+        conn.execute("UPDATE sources SET config = '{\"poll_minutes\":\"25\"}' WHERE id = ?1", [id_b]).unwrap();
+        sched.reload_source(&conn, id_b);
+        assert_ne!(sched.handles.lock().unwrap().get(&id_b).unwrap().generation, gen_b);
+        assert_eq!(sched.handles.lock().unwrap().get(&id_b).unwrap().poll_minutes, 25);
+
+        sched.remove_source(id_b);
+        assert_eq!(sched.active_schedules().len(), 1);
+        assert_eq!(sched.handles.lock().unwrap().get(&id_a).unwrap().generation, gen_a);
     }
 }

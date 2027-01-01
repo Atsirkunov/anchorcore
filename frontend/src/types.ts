@@ -13,6 +13,13 @@ export type AppSettings = {
   update_check_enabled?: string; // "1" on, "0"/"" off (startup update check)
   llm_mode?: LlmMode; // R45.2: who writes answers (default "local")
   embed_provider?: EmbedProvider; // R45.4: which engine embeds (default "auto")
+  folder_scan_minutes?: string; // R52.4: periodic folder catch-up scan (0 = off)
+  jira_poll_minutes?: string;
+  linear_poll_minutes?: string;
+  gdrive_poll_minutes?: string;
+  miro_poll_minutes?: string;
+  rest_poll_minutes?: string;
+  github_poll_minutes?: string;
 };
 
 /** R35.6: one Sensitive-sharing destination (`GET /settings/sensitive-sharing`). */
