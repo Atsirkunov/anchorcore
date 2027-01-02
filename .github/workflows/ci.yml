@@ -89,7 +89,7 @@ jobs:
       - name: Lizard complexity gate (R53.5 / R50.17, baseline <= 5 at CCN > 15)
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --no-cache-dir lizard
+          python3 -m pip install --quiet --no-cache-dir "lizard==1.24.0"
           LIZARD_OUT="$(lizard -l rust -w rust/crates/anchorcore/src -C 15 || true)"
           WARN_COUNT="$(printf '%s\n' "$LIZARD_OUT" | grep -c 'warning:' || true)"
           if [ "$WARN_COUNT" -gt 5 ]; then
