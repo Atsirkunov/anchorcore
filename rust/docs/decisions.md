@@ -4,6 +4,15 @@ ADR log. Append newest first.
 
 ---
 
+## 2027-01-02 — Owner (`R53.2` / `R50.36`): rename `llm_mode = "local"` to `"model"` (keep `"local"` as alias)
+
+* **Decision:** canonical `llm_mode` values become `"model"` (default) and `"agent"`. `"local"` remains accepted as a backwards-compatible alias on `PUT /settings`, `ANCHOR_LLM_MODE`, and existing DB/backup rows, and canonicalizes to `"model"` on write and read (`GET /settings`, `GET /system/status`, `GET /system/report`). Settings → Answers displays *"An answer model (local Ollama or OpenAI-compatible API)"* alongside the live effective provider (`Local Ollama (<model>)` vs `Cloud (<base_url> · <model>)`), and Settings → Status & logs renders the effective provider clearly (or *"agent mode · your AI agent writes answers"* in agent mode).
+* **Context:** `llm_mode = "local"` covered both local Ollama and BYO cloud OpenAI-compatible endpoints (e.g. `api.openai.com` + `gpt-4o-mini`), so calling it `"local"` misled security-conscious users into thinking cloud calls were local.
+* **Alternatives considered:** *breaking rename dropping `"local"`* — rejected: existing DBs, backups, scripts, and `ANCHOR_LLM_MODE=local` env vars would break; *copy-only without renaming the canonical API value* — rejected: `/system/status`, skills, and docs would still expose the misleading `"local"` token.
+* **Consequences:** zero DB migration needed; old clients and backups keep working seamlessly; `R45.2`'s two-mode architecture is preserved.
+
+---
+
 ## 2026-11-02 — Owner (UX proposal ⚑5): dark mode is a cool black with a desaturated oxblood
 
 * **Decision:** dark tokens move from warm black to neutral/slightly cool: `--ac-bg` `#17171A`, `--ac-bg-card` `#1F1F23` (elevated and hover follow the same hue), dark `--ac-cite` `#CC8A80`. Measured contrast of `#CC8A80`: 5.88:1 on `#1F1F23`, 6.40:1 on `#17171A` (WCAG AA 4.5:1). App `theme.css` and `website/src/style.css` change in the same commit (design-system rule 5).

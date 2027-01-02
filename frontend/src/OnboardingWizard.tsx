@@ -18,7 +18,7 @@ import { stepLabel, stepsFor, type StepId } from "./wizard/wizardText";
  */
 export function OnboardingWizard({ onClose }: { onClose: () => void }) {
   const [state, setState] = useState<OnboardingState | null>(null);
-  const [mode, setModeState] = useState<LlmMode>("local");
+  const [mode, setModeState] = useState<LlmMode>("model");
   const [embedModel, setEmbedModel] = useState("nomic-embed-text");
   const [step, setStep] = useState<StepId>("setup");
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +47,7 @@ export function OnboardingWizard({ onClose }: { onClose: () => void }) {
     api
       .getSettings()
       .then((s) => {
-        setModeState(s.llm_mode === "agent" ? "agent" : "local");
+        setModeState(s.llm_mode === "agent" ? "agent" : "model");
         if (s.embed_model) setEmbedModel(s.embed_model);
       })
       .catch(() => {});
@@ -128,7 +128,7 @@ export function OnboardingWizard({ onClose }: { onClose: () => void }) {
               Skip for now
             </button>
           )}
-          {step === "answers" || (step === "agent" && mode === "local") ? (
+          {step === "answers" || (step === "agent" && mode === "model") ? (
             <button style={{ ...styles.button, ...styles.ghost }} onClick={next}>
               {last ? "Skip and open AnchorCore" : "Skip"}
             </button>

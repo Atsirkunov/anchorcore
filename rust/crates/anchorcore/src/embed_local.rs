@@ -46,7 +46,8 @@ impl Engine {
         let (device, backend) = pick_device();
         let cfg: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?)
             .map_err(|e| format!("config.json: {e}"))?;
-        let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let mut tokenizer =
+            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         tokenizer
             .with_truncation(Some(TruncationParams { max_length: MAX_TOKENS, ..Default::default() }))
             .map_err(|e| e.to_string())?;
@@ -54,7 +55,8 @@ impl Engine {
         let weights = dir.join(crate::model_store::WEIGHTS_F16);
         // SAFETY: the weights file is ours (verified by `model_store`) and
         // not modified while mapped.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F16, &device) }.map_err(|e| e.to_string())?;
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F16, &device) }
+            .map_err(|e| e.to_string())?;
         let model = NomicBertModel::load(vb, &cfg).map_err(|e| e.to_string())?;
         Ok(Self { model, tokenizer, device, backend })
     }
@@ -63,7 +65,8 @@ impl Engine {
     fn forward(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let enc = self.tokenizer.encode_batch(texts.to_vec(), true).map_err(|e| e.to_string())?;
         let ids: Vec<Vec<u32>> = enc.iter().map(|e| e.get_ids().to_vec()).collect();
-        let mask: Vec<Vec<u8>> = enc.iter().map(|e| e.get_attention_mask().iter().map(|&m| m as u8).collect()).collect();
+        let mask: Vec<Vec<u8>> =
+            enc.iter().map(|e| e.get_attention_mask().iter().map(|&m| m as u8).collect()).collect();
         let ids = Tensor::new(ids, &self.device).map_err(|e| e.to_string())?;
         let mask = Tensor::new(mask, &self.device).map_err(|e| e.to_string())?;
         let hidden = self.model.forward(&ids, None, Some(&mask)).map_err(|e| e.to_string())?;
@@ -246,7 +249,8 @@ mod tests {
     #[test]
     fn real_model_matches_itself_across_batch_orders() {
         let Ok(dir) = std::env::var("ANCHOR_TEST_BUILTIN_MODEL_DIR") else { return };
-        let texts: Vec<String> = (0..20).map(|i| format!("search_document: payments note number {i} {}", "x".repeat(i * 7))).collect();
+        let texts: Vec<String> =
+            (0..20).map(|i| format!("search_document: payments note number {i} {}", "x".repeat(i * 7))).collect();
         let all = embed_blocking(Path::new(&dir), &texts).unwrap();
         assert_eq!(all.len(), 20);
         assert_eq!(all[0].len(), 768);
@@ -258,8 +262,14 @@ mod tests {
     /// Opt-in timing probe: `ANCHOR_TEST_BUILTIN_MODEL_DIR` + `ANCHOR_TEST_BUILTIN_BENCH=1`.
     #[test]
     fn real_model_call_timings() {
-        let (Ok(dir), Ok(_)) = (std::env::var("ANCHOR_TEST_BUILTIN_MODEL_DIR"), std::env::var("ANCHOR_TEST_BUILTIN_BENCH")) else { return };
-        let texts: Vec<String> = (0..12).map(|i| format!("search_document: Doc {i} > Part\n{}", "lorem ipsum dolor sit amet ".repeat(14 + i))).collect();
+        let (Ok(dir), Ok(_)) =
+            (std::env::var("ANCHOR_TEST_BUILTIN_MODEL_DIR"), std::env::var("ANCHOR_TEST_BUILTIN_BENCH"))
+        else {
+            return;
+        };
+        let texts: Vec<String> = (0..12)
+            .map(|i| format!("search_document: Doc {i} > Part\n{}", "lorem ipsum dolor sit amet ".repeat(14 + i)))
+            .collect();
         for round in 0..40 {
             let t = std::time::Instant::now();
             embed_blocking(Path::new(&dir), &texts).unwrap();
@@ -300,7 +310,8 @@ mod tests {
         .unwrap()
         .unwrap();
         for (i, item) in resp["data"].as_array().unwrap().iter().enumerate() {
-            let theirs: Vec<f32> = item["embedding"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+            let theirs: Vec<f32> =
+                item["embedding"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
             let cos = crate::embedder::cosine_similarity(&ours[i], &theirs);
             assert!(cos >= 0.999, "text {i}: cosine {cos}");
             eprintln!("parity text {i}: {cos:.6}");

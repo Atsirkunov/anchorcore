@@ -28,7 +28,9 @@ fn parse_issue(node: &Value, docs: &mut Vec<IngestionDoc>, next_cursor: &mut Str
     if let Some(comments) = node.get("comments").and_then(|v| v.get("nodes")).and_then(|v| v.as_array()) {
         for c in comments {
             if let Some(b) = c.get("body").and_then(|v| v.as_str()) {
-                if !b.is_empty() { parts.push(b.to_string()); }
+                if !b.is_empty() {
+                    parts.push(b.to_string());
+                }
             }
         }
     }
@@ -53,11 +55,7 @@ fn build_issues_query(team_key: &str, after: &str, since_cursor: &str) -> String
     } else {
         format!(", updatedAt: {{ gt: \"{}\" }}", gql_escape(since_cursor))
     };
-    let after_clause = if after.is_empty() {
-        String::new()
-    } else {
-        format!(", after: \"{}\"", gql_escape(after))
-    };
+    let after_clause = if after.is_empty() { String::new() } else { format!(", after: \"{}\"", gql_escape(after)) };
     // NOTE: raw string — backslashes are literal here, so the GraphQL string
     // quotes are plain `"`; a `\"` would reach Linear and fail parsing.
     format!(
@@ -118,11 +116,7 @@ impl LinearConnector {
     }
 
     fn teams(&self) -> Vec<String> {
-        self.team
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        self.team.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
     }
 
     pub async fn fetch(&self, since_cursor: &str) -> Result<(Vec<IngestionDoc>, String), ConnectorError> {
@@ -185,9 +179,8 @@ impl LinearConnector {
                 parse_issue(node, &mut docs, &mut next_cursor);
             }
 
-            let page_info = data
-                .pointer("/data/issues/pageInfo")
-                .or_else(|| data.pointer("/data/team/issues/pageInfo"));
+            let page_info =
+                data.pointer("/data/issues/pageInfo").or_else(|| data.pointer("/data/team/issues/pageInfo"));
             let has_next = page_info.and_then(|v| v.get("hasNextPage")).and_then(|v| v.as_bool()).unwrap_or(false);
             if !has_next {
                 break;
@@ -202,7 +195,11 @@ impl LinearConnector {
     }
 
     pub async fn list_teams(base_url: &str, api_key: &str) -> Result<Vec<(String, String)>, ConnectorError> {
-        let url = if base_url.is_empty() { "https://api.linear.app/graphql".to_string() } else { base_url.trim_end_matches('/').to_string() };
+        let url = if base_url.is_empty() {
+            "https://api.linear.app/graphql".to_string()
+        } else {
+            base_url.trim_end_matches('/').to_string()
+        };
         let client = super::http_client(30)?;
         let query = r#"query { teams { nodes { id key name } } }"#;
         let resp = client
@@ -222,7 +219,9 @@ impl LinearConnector {
         let mut out = Vec::new();
         if let Some(nodes) = data.pointer("/data/teams/nodes").and_then(|v| v.as_array()) {
             for n in nodes {
-                if let (Some(k), Some(name)) = (n.get("key").and_then(|v| v.as_str()), n.get("name").and_then(|v| v.as_str())) {
+                if let (Some(k), Some(name)) =
+                    (n.get("key").and_then(|v| v.as_str()), n.get("name").and_then(|v| v.as_str()))
+                {
                     out.push((k.to_string(), name.to_string()));
                 }
             }

@@ -77,9 +77,7 @@ pub fn same_vector_family(a: &str, b: &str) -> bool {
 /// Fingerprint of the latest query vector; `None` before the first query
 /// (and in hash-embedding tests), which means "nothing to filter against".
 pub fn active_fingerprint(conn: &Connection) -> Option<String> {
-    conn.query_row("SELECT active_fp FROM embed_state WHERE id = 1", [], |r| r.get(0))
-        .ok()
-        .flatten()
+    conn.query_row("SELECT active_fp FROM embed_state WHERE id = 1", [], |r| r.get(0)).ok().flatten()
 }
 
 /// Record a query vector's fingerprint. Returns true when there was no
@@ -102,19 +100,20 @@ pub fn record_active_fingerprint(conn: &Connection, fp: &str) -> Result<bool, St
     }
     let msg = format!("embedding model changed ({prev} -> {fp}); older vectors are keyword-only until re-embedded");
     tracing::warn!("{}", msg);
-    crate::common::best_effort("record_active_fingerprint", conn.execute(
-        "INSERT INTO system_events (component, level, message, detail) VALUES ('embedder','warning',?1,'')",
-        [msg],
-    ));
+    crate::common::best_effort(
+        "record_active_fingerprint",
+        conn.execute(
+            "INSERT INTO system_events (component, level, message, detail) VALUES ('embedder','warning',?1,'')",
+            [msg],
+        ),
+    );
     Ok(true)
 }
 
 /// Distinct stored fingerprints, split by comparability with `family`
 /// (dim-free family of the configured embedder): `(fresh, stale)`.
 pub fn partition_stored_fingerprints(conn: &Connection, family: &str) -> (Vec<String>, Vec<String>) {
-    stored_fingerprints(conn)
-        .into_iter()
-        .partition(|fp| vector_family(fp).is_some_and(|(f, _)| f == family))
+    stored_fingerprints(conn).into_iter().partition(|fp| vector_family(fp).is_some_and(|(f, _)| f == family))
 }
 
 /// Stored fingerprints comparable with the active query fingerprint.
@@ -133,14 +132,15 @@ pub fn stale_vector_status(conn: &Connection) -> (Option<String>, i64) {
     let Some(comparable) = comparable_fingerprints(conn) else {
         return (active, 0);
     };
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL", [], |r| r.get(0))
-        .unwrap_or(0);
+    let total: i64 =
+        conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL", [], |r| r.get(0)).unwrap_or(0);
     let fresh: i64 = comparable
         .iter()
         .map(|fp| {
-            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL AND embed_fp = ?1", [fp], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL AND embed_fp = ?1", [fp], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
         })
         .sum();
     (active, total - fresh)
@@ -163,7 +163,10 @@ mod tests {
         assert_eq!(fingerprint("ollama", "Nomic-Embed-Text:latest", 768), "ollama:nomic-embed-text:768");
         assert_eq!(vector_family("ollama:nomic-embed-text:768"), Some((NOMIC_V15.to_string(), 768)));
         // model names may contain ':' — dim is after the last one
-        assert_eq!(vector_family("ollama:qwen3-embedding:4b:2560"), Some(("ollama:qwen3-embedding:4b".to_string(), 2560)));
+        assert_eq!(
+            vector_family("ollama:qwen3-embedding:4b:2560"),
+            Some(("ollama:qwen3-embedding:4b".to_string(), 2560))
+        );
         assert!(same_vector_family("ollama:nomic-embed-text:768", "builtin:nomic-embed-text-v1.5:768"));
         assert!(same_vector_family("ollama:nomic-embed-text:768", "ollama:nomic-embed-text:v1.5:768"));
         assert!(!same_vector_family("ollama:nomic-embed-text:768", "ollama:nomic-embed-text:256"));

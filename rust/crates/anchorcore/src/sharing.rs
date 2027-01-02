@@ -160,7 +160,8 @@ pub fn state(settings: &SettingsService, dest: Destination) -> DestinationState 
             stale_for: None,
         };
     }
-    let builtin = dest == Destination::Embed && crate::embedder::active_provider_for(settings) == crate::embedder::Provider::Builtin;
+    let builtin = dest == Destination::Embed
+        && crate::embedder::active_provider_for(settings) == crate::embedder::Provider::Builtin;
     let base = if dest == Destination::Embed { embed_base_url(settings) } else { answer_base_url(settings) };
     let target = if builtin { String::new() } else { origin(&base) };
     let switch_on = !target.is_empty() && stored.as_deref() == Some(target.as_str());
@@ -210,7 +211,9 @@ fn parse_changes(settings: &SettingsService, body: &Value) -> Result<Vec<(Destin
         };
         let st = state(settings, dest);
         if on && st.target.is_empty() && dest != Destination::Agents {
-            return Err(unprocessable(format!("{k}: the destination is the built-in model on this computer — nothing to allow")));
+            return Err(unprocessable(format!(
+                "{k}: the destination is the built-in model on this computer — nothing to allow"
+            )));
         }
         if on && st.local {
             return Err(unprocessable(format!("{k}: {} is local — Sensitive content already flows there", st.target)));
@@ -223,7 +226,12 @@ fn parse_changes(settings: &SettingsService, body: &Value) -> Result<Vec<(Destin
 /// Store one switch and record its audit event. Turning a switch on is a
 /// `warning` (Sensitive content may now leave the app's own view); off is
 /// `info`.
-fn apply_change(settings: &SettingsService, conn: &rusqlite::Connection, st: &DestinationState, on: bool) -> Result<(), String> {
+fn apply_change(
+    settings: &SettingsService,
+    conn: &rusqlite::Connection,
+    st: &DestinationState,
+    on: bool,
+) -> Result<(), String> {
     let value = match (on, st.dest) {
         (false, _) => String::new(),
         (true, Destination::Agents) => AGENTS_ON.to_string(),
@@ -247,9 +255,14 @@ pub async fn get_handler(State(state): State<AppState>) -> Json<Value> {
 
 /// `PUT /settings/sensitive-sharing` — UI only: an agent must never opt
 /// itself in. Validates every change before the first write.
-pub async fn put_handler(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+pub async fn put_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
     if !crate::read_gate::caller_is_ui(&headers) {
-        let detail = "Only the person at the AnchorCore app can change Sensitive sharing (Settings → Sensitive sources)";
+        let detail =
+            "Only the person at the AnchorCore app can change Sensitive sharing (Settings → Sensitive sources)";
         return Err((StatusCode::FORBIDDEN, Json(json!({"detail": detail}))));
     }
     let changes = parse_changes(&state.settings, &body)?;
@@ -383,7 +396,10 @@ mod tests {
         let on = allowed(&s, Destination::Agents);
         std::env::remove_var("ANCHOR_SENSITIVE_SHARE_AGENTS");
         assert!(!on, "a switch is never set by a same-named env var");
-        assert!(!crate::settings::ALL_KEYS.iter().any(|k| SHARING_KEYS.contains(k)), "PUT /settings cannot flip a switch");
+        assert!(
+            !crate::settings::ALL_KEYS.iter().any(|k| SHARING_KEYS.contains(k)),
+            "PUT /settings cannot flip a switch"
+        );
         assert!(s.snapshot(None).get("sensitive_share_agents").is_none());
     }
 

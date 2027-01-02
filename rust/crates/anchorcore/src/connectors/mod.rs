@@ -1,10 +1,13 @@
+pub mod confluence;
 pub mod folder;
 pub mod gdrive;
 pub mod github;
 pub mod jira;
 pub mod linear;
 pub mod miro;
+pub mod notion;
 pub mod rest;
+pub mod slack;
 pub mod watcher;
 
 use chrono::{DateTime, Utc};
@@ -26,7 +29,9 @@ pub struct IngestionDoc {
 #[derive(Debug)]
 pub struct ConnectorError(pub String);
 impl std::fmt::Display for ConnectorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 impl std::error::Error for ConnectorError {}
 
@@ -97,6 +102,55 @@ pub fn push_doc(
         source_ref: format!("{}:{}", source_prefix, external_id),
         package: None,
     });
+}
+
+/// R52.2: shared HTTP client with same-origin redirect guard (never leaks auth tokens cross-host).
+pub fn safe_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, ConnectorError> {
+    let origin_host = reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(String::from));
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let same = origin_host.as_deref().is_some_and(|h| attempt.url().host_str() == Some(h));
+        if same {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .build()
+        .map_err(|e| ConnectorError(e.to_string()))
+}
+
+pub fn allow_loopback_egress() -> bool {
+    cfg!(test) || std::env::var("ANCHOR_ALLOW_TEST_URLS").as_deref() == Ok("1")
+}
+
+pub fn cfg_str(config: &serde_json::Value, key: &str, default: &str) -> String {
+    config.get(key).and_then(|v| v.as_str()).unwrap_or(default).trim().to_string()
+}
+
+pub fn split_csv(raw: &str) -> Vec<String> {
+    raw.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+pub fn is_older_or_equal(updated_raw: &str, since: &str) -> bool {
+    if since.is_empty() || updated_raw.is_empty() {
+        return false;
+    }
+    match (parse_dt(updated_raw), parse_dt(since)) {
+        (Some(u), Some(s)) => u <= s,
+        _ => updated_raw <= since,
+    }
+}
+
+pub fn retry_wait(headers: &reqwest::header::HeaderMap, attempt: u32) -> u64 {
+    let header_wait =
+        headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+    header_wait.unwrap_or(1u64 << attempt.min(5)).min(60)
 }
 
 /// Jira-style page advance: `isLast` ends, else the next token (None ends too).

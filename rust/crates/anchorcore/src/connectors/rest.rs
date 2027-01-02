@@ -59,10 +59,7 @@ fn cfg_str(config: &Value, key: &str, default: &str) -> String {
 }
 
 fn cfg_i64(config: &Value, key: &str, default: i64) -> i64 {
-    config
-        .get(key)
-        .and_then(|v| v.as_str().unwrap_or("").parse::<i64>().ok().or_else(|| v.as_i64()))
-        .unwrap_or(default)
+    config.get(key).and_then(|v| v.as_str().unwrap_or("").parse::<i64>().ok().or_else(|| v.as_i64())).unwrap_or(default)
 }
 
 impl RestConnector {
@@ -157,13 +154,15 @@ impl RestConnector {
             }
             "page" => {
                 let name = if self.page_param.is_empty() { "page".to_string() } else { self.page_param.clone() };
-                let size_name = if self.page_size_param.is_empty() { "per_page".to_string() } else { self.page_size_param.clone() };
+                let size_name =
+                    if self.page_size_param.is_empty() { "per_page".to_string() } else { self.page_size_param.clone() };
                 params.push((name, state.page.to_string()));
                 params.push((size_name, self.page_size.to_string()));
             }
             "offset" => {
                 let name = if self.offset_param.is_empty() { "offset".to_string() } else { self.offset_param.clone() };
-                let limit_name = if self.limit_param.is_empty() { "limit".to_string() } else { self.limit_param.clone() };
+                let limit_name =
+                    if self.limit_param.is_empty() { "limit".to_string() } else { self.limit_param.clone() };
                 params.push((name, state.offset.to_string()));
                 params.push((limit_name, self.page_size.to_string()));
             }
@@ -297,11 +296,8 @@ fn stable_fallback_id(title: &str, text: &str) -> String {
 /// re-syncs upsert instead of duplicating (`external_id` is the upsert key).
 fn map_item(item: &Value, cfg: &RestConnector, index: usize) -> Option<IngestionDoc> {
     let title = extract_scalar(item, &cfg.map_title);
-    let parts: Vec<String> = split_pointers(&cfg.map_text)
-        .iter()
-        .map(|p| extract_scalar(item, p))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<String> =
+        split_pointers(&cfg.map_text).iter().map(|p| extract_scalar(item, p)).filter(|s| !s.is_empty()).collect();
     let text = super::join_parts(parts);
     if title.is_empty() && text.is_empty() {
         return None;
@@ -341,9 +337,7 @@ fn apply_auth(builder: reqwest::RequestBuilder, cfg: &RestConnector) -> reqwest:
 }
 
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// R51.4: when carrying auth headers (bearer, basic, or custom header), stop
@@ -513,8 +507,10 @@ mod tests {
     fn page_state_advance() {
         let mk = |mode: &str| {
             RestConnector::new(&cfg(&[
-                ("base_url", "https://x.example"), ("list_path", "/t"),
-                ("page_mode", mode), ("page_size", "2"),
+                ("base_url", "https://x.example"),
+                ("list_path", "/t"),
+                ("page_mode", mode),
+                ("page_size", "2"),
             ]))
             .unwrap()
         };
@@ -534,7 +530,12 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_request_blocks_cross_origin_redirect() {
-        use axum::{http::{HeaderMap, StatusCode}, response::Redirect, routing::get, Router};
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::Redirect,
+            routing::get,
+            Router,
+        };
         use std::sync::{Arc, Mutex};
 
         // Target server on a different port records any request it receives.
@@ -553,19 +554,24 @@ mod tests {
         );
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target_listener.local_addr().unwrap().port();
-        tokio::spawn(async move { let _ = axum::serve(target_listener, target_app).await; });
+        tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
 
         // Origin server redirects /cross -> target server, and /same -> /items on same origin.
         let cross_url = format!("http://127.0.0.1:{target_port}/steal");
         let origin_app = Router::new()
             .route("/cross", get(move || async move { Redirect::temporary(&cross_url) }))
             .route("/same", get(|| async { Redirect::temporary("/items") }))
-            .route("/items", get(|| async {
-                axum::Json(serde_json::json!([{"id": "1", "title": "ok", "body": "body"}]))
-            }));
+            .route(
+                "/items",
+                get(|| async { axum::Json(serde_json::json!([{"id": "1", "title": "ok", "body": "body"}])) }),
+            );
         let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_port = origin_listener.local_addr().unwrap().port();
-        tokio::spawn(async move { let _ = axum::serve(origin_listener, origin_app).await; });
+        tokio::spawn(async move {
+            let _ = axum::serve(origin_listener, origin_app).await;
+        });
 
         let base = format!("http://127.0.0.1:{origin_port}");
         // Cross-origin redirect with custom auth header must stop and never hit target.
@@ -575,7 +581,8 @@ mod tests {
             ("auth_mode", "header"),
             ("header_name", "X-Api-Key"),
             ("api_key", "super-secret-key"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         let err = cross.fetch("").await.unwrap_err();
         assert!(err.to_string().contains("307"), "expected stopped 307, got {err}");
         assert!(leaked.lock().unwrap().is_empty(), "target must never receive redirected auth header");
@@ -587,7 +594,8 @@ mod tests {
             ("auth_mode", "header"),
             ("header_name", "X-Api-Key"),
             ("api_key", "super-secret-key"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         let (docs, _) = same.fetch("").await.unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].title, "ok");
@@ -598,13 +606,18 @@ mod tests {
         use axum::{http::StatusCode, routing::get, Router};
         // '🚀' straddles byte 300 (298..302).
         let body = format!("{}🚀é中{}", "a".repeat(298), "z".repeat(100));
-        let app = Router::new().route("/err", get(move || {
-            let b = body.clone();
-            async move { (StatusCode::INTERNAL_SERVER_ERROR, b) }
-        }));
+        let app = Router::new().route(
+            "/err",
+            get(move || {
+                let b = body.clone();
+                async move { (StatusCode::INTERNAL_SERVER_ERROR, b) }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         let base = format!("http://127.0.0.1:{port}");
         let rc = RestConnector::new(&cfg(&[("base_url", &base), ("list_path", "/err")])).unwrap();

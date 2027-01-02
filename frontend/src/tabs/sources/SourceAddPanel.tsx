@@ -10,6 +10,9 @@ import { REST_DEFAULTS } from "./restDefaults";
 const CONNECTORS = [
   { value: "folder", label: "Folder on this computer", section: "Folder" },
   { value: "github", label: "GitHub", section: "GitHub" },
+  { value: "notion", label: "Notion", section: "Notion" },
+  { value: "confluence", label: "Confluence", section: "Confluence" },
+  { value: "slack", label: "Slack", section: "Slack" },
   { value: "jira", label: "Jira", section: "Jira" },
   { value: "linear", label: "Linear", section: "Linear" },
   { value: "miro", label: "Miro", section: "Miro" },
@@ -117,6 +120,9 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
     branch: "",
     base_url: "",
   });
+  const [notion, setNotion] = useState({ token: "", root_ids: "" });
+  const [confluence, setConfluence] = useState({ base_url: "", email: "", token: "", spaces: "", cql: "" });
+  const [slack, setSlack] = useState({ export_path: "", token: "", channels: "", workspace_url: "", include_private: "false" });
   const [rest, setRest] = useState<Record<string, string>>({ ...REST_DEFAULTS });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -138,9 +144,15 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
                 ? { token: miro.token, boards: miro.boards, team_id: miro.team_id }
                 : connector === "github"
                   ? { ...github }
-                  : connector === "rest"
-                    ? { ...rest }
-                    : { base_url: jira.base_url, email: jira.email, token: jira.token, project: jira.project };
+                  : connector === "notion"
+                    ? { ...notion }
+                    : connector === "confluence"
+                      ? { ...confluence }
+                      : connector === "slack"
+                        ? { ...slack }
+                        : connector === "rest"
+                          ? { ...rest }
+                          : { base_url: jira.base_url, email: jira.email, token: jira.token, project: jira.project };
       // Creating never syncs on its own (sources.rs inserts the row only),
       // so the button starts the first sync itself; the jobs poll shows it.
       const created = await api.createSource({ connector, name, config, label });
@@ -249,6 +261,33 @@ function AddSourceForm({ onDone }: { onDone: (syncError: string | null) => void 
             <input style={commonStyles.input} placeholder="Docs paths (optional, default: README, docs/, adr/, rfcs/)" value={github.docs_paths} onChange={(e) => setGithub({ ...github, docs_paths: e.target.value })} />
             <input style={commonStyles.input} placeholder="GitHub Enterprise API URL (optional, default api.github.com)" value={github.base_url} onChange={(e) => setGithub({ ...github, base_url: e.target.value })} />
             <div style={{ fontSize: 12, color: theme.textDim }}>Syncs issues, PRs + review comments, Discussions, and repo docs/ADRs incrementally with clickable GitHub citations.</div>
+          </div>
+        ) : connector === "notion" ? (
+          <div style={{ display: "grid", gap: 8 }}>
+            <input style={commonStyles.input} type="password" placeholder="Notion integration token (ntn_… or secret_…)" value={notion.token} onChange={(e) => setNotion({ ...notion, token: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Root page / database IDs or URLs (optional — blank syncs all shared pages)" value={notion.root_ids} onChange={(e) => setNotion({ ...notion, root_ids: e.target.value })} />
+            <div style={{ fontSize: 12, color: theme.textDim }}>Create an internal integration at notion.so/profile/integrations and share the target pages with it. Token stored in OS keychain.</div>
+          </div>
+        ) : connector === "confluence" ? (
+          <div style={{ display: "grid", gap: 8 }}>
+            <input style={commonStyles.input} placeholder="Confluence URL, e.g. https://acme.atlassian.net/wiki" value={confluence.base_url} onChange={(e) => setConfluence({ ...confluence, base_url: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Atlassian email (blank for Server/DC PAT Bearer auth)" value={confluence.email} onChange={(e) => setConfluence({ ...confluence, email: e.target.value })} />
+            <input style={commonStyles.input} type="password" placeholder="API token or Personal Access Token" value={confluence.token} onChange={(e) => setConfluence({ ...confluence, token: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Space keys, e.g. ENG, OPS (optional — blank syncs all spaces)" value={confluence.spaces} onChange={(e) => setConfluence({ ...confluence, spaces: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Custom CQL filter (optional)" value={confluence.cql} onChange={(e) => setConfluence({ ...confluence, cql: e.target.value })} />
+            <div style={{ fontSize: 12, color: theme.textDim }}>Supports Confluence Cloud (email + API token) and Server/Data Center (PAT). Preserves headings, tasks, code macros, comments &amp; page URLs.</div>
+          </div>
+        ) : connector === "slack" ? (
+          <div style={{ display: "grid", gap: 8 }}>
+            <input style={commonStyles.input} placeholder="Local Slack export .zip or folder path (offline import — no token needed)" value={slack.export_path} onChange={(e) => setSlack({ ...slack, export_path: e.target.value })} />
+            <input style={commonStyles.input} type="password" placeholder="or Slack Bot token (xoxb-…) for live channel sync" value={slack.token} onChange={(e) => setSlack({ ...slack, token: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Channel names or IDs, e.g. deploys, architecture (optional)" value={slack.channels} onChange={(e) => setSlack({ ...slack, channels: e.target.value })} />
+            <input style={commonStyles.input} placeholder="Workspace URL, e.g. https://acme.slack.com (optional, for permalinks)" value={slack.workspace_url} onChange={(e) => setSlack({ ...slack, workspace_url: e.target.value })} />
+            <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13, cursor: "pointer" }}>
+              <input type="checkbox" checked={slack.include_private === "true"} onChange={(e) => setSlack({ ...slack, include_private: e.target.checked ? "true" : "false" })} />
+              Include private channels / DMs (consider marking Sensitive below)
+            </label>
+            <div style={{ fontSize: 12, color: theme.textDim }}>Use a local export ZIP for zero-setup offline import, or a Bot token (channels:read, channels:history, users:read) for live Team sync.</div>
           </div>
         ) : connector === "miro" ? (
           <div style={{ display: "grid", gap: 8 }}>

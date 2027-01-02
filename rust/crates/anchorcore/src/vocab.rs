@@ -64,8 +64,8 @@ pub const ORIGIN_MANUAL: &str = "manual";
 /// `Production (US)` would pair `us` ↔ `production` and every query
 /// containing "us" would gain a bogus OR term.
 const ACRONYM_STOPWORDS: &[&str] = &[
-    "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no",
-    "of", "on", "or", "so", "to", "up", "us", "we",
+    "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so",
+    "to", "up", "us", "we",
 ];
 
 /// Glue words an initialism may skip (`Bank of England (BOE)` / `(BE)`).
@@ -283,17 +283,19 @@ pub fn store_vocab(
     rules: &[DefinedTerm],
     glossary: &[DefinedTerm],
 ) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM vocabulary WHERE item_id = ?1 AND origin IN ('rule','glossary')",
-        [item_id],
-    )
-    .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM vocabulary WHERE item_id = ?1 AND origin IN ('rule','glossary')", [item_id])
+        .map_err(|e| e.to_string())?;
     insert_pairs(conn, glossary, Some(item_id), Some(source_id), ORIGIN_GLOSSARY)?;
     insert_pairs(conn, rules, Some(item_id), Some(source_id), ORIGIN_RULE)
 }
 
 /// Replace one item's marked-file rows (mark/unmark via `PATCH /items`).
-pub fn store_glossary_file(conn: &Connection, item_id: i64, source_id: i64, pairs: &[DefinedTerm]) -> Result<usize, String> {
+pub fn store_glossary_file(
+    conn: &Connection,
+    item_id: i64,
+    source_id: i64,
+    pairs: &[DefinedTerm],
+) -> Result<usize, String> {
     conn.execute("DELETE FROM vocabulary WHERE item_id = ?1 AND origin = 'glossary'", [item_id])
         .map_err(|e| e.to_string())?;
     insert_pairs(conn, pairs, Some(item_id), Some(source_id), ORIGIN_GLOSSARY)?;
@@ -412,7 +414,8 @@ pub fn delete_manual(conn: &Connection, id: i64) -> Result<bool, String> {
 /// Migration 24 hook body: keep only rows a person owns or the
 /// initialism rule would still produce. Returns rows deleted.
 pub fn prune_to_trusted(conn: &Connection) -> rusqlite::Result<usize> {
-    let mut deleted = conn.execute("DELETE FROM vocabulary WHERE origin NOT IN ('rule','manual','glossary') OR status != 'active'", [])?;
+    let mut deleted = conn
+        .execute("DELETE FROM vocabulary WHERE origin NOT IN ('rule','manual','glossary') OR status != 'active'", [])?;
     let rules: Vec<(i64, String, String)> = conn
         .prepare("SELECT id, term, expansion FROM vocabulary WHERE origin = 'rule'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -488,11 +491,7 @@ fn load_pairs(
 /// query term, pairs fire term→expansion, expansion→term, or — for
 /// multiword expansions whose content words all appear in the query —
 /// expansion→term.
-pub fn vocab_expansion_terms(
-    conn: &Connection,
-    terms: &[String],
-    source_ids: Option<&HashSet<i64>>,
-) -> Vec<String> {
+pub fn vocab_expansion_terms(conn: &Connection, terms: &[String], source_ids: Option<&HashSet<i64>>) -> Vec<String> {
     vocab_expansion_terms_gated(conn, terms, source_ids, false)
 }
 
@@ -534,9 +533,11 @@ pub fn known_terms(conn: &Connection, terms: &[String]) -> HashSet<String> {
     terms
         .iter()
         .filter(|t| {
-            conn.query_row("SELECT COUNT(*) FROM vocabulary WHERE term = ?1", [t.to_lowercase()], |r| r.get::<_, i64>(0))
-                .map(|n| n > 0)
-                .unwrap_or(false)
+            conn.query_row("SELECT COUNT(*) FROM vocabulary WHERE term = ?1", [t.to_lowercase()], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n > 0)
+            .unwrap_or(false)
         })
         .map(|t| t.to_lowercase())
         .collect()
@@ -610,7 +611,8 @@ mod tests {
 
     #[test]
     fn glossary_file_parses_tables_csv_and_lines() {
-        let doc = "# Glossary\n\n| Term | Meaning |\n|---|---|\n| **DD** | Direct debit |\n| RFND | Refund | extra |\n\n\
+        let doc =
+            "# Glossary\n\n| Term | Meaning |\n|---|---|\n| **DD** | Direct debit |\n| RFND | Refund | extra |\n\n\
                    term,expansion\ndunning,\"payment reminder, before pause\"\nKYC\tknow your customer\n\
                    SLA - service level agreement\nValue Date: the date funds become available\n";
         let pairs = parse_glossary_file(doc);
@@ -643,7 +645,8 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(rows, [("dd".into(), "rule".into()), ("dunning".into(), "manual".into())]);
-        let statuses: i64 = conn.query_row("SELECT COUNT(*) FROM vocabulary WHERE status != 'active'", [], |r| r.get(0)).unwrap();
+        let statuses: i64 =
+            conn.query_row("SELECT COUNT(*) FROM vocabulary WHERE status != 'active'", [], |r| r.get(0)).unwrap();
         assert_eq!(statuses, 0, "no proposals exist");
     }
 
@@ -675,7 +678,11 @@ mod tests {
         let terms = vec!["dunning".to_string(), "kyc".to_string()];
         assert_eq!(vocab_expansion_terms(&conn, &terms, None), ["payment reminder", "know your customer"]);
         let scoped: HashSet<i64> = [2].into_iter().collect();
-        assert_eq!(vocab_expansion_terms(&conn, &terms, Some(&scoped)), ["know your customer"], "manual applies everywhere");
+        assert_eq!(
+            vocab_expansion_terms(&conn, &terms, Some(&scoped)),
+            ["know your customer"],
+            "manual applies everywhere"
+        );
         let empty: HashSet<i64> = HashSet::new();
         assert!(vocab_expansion_terms(&conn, &terms, Some(&empty)).is_empty(), "empty scope matches nothing");
     }

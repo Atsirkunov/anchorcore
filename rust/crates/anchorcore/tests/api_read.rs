@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use common::TestServer;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const RUNBOOK: &str = "# Runbook\n\nIntro line about the billing cutover.\n\n## Rollback\n\nStep one: drain the settlement queue.\nStep two: revert the routing flag.\n\n## Contacts\n\nPager rotation owner is the payments team.\n";
 const ROUTING: &str = "tenants:\n  - id: acme\n    settle_code: AC1\n    fee: 3\n  - id: globex\n    settle_code: GL2\n    fee: 5\nretries: 3\ntimeout_ms: 2500\n";
@@ -25,7 +25,13 @@ async fn synced(srv: &TestServer, name: &str, label: Option<&str>) -> (i64, i64,
     assert_eq!(job["status"], "done", "{job}");
     let listing = srv.get_json(&format!("/items?source_id={sid}")).await;
     let id_of = |path: &str| {
-        listing["items"].as_array().unwrap().iter().find(|i| i["path"] == path).and_then(|i| i["id"].as_i64()).unwrap_or_else(|| panic!("{path} not listed: {listing}"))
+        listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["path"] == path)
+            .and_then(|i| i["id"].as_i64())
+            .unwrap_or_else(|| panic!("{path} not listed: {listing}"))
     };
     (sid, id_of("runbook.md"), id_of("routing.yml"))
 }
@@ -37,7 +43,13 @@ async fn status_and_body(srv: &TestServer, path: &str) -> (StatusCode, Value) {
 }
 
 fn section_by_title(outline: &Value, title: &str) -> Value {
-    outline["sections"].as_array().unwrap().iter().find(|s| s["title"] == title).cloned().unwrap_or_else(|| panic!("no section {title}: {outline}"))
+    outline["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["title"] == title)
+        .cloned()
+        .unwrap_or_else(|| panic!("no section {title}: {outline}"))
 }
 
 #[tokio::test]
@@ -74,7 +86,10 @@ async fn line_windows_serve_ranges_and_reject_invalid_ones() {
     // window over exactly those source lines.
     let outline = srv.get_json(&format!("/items/{routing}/outline")).await;
     let sections = outline["sections"].as_array().expect("sections");
-    let sec = sections.iter().find(|s| s["line_start"].as_i64().unwrap_or(0) > 0).unwrap_or_else(|| panic!("no config span: {outline}"));
+    let sec = sections
+        .iter()
+        .find(|s| s["line_start"].as_i64().unwrap_or(0) > 0)
+        .unwrap_or_else(|| panic!("no config span: {outline}"));
     let (a, b) = (sec["line_start"].as_i64().unwrap() as usize, sec["line_end"].as_i64().unwrap() as usize);
     let v = srv.get_json(&format!("/items/{routing}?lines={a}-{b}")).await;
     let want: Vec<&str> = ROUTING.lines().skip(a - 1).take(b - a + 1).collect();
@@ -162,13 +177,20 @@ async fn byte_reads_follow_the_label_gate_and_public_scope() {
     assert_eq!((status, body["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")), "{body}");
     let meta = srv.get_json(&format!("/nodes/{nid}?include=parent")).await;
     assert!(meta.get("text").is_none(), "metadata stays readable: {meta}");
-    let events: i64 = srv.db().query_row("SELECT COUNT(*) FROM system_events WHERE message LIKE 'answer gate:%'", [], |r| r.get(0)).unwrap();
+    let events: i64 = srv
+        .db()
+        .query_row("SELECT COUNT(*) FROM system_events WHERE message LIKE 'answer gate:%'", [], |r| r.get(0))
+        .unwrap();
     assert!(events >= 2, "each refusal is audited ({events})");
     // Internal + public bytes flow under the same provider.
     srv.get_json(&format!("/items/{internal}?lines=1-3")).await;
 
     // public_only: anything outside a public source reads as not found.
-    for path in [format!("/items/{internal}?public_only=true"), format!("/items/{internal}/outline?public_only=true"), format!("/items/{internal}?lines=1&public_only=true")] {
+    for path in [
+        format!("/items/{internal}?public_only=true"),
+        format!("/items/{internal}/outline?public_only=true"),
+        format!("/items/{internal}?lines=1&public_only=true"),
+    ] {
         let (status, body) = status_and_body(&srv, &path).await;
         assert_eq!((status, body["detail"].as_str()), (StatusCode::NOT_FOUND, Some("Item not found")), "{path}");
     }

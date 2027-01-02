@@ -25,28 +25,110 @@ use std::path::Path;
 /// Plain-text kinds — decoded, not parsed: notes, docs, source code, config.
 const TEXT_EXTS: &[&str] = &[
     // notes & docs
-    "txt", "text", "md", "markdown", "mdx", "rst", "adoc", "org", "tex", "bib",
+    "txt",
+    "text",
+    "md",
+    "markdown",
+    "mdx",
+    "rst",
+    "adoc",
+    "org",
+    "tex",
+    "bib",
     // data & config
-    "csv", "tsv", "json", "jsonc", "log", "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "xml",
+    "csv",
+    "tsv",
+    "json",
+    "jsonc",
+    "log",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "properties",
+    "xml",
     // source code — the most popular languages (repos are cloned and watched like any folder)
-    "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte", "astro", "java", "kt", "kts", "scala",
-    "groovy", "gradle", "cs", "fs", "fsx", "vb", "go", "rs", "rb", "php", "pl", "pm", "lua", "r", "jl", "swift",
-    "m", "mm", "dart", "ex", "exs", "erl", "hrl", "hs", "clj", "cljs", "cljc", "c", "h", "cpp", "cc", "cxx",
-    "hpp", "hh", "hxx", "sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "sql", "css", "scss", "sass",
-    "less", "cmake", "mk",
+    "py",
+    "pyi",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "vue",
+    "svelte",
+    "astro",
+    "java",
+    "kt",
+    "kts",
+    "scala",
+    "groovy",
+    "gradle",
+    "cs",
+    "fs",
+    "fsx",
+    "vb",
+    "go",
+    "rs",
+    "rb",
+    "php",
+    "pl",
+    "pm",
+    "lua",
+    "r",
+    "jl",
+    "swift",
+    "m",
+    "mm",
+    "dart",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "hs",
+    "clj",
+    "cljs",
+    "cljc",
+    "c",
+    "h",
+    "cpp",
+    "cc",
+    "cxx",
+    "hpp",
+    "hh",
+    "hxx",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "sql",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "cmake",
+    "mk",
 ];
 
 /// Extensionless repo files with well-known names — treated as text.
-const TEXT_NAMES: &[&str] = &["dockerfile", "makefile", "justfile", "gemfile", "rakefile", ".gitignore", ".dockerignore"];
+const TEXT_NAMES: &[&str] =
+    &["dockerfile", "makefile", "justfile", "gemfile", "rakefile", ".gitignore", ".dockerignore"];
 
 /// Source-code extensions (subset of `TEXT_EXTS`) — files typed as `code`
 /// rather than prose, whatever the content looks like.
 const CODE_EXTS: &[&str] = &[
     "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte", "astro", "java", "kt", "kts", "scala",
-    "groovy", "gradle", "cs", "fs", "fsx", "vb", "go", "rs", "rb", "php", "pl", "pm", "lua", "r", "jl", "swift",
-    "m", "mm", "dart", "ex", "exs", "erl", "hrl", "hs", "clj", "cljs", "cljc", "c", "h", "cpp", "cc", "cxx",
-    "hpp", "hh", "hxx", "sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "sql", "css", "scss", "sass",
-    "less", "cmake", "mk",
+    "groovy", "gradle", "cs", "fs", "fsx", "vb", "go", "rs", "rb", "php", "pl", "pm", "lua", "r", "jl", "swift", "m",
+    "mm", "dart", "ex", "exs", "erl", "hrl", "hs", "clj", "cljs", "cljc", "c", "h", "cpp", "cc", "cxx", "hpp", "hh",
+    "hxx", "sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd", "sql", "css", "scss", "sass", "less", "cmake",
+    "mk",
 ];
 
 /// Extensionless build files that are code, not config (`.gitignore` and
@@ -59,8 +141,28 @@ const CONFIG_EXTS: &[&str] = &["yaml", "yml", "json", "jsonc", "toml"];
 
 /// Extensions that need a real extractor (not plain text).
 const FORMAT_EXTS: &[&str] = &[
-    "html", "htm", "pdf", "docx", "docm", "pptx", "pptm", "xlsx", "xlsm", "xlsb", "xls", "ods", "odt", "odp", "rtf",
-    "eml", "drawio", "dio", "excalidraw", "svg", "vsdx", "vsdm",
+    "html",
+    "htm",
+    "pdf",
+    "docx",
+    "docm",
+    "pptx",
+    "pptm",
+    "xlsx",
+    "xlsm",
+    "xlsb",
+    "xls",
+    "ods",
+    "odt",
+    "odp",
+    "rtf",
+    "eml",
+    "drawio",
+    "dio",
+    "excalidraw",
+    "svg",
+    "vsdx",
+    "vsdm",
 ];
 
 /// Cap for a single decompressed archive part (docx/pptx/odt content XML).
@@ -279,28 +381,13 @@ pub fn extract_bytes(kind: &str, bytes: &[u8]) -> Result<String, String> {
 /// MIME type -> extractor kind (the formats `extract_bytes` handles).
 const MIME_KINDS: &[(&str, &str)] = &[
     ("application/pdf", "pdf"),
-    (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "docx",
-    ),
+    ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
     ("application/vnd.ms-word.document.macroenabled.12", "docm"),
-    (
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "pptx",
-    ),
-    (
-        "application/vnd.ms-powerpoint.presentation.macroenabled.12",
-        "pptm",
-    ),
-    (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "xlsx",
-    ),
+    ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"),
+    ("application/vnd.ms-powerpoint.presentation.macroenabled.12", "pptm"),
+    ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
     ("application/vnd.ms-excel.sheet.macroenabled.12", "xlsm"),
-    (
-        "application/vnd.ms-excel.sheet.binary.macroenabled.12",
-        "xlsb",
-    ),
+    ("application/vnd.ms-excel.sheet.binary.macroenabled.12", "xlsb"),
     ("application/vnd.ms-excel", "xls"),
     ("application/vnd.oasis.opendocument.text", "odt"),
     ("application/vnd.oasis.opendocument.spreadsheet", "ods"),
@@ -321,12 +408,7 @@ const MIME_KINDS: &[(&str, &str)] = &[
 /// Resolve a Drive MIME type (and filename as fallback) to an `extract_bytes`
 /// kind. `None` = not ingestible (folders, binaries, unknown types).
 pub fn kind_for(mime: &str, name: &str) -> Option<String> {
-    let m = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     // Diagram names beat the MIME table: Drive reports `.excalidraw.json`
     // as application/json and `.drawio.svg` as image/svg+xml.
     if let Some(kind) = diagram_kind(name) {
@@ -356,9 +438,7 @@ pub fn kind_for(mime: &str, name: &str) -> Option<String> {
 /// with a misleading extension — reject instead of ingesting garbage.
 fn decode_text(bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(&bytes[3..])
-            .map(|s| s.to_string())
-            .map_err(|e| format!("not utf-8: {e}"));
+        return std::str::from_utf8(&bytes[3..]).map(|s| s.to_string()).map_err(|e| format!("not utf-8: {e}"));
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return decode_utf16(&bytes[2..], true);
@@ -367,7 +447,7 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
         return decode_utf16(&bytes[2..], false);
     }
     // UTF-16 without BOM (Windows "Unicode" saves): many NULs alternate bytes.
-    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
         let nuls = bytes.iter().filter(|b| **b == 0).count();
         if nuls * 4 >= bytes.len() {
             let le_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
@@ -386,18 +466,12 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn decode_utf16(bytes: &[u8], le: bool) -> Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("truncated utf-16".to_string());
     }
     let units: Vec<u16> = bytes
         .chunks_exact(2)
-        .map(|c| {
-            if le {
-                u16::from_le_bytes([c[0], c[1]])
-            } else {
-                u16::from_be_bytes([c[0], c[1]])
-            }
-        })
+        .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
         .collect();
     String::from_utf16(&units).map_err(|e| format!("invalid utf-16: {e}"))
 }
@@ -452,10 +526,8 @@ pub(crate) fn strip_html(s: &str) -> String {
     static RE_CELL_OPEN: OnceLock<regex::Regex> = OnceLock::new();
     static RE_CELL: OnceLock<regex::Regex> = OnceLock::new();
     static RE_TAG: OnceLock<regex::Regex> = OnceLock::new();
-    let re_script =
-        RE_SCRIPT.get_or_init(|| regex::Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
-    let re_style =
-        RE_STYLE.get_or_init(|| regex::Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap());
+    let re_script = RE_SCRIPT.get_or_init(|| regex::Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
+    let re_style = RE_STYLE.get_or_init(|| regex::Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap());
     let re_h = RE_H.get_or_init(|| regex::Regex::new(r"(?i)<h([1-6])\b[^>]*>").unwrap());
     let re_block = RE_BLOCK.get_or_init(|| {
         regex::Regex::new(
@@ -463,8 +535,7 @@ pub(crate) fn strip_html(s: &str) -> String {
         )
         .unwrap()
     });
-    let re_cell_open =
-        RE_CELL_OPEN.get_or_init(|| regex::Regex::new(r"(?i)<(?:td|th)\b[^>]*>").unwrap());
+    let re_cell_open = RE_CELL_OPEN.get_or_init(|| regex::Regex::new(r"(?i)<(?:td|th)\b[^>]*>").unwrap());
     let re_cell = RE_CELL.get_or_init(|| regex::Regex::new(r"(?i)</(?:td|th)[^>]*>").unwrap());
     let re_tag = RE_TAG.get_or_init(|| regex::Regex::new(r"<[^>]+>").unwrap());
     let mut t = re_script.replace_all(s, " ").to_string();
@@ -543,9 +614,7 @@ fn unescape_html(s: &str) -> String {
         if name.eq_ignore_ascii_case("nbsp") {
             return "\u{a0}".to_string();
         }
-        resolve_ref(name)
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| caps[0].to_string())
+        resolve_ref(name).map(|c| c.to_string()).unwrap_or_else(|| caps[0].to_string())
     })
     .into_owned()
 }
@@ -601,7 +670,14 @@ fn with_pdf_images(text: String, bytes: &[u8]) -> String {
     }
     let marks: std::collections::BTreeMap<u32, Vec<String>> = images
         .into_iter()
-        .map(|(page, ids)| (page, ids.into_iter().map(|id| format!("![]({}{})", crate::assets::EMBEDDED_SCHEME, crate::pdf_images::part_for(id))).collect()))
+        .map(|(page, ids)| {
+            (
+                page,
+                ids.into_iter()
+                    .map(|id| format!("![]({}{})", crate::assets::EMBEDDED_SCHEME, crate::pdf_images::part_for(id)))
+                    .collect(),
+            )
+        })
         .collect();
     merge_page_lines(&text, &marks)
 }
@@ -644,13 +720,8 @@ fn extract_pdf_text(bytes: &[u8], label: &str) -> Result<(String, Option<PdfQual
     if !pdf_trips_detector(std_splits, tokens) {
         return Ok((std, None));
     }
-    let mut note = PdfQualityNote {
-        file: label.to_string(),
-        std_splits,
-        alt_splits: None,
-        tokens,
-        used_alternate: false,
-    };
+    let mut note =
+        PdfQualityNote { file: label.to_string(), std_splits, alt_splits: None, tokens, used_alternate: false };
     match extract_pdf_flow(bytes) {
         Ok(alt) => {
             let (alt_splits, _) = split_suspects(&alt);
@@ -752,12 +823,11 @@ fn log_pdf_note(note: &PdfQualityNote) {
 
 /// Short tokens that are real words — never split-word fragments.
 const COMMON_SHORT_WORDS: &[&str] = &[
-    "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no",
-    "of", "on", "or", "so", "to", "up", "us", "we", "vs", "ok", "ex", "re", "and", "the", "for", "are",
-    "but", "not", "you", "all", "any", "can", "had", "her", "was", "one", "our", "out", "day", "get",
-    "has", "him", "his", "how", "man", "new", "now", "old", "see", "two", "way", "who", "did", "its",
-    "let", "put", "say", "she", "too", "use", "etc", "per", "via", "pro", "aka", "that", "with", "have",
-    "this", "will", "your", "from", "they", "them", "then", "than",
+    "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of",
+    "on", "or", "so", "to", "up", "us", "we", "vs", "ok", "ex", "re", "and", "the", "for", "are", "but", "not", "you",
+    "all", "any", "can", "had", "her", "was", "one", "our", "out", "day", "get", "has", "him", "his", "how", "man",
+    "new", "now", "old", "see", "two", "way", "who", "did", "its", "let", "put", "say", "she", "too", "use", "etc",
+    "per", "via", "pro", "aka", "that", "with", "have", "this", "will", "your", "from", "they", "them", "then", "than",
 ];
 
 /// English frequency set for the split-word catcher: top-30k wordfreq
@@ -766,8 +836,7 @@ const COMMON_SHORT_WORDS: &[&str] = &[
 /// sit inside the set, so fragments alone undercount: the join signal
 /// below catches their pairs ("Cancellati"+"ons"), not the pieces.
 fn pdf_words() -> &'static std::collections::HashSet<&'static str> {
-    static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
-        std::sync::OnceLock::new();
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| include_str!("pdf_words.txt").split_whitespace().collect())
 }
 
@@ -775,13 +844,12 @@ fn pdf_words() -> &'static std::collections::HashSet<&'static str> {
 /// split fragments. Two-to-four lowercase letters only (the fragment
 /// shape); longer tokens never query this set.
 const TECH_ALLOW_WORDS: &[&str] = &[
-    "cli", "json", "yaml", "csv", "orm", "jwt", "cors", "csrf", "crud", "sdk", "xls", "jsx", "tsx",
-    "scss", "ssl", "tls", "udp", "grpc", "tiff", "bmp", "webp", "avif", "mkv", "exe", "dll", "dmg",
-    "deb", "rpm", "apk", "epub", "mobi", "faq", "wip", "tbd", "fyi", "asap", "eta", "eod", "pto",
-    "ooo", "kpi", "okr", "sla", "sop", "rfp", "poc", "mvp", "arr", "mrr", "cac", "ltv", "yoy", "qoq",
-    "ai", "llm", "rag", "nlp", "ocr", "vpn", "lan", "wan", "nat", "iam", "sso", "mfa", "kms",
-    "mttr", "mtbf", "qbr", "kyc", "pii", "ttl", "aml", "gdpr", "ccpa", "pci", "dss", "iso", "nist",
-    "oecd", "dpa", "sar", "ofac", "itil", "fips", "cc", "bcc", "oss", "bss",
+    "cli", "json", "yaml", "csv", "orm", "jwt", "cors", "csrf", "crud", "sdk", "xls", "jsx", "tsx", "scss", "ssl",
+    "tls", "udp", "grpc", "tiff", "bmp", "webp", "avif", "mkv", "exe", "dll", "dmg", "deb", "rpm", "apk", "epub",
+    "mobi", "faq", "wip", "tbd", "fyi", "asap", "eta", "eod", "pto", "ooo", "kpi", "okr", "sla", "sop", "rfp", "poc",
+    "mvp", "arr", "mrr", "cac", "ltv", "yoy", "qoq", "ai", "llm", "rag", "nlp", "ocr", "vpn", "lan", "wan", "nat",
+    "iam", "sso", "mfa", "kms", "mttr", "mtbf", "qbr", "kyc", "pii", "ttl", "aml", "gdpr", "ccpa", "pci", "dss", "iso",
+    "nist", "oecd", "dpa", "sar", "ofac", "itil", "fips", "cc", "bcc", "oss", "bss",
 ];
 
 fn is_known_word(tok: &str) -> bool {
@@ -957,11 +1025,7 @@ impl PdfFlowOutput {
     fn push_glyph(&mut self, x: f64, y: f64, size: f64, width: f64, advance: f64, ch: &str) {
         self.emit_pending_marker();
         self.break_for_gap(y, size);
-        let threshold = if self.last_width < PDF_BLIND_WIDTH_EM {
-            PDF_BLIND_SPLIT_EM
-        } else {
-            PDF_WORD_GAP_EM
-        };
+        let threshold = if self.last_width < PDF_BLIND_WIDTH_EM { PDF_BLIND_SPLIT_EM } else { PDF_WORD_GAP_EM };
         let gap_break = self.line_open && x > self.last_end + threshold * size;
         if self.pending_space || gap_break {
             if self.line_open && !self.line.ends_with(' ') {
@@ -1153,50 +1217,32 @@ fn validate_zip_limits(
     max_total_bytes: u64,
 ) -> Result<(), String> {
     if archive.len() > max_entries {
-        return Err(format!(
-            "zip archive has too many entries ({}, limit {})",
-            archive.len(),
-            max_entries
-        ));
+        return Err(format!("zip archive has too many entries ({}, limit {})", archive.len(), max_entries));
     }
     let mut total: u64 = 0;
     for i in 0..archive.len() {
-        let entry = archive
-            .by_index_raw(i)
-            .map_err(|e| format!("invalid zip entry {i}: {e}"))?;
+        let entry = archive.by_index_raw(i).map_err(|e| format!("invalid zip entry {i}: {e}"))?;
         total = total.saturating_add(entry.size());
         if total > max_total_bytes {
-            return Err(format!(
-                "zip archive uncompressed size exceeds limit ({total} > {max_total_bytes} bytes)"
-            ));
+            return Err(format!("zip archive uncompressed size exceeds limit ({total} > {max_total_bytes} bytes)"));
         }
     }
     Ok(())
 }
 
 pub(crate) fn open_zip(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, String> {
-    let mut archive =
-        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a zip archive: {e}"))?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a zip archive: {e}"))?;
     validate_zip_limits(&mut archive, MAX_OFFICE_ZIP_ENTRIES, MAX_OFFICE_ZIP_TOTAL_BYTES)?;
     Ok(archive)
 }
 
-pub(crate) fn read_zip_entry(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    name: &str,
-) -> Result<String, String> {
-    let mut entry = archive
-        .by_name(name)
-        .map_err(|e| format!("missing {name}: {e}"))?;
+pub(crate) fn read_zip_entry(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String, String> {
+    let mut entry = archive.by_name(name).map_err(|e| format!("missing {name}: {e}"))?;
     if entry.size() > MAX_ZIP_ENTRY {
         return Err(format!("{name} too large ({} bytes)", entry.size()));
     }
     let mut buf = Vec::new();
-    entry
-        .by_ref()
-        .take(MAX_ZIP_ENTRY + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {name}: {e}"))?;
+    entry.by_ref().take(MAX_ZIP_ENTRY + 1).read_to_end(&mut buf).map_err(|e| format!("read {name}: {e}"))?;
     if buf.len() as u64 > MAX_ZIP_ENTRY {
         return Err(format!("{name} too large"));
     }
@@ -1215,7 +1261,11 @@ pub(crate) fn zip_names(archive: &zip::ZipArchive<Cursor<&[u8]>>, prefix: &str, 
 /// R46.8: package relationships of one part — `rId` → part path inside the
 /// zip, resolved against `base` (`../media/x.png` from `ppt/slides` is
 /// `ppt/media/x.png`). External (linked) targets are dropped: no network.
-fn package_rels(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, rels: &str, base: &str) -> std::collections::HashMap<String, String> {
+fn package_rels(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    rels: &str,
+    base: &str,
+) -> std::collections::HashMap<String, String> {
     use quick_xml::events::Event;
     let mut out = std::collections::HashMap::new();
     let Ok(xml) = read_zip_entry(archive, rels) else { return out };
@@ -1320,12 +1370,7 @@ impl Profile {
         match self {
             Profile::Word => name == "w:p" || name == "w:tr",
             Profile::Slides => name == "a:p",
-            Profile::Odf => {
-                name == "text:p"
-                    || name == "text:h"
-                    || name == "table:table-row"
-                    || name == "draw:page"
-            }
+            Profile::Odf => name == "text:p" || name == "text:h" || name == "table:table-row" || name == "draw:page",
         }
     }
 
@@ -1403,7 +1448,9 @@ impl WalkState {
     fn track_media(&mut self, e: &quick_xml::events::BytesStart, n: &str) {
         let attr = |k: &str| xml_attr(e, k).map(|v| unescape_html(&v));
         match n {
-            "wp:docPr" | "p:cNvPr" => self.pending_alt = attr("descr").filter(|d| !d.trim().is_empty()).or_else(|| attr("title")),
+            "wp:docPr" | "p:cNvPr" => {
+                self.pending_alt = attr("descr").filter(|d| !d.trim().is_empty()).or_else(|| attr("title"))
+            }
             "a:blip" => {
                 let part = attr("r:embed").and_then(|id| self.rels.get(&id).cloned());
                 self.push_marker(part);
@@ -1550,8 +1597,7 @@ impl WalkState {
             }
             ParaKind::Heading(level) => {
                 if !self.out[start..].trim().is_empty() {
-                    self.out
-                        .insert_str(start, &format!("{} ", "#".repeat(level as usize)));
+                    self.out.insert_str(start, &format!("{} ", "#".repeat(level as usize)));
                 }
                 true
             }
@@ -1573,10 +1619,7 @@ impl WalkState {
 /// Tracked paragraph closes: docx `w:p`, ODT `text:h`. (`w:tr` still ends
 /// a row via the generic `para_end` branch — rows are never headings.)
 fn is_para_close(n: &str, profile: Profile) -> bool {
-    matches!(
-        (profile, n),
-        (Profile::Word, "w:p") | (Profile::Odf, "text:h")
-    )
+    matches!((profile, n), (Profile::Word, "w:p") | (Profile::Odf, "text:h"))
 }
 
 /// Raw attribute value (`w:val`, `text:outline-level`, ...) — style ids are
@@ -1616,11 +1659,7 @@ fn docx_para_kind(style: &str) -> ParaKind {
 /// Trailing `1`–`9` after a style prefix (`heading2`, `toc1`) — anything
 /// else (letters, `0`, multi-digit past 9) is not a numbered style.
 fn style_num(style: &str, prefix: &str) -> Option<u8> {
-    style
-        .strip_prefix(prefix)?
-        .parse::<u8>()
-        .ok()
-        .filter(|n| (1..=9).contains(n))
+    style.strip_prefix(prefix)?.parse::<u8>().ok().filter(|n| (1..=9).contains(n))
 }
 
 /// ODT heading level from `text:outline-level` — a `text:h` without one is
@@ -1634,7 +1673,11 @@ fn odf_heading_level(e: &quick_xml::events::BytesStart) -> u8 {
 }
 
 /// Walk XML and pull text out of one of the three document shapes.
-fn xml_text_media(xml: &str, profile: Profile, rels: std::collections::HashMap<String, String>) -> Result<String, String> {
+fn xml_text_media(
+    xml: &str,
+    profile: Profile,
+    rels: std::collections::HashMap<String, String>,
+) -> Result<String, String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut st = WalkState::new(profile);
@@ -1646,8 +1689,7 @@ fn xml_text_media(xml: &str, profile: Profile, rels: std::collections::HashMap<S
             Ok(Event::Text(t)) => {
                 if st.wants_text() {
                     let raw = t.into_inner();
-                    let s = quick_xml::escape::unescape(&raw)
-                        .map_err(|e| format!("xml entity: {e}"))?;
+                    let s = quick_xml::escape::unescape(&raw).map_err(|e| format!("xml entity: {e}"))?;
                     st.out.push_str(&s);
                 }
             }
@@ -1681,8 +1723,8 @@ fn extract_sheet(bytes: &[u8]) -> Result<String, String> {
         open_zip(bytes)?;
     }
     use calamine::Reader;
-    let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes))
-        .map_err(|e| format!("spreadsheet: {e}"))?;
+    let mut workbook =
+        calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| format!("spreadsheet: {e}"))?;
     let names = workbook.sheet_names();
     let mut out = String::new();
     for name in names {
@@ -1937,9 +1979,7 @@ fn read_control(b: &[u8], mut i: usize) -> (String, Option<i32>, usize) {
         while i < b.len() && (b[i] == b'-' || b[i].is_ascii_digit()) {
             i += 1;
         }
-        param = std::str::from_utf8(&b[num_start..i])
-            .ok()
-            .and_then(|t| t.parse::<i32>().ok());
+        param = std::str::from_utf8(&b[num_start..i]).ok().and_then(|t| t.parse::<i32>().ok());
     }
     if i < b.len() && b[i] == b' ' {
         i += 1;
@@ -1948,11 +1988,7 @@ fn read_control(b: &[u8], mut i: usize) -> (String, Option<i32>, usize) {
 }
 
 fn skip_control_word(b: &[u8], i: usize) -> usize {
-    let j = if i < b.len() && b[i] == b'\\' {
-        i + 1
-    } else {
-        i
-    };
+    let j = if i < b.len() && b[i] == b'\\' { i + 1 } else { i };
     read_control(b, j).2
 }
 
@@ -1987,11 +2023,7 @@ fn part_text(mail: &mailparse::ParsedMail<'_>, depth: usize) -> Option<String> {
             return None;
         }
         let body = mail.get_body().ok()?;
-        return Some(if mail.ctype.mimetype == "text/html" {
-            strip_html(&body)
-        } else {
-            body
-        });
+        return Some(if mail.ctype.mimetype == "text/html" { strip_html(&body) } else { body });
     }
     for kind in ["text/plain", "text/html"] {
         for part in &mail.subparts {
@@ -2020,17 +2052,12 @@ fn part_text(mail: &mailparse::ParsedMail<'_>, depth: usize) -> Option<String> {
 /// walker strips them. Plain-text/markdown passthrough never calls it.
 fn strip_toc(text: &str) -> String {
     use std::collections::HashSet;
-    let titles: HashSet<&str> = text
-        .lines()
-        .filter_map(|l| crate::chunking::marker_heading(l).map(|(_, t)| t))
-        .collect();
+    let titles: HashSet<&str> =
+        text.lines().filter_map(|l| crate::chunking::marker_heading(l).map(|(_, t)| t)).collect();
     if titles.is_empty() {
         return text.to_string();
     }
-    text.lines()
-        .filter(|l| !is_toc_line(l, &titles))
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().filter(|l| !is_toc_line(l, &titles)).collect::<Vec<_>>().join("\n")
 }
 
 fn is_toc_line(line: &str, titles: &std::collections::HashSet<&str>) -> bool {
@@ -2044,9 +2071,7 @@ fn is_toc_line(line: &str, titles: &std::collections::HashSet<&str>) -> bool {
     if titles.contains(t) {
         return true;
     }
-    toc_entry_core(t)
-        .map(|core| titles.contains(core))
-        .unwrap_or(false)
+    toc_entry_core(t).map(|core| titles.contains(core)).unwrap_or(false)
 }
 
 /// Core text of a TOC page-number entry: `Title\t12` or `Title .... 12`.
@@ -2062,10 +2087,7 @@ fn toc_entry_core(line: &str) -> Option<&str> {
     if core.is_empty() {
         return None;
     }
-    let tail: String = line[cut..]
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '.' && *c != '\u{2026}')
-        .collect();
+    let tail: String = line[cut..].chars().filter(|c| !c.is_whitespace() && *c != '.' && *c != '\u{2026}').collect();
     if is_page_number(&tail) {
         Some(core)
     } else {
@@ -2134,8 +2156,7 @@ mod tests {
 
     fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, content) in entries {
             writer.start_file(*name, options).unwrap();
             writer.write_all(content.as_bytes()).unwrap();
@@ -2166,13 +2187,16 @@ mod tests {
         // Marker tokens (`page` + digits) must stay calibration-neutral:
         // clean prose wrapped in markers scores what bare prose scores.
         let bare = "Cancellations and notifications for processing of subscriptions and installations.";
-        let marked = "[page 1]\nCancellations and notifications for processing\n[page 2]\nof subscriptions and installations.";
+        let marked =
+            "[page 1]\nCancellations and notifications for processing\n[page 2]\nof subscriptions and installations.";
         let (bare_splits, _) = split_suspects(bare);
         let (splits, tokens) = split_suspects(marked);
         assert_eq!(splits, bare_splits, "markers must add no suspects");
         assert!(!pdf_trips_detector(splits, tokens));
         assert!(!pdf_spacing_suspect(marked));
-        assert!(pdf_spacing_suspect("Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons"));
+        assert!(pdf_spacing_suspect(
+            "Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons"
+        ));
     }
 
     #[test]
@@ -2204,7 +2228,9 @@ mod tests {
     fn pdf_adaptive_clean_gains_only_page_markers() {
         // R36.10: clean PDFs keep their words — the only addition is the
         // page-marker line the pipeline rolls into breadcrumb page numbers.
-        let pdf = pdf_bytes(&["BT /F1 12 Tf 72 720 Td (Cancellations and notifications.) Tj 0 -14 Td (Second line here.) Tj ET"]);
+        let pdf = pdf_bytes(&[
+            "BT /F1 12 Tf 72 720 Td (Cancellations and notifications.) Tj 0 -14 Td (Second line here.) Tj ET",
+        ]);
         let std = pdf_extract::extract_text_from_mem(&pdf).unwrap();
         let (text, note) = extract_pdf_labeled(&pdf, "clean.pdf").unwrap();
         assert!(note.is_none());
@@ -2235,8 +2261,7 @@ mod tests {
     #[test]
     fn office_and_xlsx_zip_caps_reject_entry_and_size_bombs() {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for i in 0..5 {
             writer.start_file(format!("xl/worksheets/sheet{i}.xml"), opts).unwrap();
             writer.write_all(&vec![120u8; 200]).unwrap();
@@ -2268,10 +2293,7 @@ mod tests {
         bom.extend_from_slice("hi".as_bytes());
         assert_eq!(decode_text(&bom).unwrap(), "hi");
         // UTF-16 LE BOM
-        let utf16: Vec<u8> = "héllo"
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
+        let utf16: Vec<u8> = "héllo".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let mut utf16_bom = vec![0xFF, 0xFE];
         utf16_bom.extend_from_slice(&utf16);
         assert_eq!(decode_text(&utf16_bom).unwrap(), "héllo");
@@ -2314,18 +2336,9 @@ mod tests {
     #[test]
     fn pptx_reads_slides_in_numeric_order() {
         let ppt = zip_bytes(&[
-            (
-                "ppt/slides/slide10.xml",
-                r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>Ten</a:t></a:r></a:p></p:sld>"#,
-            ),
-            (
-                "ppt/slides/slide2.xml",
-                r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:sld>"#,
-            ),
-            (
-                "ppt/slides/slide1.xml",
-                r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>One</a:t></a:r></a:p></p:sld>"#,
-            ),
+            ("ppt/slides/slide10.xml", r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>Ten</a:t></a:r></a:p></p:sld>"#),
+            ("ppt/slides/slide2.xml", r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:sld>"#),
+            ("ppt/slides/slide1.xml", r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>One</a:t></a:r></a:p></p:sld>"#),
         ]);
         let text = extract_bytes("pptx", &ppt).unwrap();
         let two = text.find("# Slide 2\nTwo").expect("slide 2");
@@ -2401,7 +2414,8 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
     #[test]
     fn rtf_keeps_literal_non_ascii_text() {
         // `^` stands for the apostrophe of the hex escape (a literal one trips the lizard tokenizer).
-        let rtf = r"{\rtf1\ansi Café déjà vu — 東京 \^e9t\^e9.\par Broken \^é escape, then more.}".replace('^', "\u{27}");
+        let rtf =
+            r"{\rtf1\ansi Café déjà vu — 東京 \^e9t\^e9.\par Broken \^é escape, then more.}".replace('^', "\u{27}");
         let text = extract_bytes("rtf", rtf.as_bytes()).unwrap();
         assert!(text.contains("Café déjà vu — 東京 été."), "{text}");
         assert!(text.contains("then more."), "{text}");
@@ -2425,7 +2439,11 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
     fn rtf_ignores_raw_line_breaks_and_reads_escaped_ones_as_paragraphs() {
         let rtf = "{\\rtf1\\ansi First sentence wraps\r\n here.\\\n Second paragraph.\\par Third.}";
         let text = extract_bytes("rtf", rtf.as_bytes()).unwrap();
-        assert_eq!(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>(), ["First sentence wraps here.", "Second paragraph.", "Third."], "{text}");
+        assert_eq!(
+            text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+            ["First sentence wraps here.", "Second paragraph.", "Third."],
+            "{text}"
+        );
     }
 
     /// R48.18: the generation dispatch is per format — RTF sits at 2 since
@@ -2463,21 +2481,11 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
     fn kind_for_maps_mime_and_falls_back_to_extension() {
         assert_eq!(kind_for("application/pdf", "x").as_deref(), Some("pdf"));
         assert_eq!(
-            kind_for(
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "plan"
-            )
-            .as_deref(),
+            kind_for("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "plan").as_deref(),
             Some("docx")
         );
-        assert_eq!(
-            kind_for("application/octet-stream", "notes.docx").as_deref(),
-            Some("docx")
-        );
-        assert_eq!(
-            kind_for("text/plain; charset=utf-8", "x").as_deref(),
-            Some("txt")
-        );
+        assert_eq!(kind_for("application/octet-stream", "notes.docx").as_deref(), Some("docx"));
+        assert_eq!(kind_for("text/plain; charset=utf-8", "x").as_deref(), Some("txt"));
         assert_eq!(kind_for("application/vnd.google-apps.folder", "x"), None);
         assert_eq!(kind_for("image/png", "x"), None);
         assert_eq!(kind_for("application/octet-stream", "Dockerfile").as_deref(), Some("dockerfile"));
@@ -2513,10 +2521,32 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
 
     #[test]
     fn code_filename_matrix() {
-        for yes in ["main.rs", "src/lib.rs", "C:\\repo\\app\\index.ts", "/home/u/repo/a.py", "Dockerfile", "Makefile", "CMakeLists.txt", "deploy.sh", "schema.sql", "Jira:IGNORED.rs"] {
+        for yes in [
+            "main.rs",
+            "src/lib.rs",
+            "C:\\repo\\app\\index.ts",
+            "/home/u/repo/a.py",
+            "Dockerfile",
+            "Makefile",
+            "CMakeLists.txt",
+            "deploy.sh",
+            "schema.sql",
+            "Jira:IGNORED.rs",
+        ] {
             assert!(is_code_filename(yes), "{yes} should be code");
         }
-        for no in ["notes.md", "report.pdf", "data.json", "config.yaml", ".gitignore", ".dockerignore", "Jira:KEY-1", "gdrive:abc123", "logo.png", "README"] {
+        for no in [
+            "notes.md",
+            "report.pdf",
+            "data.json",
+            "config.yaml",
+            ".gitignore",
+            ".dockerignore",
+            "Jira:KEY-1",
+            "gdrive:abc123",
+            "logo.png",
+            "README",
+        ] {
             assert!(!is_code_filename(no), "{no} should not be code");
         }
         assert!(is_code_filename("a/b/main.go"));
@@ -2537,7 +2567,12 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
 </w:body></w:document>"#;
         let docx = zip_bytes(&[("word/document.xml", doc), ("word/_rels/document.xml.rels", rels)]);
         let text = extract_bytes("docx", &docx).unwrap();
-        assert!(text.contains("![Revenue chart & trend](embedded:word/media/image1.png \"Figure 1: Revenue 'by' quarter\")"), "{text}");
+        assert!(
+            text.contains(
+                "![Revenue chart & trend](embedded:word/media/image1.png \"Figure 1: Revenue 'by' quarter\")"
+            ),
+            "{text}"
+        );
         assert!(text.contains("Figure 1: Revenue \"by\" quarter"), "caption stays prose: {text}");
         assert!(!text.contains("x.test") && !text.contains("linked]"), "{text}");
         let refs = crate::assets::scan_refs(&text);
@@ -2638,8 +2673,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
         )]);
         let text = extract_bytes("docx", &doc).unwrap();
         assert_eq!(
-            text,
-            "# Annual Report\n# Overview\nBody para one.\n## Details\nQuoted text.\n###### Deep",
+            text, "# Annual Report\n# Overview\nBody para one.\n## Details\nQuoted text.\n###### Deep",
             "{text}"
         );
     }
@@ -2677,10 +2711,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
 </w:body></w:document>"#,
         )]);
         let text = extract_bytes("docx", &doc).unwrap();
-        assert_eq!(
-            text, "See Chapter 2 for background\n# Overview\n## Details\n# Chapter\nChapter 2",
-            "{text}"
-        );
+        assert_eq!(text, "See Chapter 2 for background\n# Overview\n## Details\n# Chapter\nChapter 2", "{text}");
     }
 
     #[test]
@@ -2698,10 +2729,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
              </office:text></office:body></office:document-content>",
         )]);
         let text = extract_bytes("odt", &odt).unwrap();
-        assert_eq!(
-            text, "# Overview\n\nBody.\n\n### Deep dive\n\n# No level",
-            "{text}"
-        );
+        assert_eq!(text, "# Overview\n\nBody.\n\n### Deep dive\n\n# No level", "{text}");
     }
 
     #[test]
@@ -2712,8 +2740,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
              <p>Tail.</p></body></html>";
         let text = extract_bytes("html", html.as_bytes()).unwrap();
         assert_eq!(
-            text,
-            "Doc\n# Plan & Budget\n\nFirst para.\n\n### Deep\n\nName\tCost\n\nItem\t42\n\nTail.",
+            text, "Doc\n# Plan & Budget\n\nFirst para.\n\n### Deep\n\nName\tCost\n\nItem\t42\n\nTail.",
             "{text}"
         );
         assert!(!text.contains("bad()"));
@@ -2764,10 +2791,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
         let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
         let kids: Vec<String> = (0..n_pages).map(|i| format!("{} 0 R", page_first + i)).collect();
         parts.push((1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()));
-        parts.push((
-            2,
-            format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), n_pages).into_bytes(),
-        ));
+        parts.push((2, format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), n_pages).into_bytes()));
         for i in 0..n_pages {
             parts.push((
                 page_first + i,
@@ -2802,8 +2826,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
             out.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
         }
         out.extend_from_slice(
-            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n", font_id + 1)
-                .as_bytes(),
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n", font_id + 1).as_bytes(),
         );
         out
     }
@@ -2964,12 +2987,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
     fn flow_glyph_text(calls: &[(f64, f64, f64, &str)]) -> String {
         use pdf_extract::OutputDev;
         let mut out = PdfFlowOutput::new();
-        out.begin_page(
-            1,
-            &pdf_extract::MediaBox { llx: 0.0, lly: 0.0, urx: 612.0, ury: 792.0 },
-            None,
-        )
-        .unwrap();
+        out.begin_page(1, &pdf_extract::MediaBox { llx: 0.0, lly: 0.0, urx: 612.0, ury: 792.0 }, None).unwrap();
         for (x, w, fs, ch) in calls {
             let trm = pdf_extract::Transform::row_major(1.0, 0.0, 0.0, 1.0, *x, 400.0);
             out.output_character(&trm, *w, 0.0, *fs, ch).unwrap();
@@ -3023,11 +3041,7 @@ Hello \b bold\b0  and \'93quoted\'94.\par Second \u8364? paragraph.\par}";
         for path in &files {
             let text = std::fs::read_to_string(path).unwrap();
             let (splits, tokens) = split_suspects(&text);
-            assert!(
-                !pdf_trips_detector(splits, tokens),
-                "{} trips: splits={splits} tokens={tokens}",
-                path.display()
-            );
+            assert!(!pdf_trips_detector(splits, tokens), "{} trips: splits={splits} tokens={tokens}", path.display());
         }
     }
 }

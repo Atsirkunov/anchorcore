@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use crate::health::AppState;
 
 pub fn ollama_probe_disabled(base: &str) -> bool {
-    base == "http://localhost:1" || base == "http://127.0.0.1:1" || base == "http://localhost:1/" || base == "http://127.0.0.1:1/"
+    base == "http://localhost:1"
+        || base == "http://127.0.0.1:1"
+        || base == "http://localhost:1/"
+        || base == "http://127.0.0.1:1/"
 }
 
 pub async fn probe_ollama(base: &str, timeout_secs: u64) -> bool {
@@ -50,14 +53,7 @@ fn status_snapshot(settings: &crate::settings::SettingsService) -> StatusSnapsho
     } else {
         "missing".to_string()
     };
-    StatusSnapshot {
-        ollama_base,
-        embed_model,
-        embed_base,
-        answer_model,
-        answer_base,
-        answer_provider,
-    }
+    StatusSnapshot { ollama_base, embed_model, embed_base, answer_model, answer_base, answer_provider }
 }
 
 /// R45.18: entity extraction is model-free — `rules` or `off`.
@@ -84,11 +80,8 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     } else {
         "cloud"
     };
-    let embed_model_label = if embed_builtin {
-        crate::model_store::MODEL_NAME.to_string()
-    } else {
-        snap.embed_model.clone()
-    };
+    let embed_model_label =
+        if embed_builtin { crate::model_store::MODEL_NAME.to_string() } else { snap.embed_model.clone() };
     let extraction = extraction_mode(&state.settings);
     let (is_team, eff_license) = {
         let guard = state.license.read().unwrap_or_else(|e| e.into_inner());
@@ -99,15 +92,24 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap_or(0);
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap_or(0);
         let (active_fp, stale_vectors) = crate::embed_fp::stale_vector_status(&conn);
-        let mut stmt = conn.prepare("SELECT id, name, last_error, error_count FROM sources WHERE error_count > 0 AND enabled = 1").unwrap();
-        let failing: Vec<Value> = stmt.query_map([], |r| Ok(serde_json::json!({
-            "id": r.get::<_, i64>(0)?,
-            "name": r.get::<_, String>(1)?,
-            "error": r.get::<_, Option<String>>(2)?,
-            "count": r.get::<_, i64>(3)?
-        }))).unwrap().filter_map(|r| r.ok()).collect();
+        let mut stmt = conn
+            .prepare("SELECT id, name, last_error, error_count FROM sources WHERE error_count > 0 AND enabled = 1")
+            .unwrap();
+        let failing: Vec<Value> = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "error": r.get::<_, Option<String>>(2)?,
+                    "count": r.get::<_, i64>(3)?
+                }))
+            })
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         let version = env!("CARGO_PKG_VERSION");
         serde_json::json!({
             // R50.22: only measured fields — no constant placeholders.
@@ -130,8 +132,9 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
                 "active_fingerprint": active_fp,
                 "stale_vectors": stale_vectors,
             },
-            // R45.2: who writes answers — "agent" (the user's AI agent via
-            // MCP or the REST skill; no server chat model) or "local".
+            // R45.2 / R53.2: who writes answers — "agent" (the user's AI agent via
+            // MCP or the REST skill; no server chat model) or "model" (the configured
+            // local Ollama or BYO OpenAI-compatible answer model).
             "llm_mode": llm_mode,
             "answer": {
                 "provider": snap.answer_provider,
@@ -143,7 +146,9 @@ pub async fn status_handler(State(state): State<AppState>) -> Json<Value> {
             "pending_embeddings": pending,
             "failing_sources": failing
         })
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     Json(result)
 }
 
@@ -155,11 +160,14 @@ pub async fn mcp_info_handler(State(state): State<AppState>) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
-        let calls: i64 = conn
-            .query_row("SELECT COUNT(*) FROM system_events WHERE component = 'mcp'", [], |r| r.get(0))
-            .unwrap_or(0);
+        let calls: i64 =
+            conn.query_row("SELECT COUNT(*) FROM system_events WHERE component = 'mcp'", [], |r| r.get(0)).unwrap_or(0);
         let last_call_at: Option<String> = conn
-            .query_row("SELECT created_at FROM system_events WHERE component = 'mcp' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT created_at FROM system_events WHERE component = 'mcp' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .ok();
         serde_json::json!({
             "mode": "bundled",
@@ -185,7 +193,8 @@ pub async fn onboarding_handler(State(state): State<AppState>) -> Json<Value> {
         let sources_count: i64 = conn.query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0)).unwrap_or(0);
         let needs_wizard = sources_count == 0;
         let ollama_base = settings.get("ollama_base_url", None).unwrap_or_else(|| "http://localhost:11434".to_string());
-        let answer_base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let answer_base =
+            settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let answer_api_key = settings.get("answer_api_key", None).unwrap_or_default();
         let answer_provider = if crate::common::provider_is_local(&answer_base) {
             "ollama"
@@ -235,10 +244,14 @@ pub async fn logs_handler(State(state): State<AppState>) -> Json<Value> {
                 }
                 if let Ok(meta) = entry.metadata() {
                     let size = meta.len();
-                    let modified = meta.modified().ok().and_then(|t| {
-                        let dt: chrono::DateTime<chrono::Utc> = t.into();
-                        Some(dt.to_rfc3339())
-                    }).unwrap_or_default();
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .map(|t| {
+                            let dt: chrono::DateTime<chrono::Utc> = t.into();
+                            dt.to_rfc3339()
+                        })
+                        .unwrap_or_default();
                     out.push(serde_json::json!({"name": name, "size": size, "modified": modified}));
                 }
             }
@@ -313,7 +326,8 @@ pub async fn log_download_handler(
     Ok(resp)
 }
 
-pub fn find_ollama_binary() -> Option<std::path::PathBuf> {    // find binary
+pub fn find_ollama_binary() -> Option<std::path::PathBuf> {
+    // find binary
     let candidates = [
         "/opt/homebrew/bin/ollama",
         "/usr/local/bin/ollama",
@@ -377,7 +391,9 @@ pub async fn ollama_start_handler(State(state): State<AppState>) -> Json<Value> 
     if poll_ollama_up(&probe_url, 16).await {
         return Json(serde_json::json!({"ok": true, "launched": true}));
     }
-    Json(serde_json::json!({"ok": false, "error": "ollama launched but not reachable at ".to_string() + &base, "launched": true}))
+    Json(
+        serde_json::json!({"ok": false, "error": "ollama launched but not reachable at ".to_string() + &base, "launched": true}),
+    )
 }
 
 // ── In-app update check (R29.1) ─────────────────────────────────────────────
@@ -518,11 +534,7 @@ async fn check_for_update(enabled: bool, current: &str) -> UpdateStatus {
                 error: None,
             }
         }
-        Err(e) => UpdateStatus {
-            error: Some(e),
-            checked_at: Some(checked_at),
-            ..idle_update_status(current, enabled)
-        },
+        Err(e) => UpdateStatus { error: Some(e), checked_at: Some(checked_at), ..idle_update_status(current, enabled) },
     }
 }
 
@@ -551,7 +563,10 @@ pub async fn update_handler(State(state): State<AppState>, Query(q): Query<Updat
     }
     let recent = {
         let guard = update_cache().lock().unwrap();
-        guard.as_ref().map(|c| c.at.elapsed() < std::time::Duration::from_secs(UPDATE_MIN_INTERVAL_SECS)).unwrap_or(false)
+        guard
+            .as_ref()
+            .map(|c| c.at.elapsed() < std::time::Duration::from_secs(UPDATE_MIN_INTERVAL_SECS))
+            .unwrap_or(false)
     };
     if recent {
         if let Some(s) = cached_update_clone(enabled) {
@@ -575,7 +590,11 @@ pub fn spawn_update_check(state: AppState) {
         if let Some(err) = &status.error {
             tracing::warn!("startup update check failed: {}", err);
         } else if status.update_available {
-            tracing::info!("newer release available: {} (current {})", status.latest.as_deref().unwrap_or("?"), status.current);
+            tracing::info!(
+                "newer release available: {} (current {})",
+                status.latest.as_deref().unwrap_or("?"),
+                status.current
+            );
         }
         *update_cache().lock().unwrap() = Some(CachedUpdate { status, at: std::time::Instant::now() });
     });
@@ -607,7 +626,10 @@ pub async fn skills_handler(
 ) -> Result<([(axum::http::header::HeaderName, &'static str); 1], &'static str), (StatusCode, Json<Value>)> {
     match skill_markdown(name.trim()) {
         Some(md) => Ok(([(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md)),
-        None => Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": format!("Unknown skill '{name}' (setup, search)")}))))
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"detail": format!("Unknown skill '{name}' (setup, search)")})),
+        )),
     }
 }
 
@@ -662,7 +684,14 @@ mod tests {
         for ok in ["anchorcore.log", "anchorcore.log.1", "anchorcore.log.12"] {
             assert!(is_log_name(ok), "{ok}");
         }
-        for bad in ["anchorcore.log.", "anchorcore.logx", "anchorcore.log.1a", "../anchorcore.log", "anchorcore.log.1/x", "evil.txt"] {
+        for bad in [
+            "anchorcore.log.",
+            "anchorcore.logx",
+            "anchorcore.log.1a",
+            "../anchorcore.log",
+            "anchorcore.log.1/x",
+            "evil.txt",
+        ] {
             assert!(!is_log_name(bad), "{bad}");
         }
     }
@@ -730,7 +759,8 @@ mod tests {
     }
 
     fn repo_skill_bytes(name: &str) -> Vec<u8> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../.agents/skills/{name}/SKILL.md"));
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../.agents/skills/{name}/SKILL.md"));
         std::fs::read(&path).unwrap()
     }
 

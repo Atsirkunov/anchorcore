@@ -87,7 +87,8 @@ mod tests {
             assert_eq!(cc, "no-store");
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let html = String::from_utf8(bytes.to_vec()).unwrap();
-            let expected = format!(r#"<meta name="anchor-ui-token" content="{}" />"#, crate::read_gate::ui_capability_token());
+            let expected =
+                format!(r#"<meta name="anchor-ui-token" content="{}" />"#, crate::read_gate::ui_capability_token());
             assert!(html.contains(&expected), "{raw_uri} missing injected token");
         }
     }

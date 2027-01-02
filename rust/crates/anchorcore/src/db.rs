@@ -113,7 +113,10 @@ pub fn init_db_tracked(path: &Path) -> Result<Connection, InitFailure> {
     }
     // PRAGMAs — must match Python (WAL, busy_timeout, synchronous, foreign_keys)
     let mut conn = open_db(path).map_err(|e| {
-        InitFailure::new(format!("cannot open the database: {e}"), "The database file could not be opened; it was not changed.")
+        InitFailure::new(
+            format!("cannot open the database: {e}"),
+            "The database file could not be opened; it was not changed.",
+        )
     })?;
     let mut plan = UpgradePlan::for_db(&conn)?;
     if plan.has_upgrade_work() {
@@ -215,8 +218,10 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
     // relationships.note (R27.4 conflict links)
     try_add_column(conn, "ALTER TABLE relationships ADD COLUMN note TEXT NOT NULL DEFAULT ''");
     // ensure sections table exists even on old DBs that migrated before 11_sections.sql
-    crate::common::best_effort("ensure_columns", conn.execute(
-        "CREATE TABLE IF NOT EXISTS sections (
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sections (
             id INTEGER PRIMARY KEY,
             item_id INTEGER NOT NULL REFERENCES ingested_items(id) ON DELETE CASCADE,
             parent_id INTEGER REFERENCES sections(id) ON DELETE SET NULL,
@@ -232,13 +237,28 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL DEFAULT 'section',
             meta TEXT NOT NULL DEFAULT '{}',
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )", []));
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_sections_item_id ON sections(item_id)", []));
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_sections_parent_id ON sections(parent_id)", []));
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_section_id ON chunks(section_id)", []));
+        )",
+            [],
+        ),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_sections_item_id ON sections(item_id)", []),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_sections_parent_id ON sections(parent_id)", []),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_section_id ON chunks(section_id)", []),
+    );
     // R41.10: mirrors migration 31 for DBs whose migration run stopped early
     // (the re-chunk check below does one lookup per item).
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_item_id ON chunks(item_id)", []));
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_chunks_item_id ON chunks(item_id)", []),
+    );
     try_add_column(conn, "ALTER TABLE sections ADD COLUMN summary_hash TEXT NOT NULL DEFAULT ''");
     // R38.1 markdown ranges (mirrors 19_markdown_ranges.sql for straggler DBs)
     try_add_column(conn, "ALTER TABLE sections ADD COLUMN line_start INTEGER NOT NULL DEFAULT 0");
@@ -248,38 +268,46 @@ fn ensure_columns(conn: &Connection) -> Result<()> {
     try_add_column(conn, "ALTER TABLE chunks ADD COLUMN line_start INTEGER NOT NULL DEFAULT 0");
     try_add_column(conn, "ALTER TABLE chunks ADD COLUMN line_end INTEGER NOT NULL DEFAULT 0");
     // R14.4 tags
-    crate::common::best_effort("ensure_columns", conn.execute(
-        "CREATE TABLE IF NOT EXISTS tags (
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS tags (
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL UNIQUE,
             description TEXT NOT NULL DEFAULT '',
             embedding BLOB,
             count INTEGER NOT NULL DEFAULT 1,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )", []));
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_tags_name ON tags(name)", []));
-    crate::common::best_effort("ensure_columns", conn.execute(
-        "CREATE TABLE IF NOT EXISTS chunk_tags (
+        )",
+            [],
+        ),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_tags_name ON tags(name)", []),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chunk_tags (
             chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
             tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
             PRIMARY KEY (chunk_id, tag_id)
-        )", []));
-    crate::common::best_effort("ensure_columns", conn.execute("CREATE INDEX IF NOT EXISTS ix_chunk_tags_tag_id ON chunk_tags(tag_id)", []));
+        )",
+            [],
+        ),
+    );
+    crate::common::best_effort(
+        "ensure_columns",
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_chunk_tags_tag_id ON chunk_tags(tag_id)", []),
+    );
     ensure_uid_columns(conn);
     Ok(())
 }
 
 /// R25.1: tables that carry a stable UUIDv7 `uid` (plan §6.1). `disputes` and
 /// `merge_actions` stay keyed by entity uid refs instead of owning a uid.
-pub const UID_TABLES: &[&str] = &[
-    "sources",
-    "ingested_items",
-    "entities",
-    "chunks",
-    "sections",
-    "tags",
-    "projects",
-];
+pub const UID_TABLES: &[&str] = &["sources", "ingested_items", "entities", "chunks", "sections", "tags", "projects"];
 
 /// Generate a stable record id — UUIDv7 (time-ordered, sortable).
 pub fn new_uid() -> String {
@@ -325,8 +353,7 @@ pub fn backfill_uids(conn: &Connection) -> Result<usize, rusqlite::Error> {
 fn vec_trigger_defs(conn: &Connection) -> Vec<(String, String)> {
     conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%vec_chunks%'")
         .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<Vec<(String, String)>, _>>()
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(String, String)>, _>>()
         })
         .unwrap_or_default()
 }
@@ -342,7 +369,10 @@ fn run_migrations(conn: &mut Connection, plan: &mut UpgradePlan) -> Result<(), I
     // leaves the schema untouched). Fresh DBs have no such triggers: no-op.
     let saved = if plan.to > plan.from { vec_trigger_defs(conn) } else { Vec::new() };
     for (name, _) in &saved {
-        crate::common::best_effort("run_migrations", conn.execute(&format!("DROP TRIGGER IF EXISTS \"{}\"", name.replace('"', "\"\"")), []));
+        crate::common::best_effort(
+            "run_migrations",
+            conn.execute(&format!("DROP TRIGGER IF EXISTS \"{}\"", name.replace('"', "\"\"")), []),
+        );
     }
     let result = apply_pending(conn, plan);
     // Migrations 21 and 34 remove `vec_chunks`; its triggers then point at
@@ -373,7 +403,10 @@ fn apply_pending(conn: &mut Connection, plan: &mut UpgradePlan) -> Result<(), In
             tracing::warn!("migration {version} ignored (idempotent rerun on Python DB): {}", msg);
             return Ok(());
         }
-        return Err(InitFailure::new(format!("migration {version} ({name}) failed: {msg}"), migration_data_state(plan, version)));
+        return Err(InitFailure::new(
+            format!("migration {version} ({name}) failed: {msg}"),
+            migration_data_state(plan, version),
+        ));
     }
     Ok(())
 }
@@ -386,7 +419,11 @@ fn migration_data_state(plan: &UpgradePlan, failed: usize) -> String {
         failed - 1
     );
     if failed - 1 > plan.from {
-        s.push_str(&format!(" The steps before it (versions {}–{}) finished and were kept.", plan.from + 1, failed - 1));
+        s.push_str(&format!(
+            " The steps before it (versions {}–{}) finished and were kept.",
+            plan.from + 1,
+            failed - 1
+        ));
     }
     if let Some(file) = &plan.backup_file {
         let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -405,11 +442,9 @@ fn is_legacy_python_db(conn: &Connection, user_version: usize) -> bool {
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        [name],
-        |r| r.get::<_, i64>(0),
-    )
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| {
+        r.get::<_, i64>(0)
+    })
     .map(|n| n > 0)
     .unwrap_or(false)
 }
@@ -521,9 +556,8 @@ fn backfill_chunk_vectors(tx: &rusqlite::Transaction) -> rusqlite_migration::Hoo
          WHERE id > ?1 AND embedding IS NOT NULL AND kind IN ('document', 'caption') \
          ORDER BY id LIMIT 1000",
     )?;
-    let mut ins = tx.prepare(
-        "INSERT OR REPLACE INTO chunk_vectors (chunk_id, embed_fp, embedding) VALUES (?1, ?2, ?3)",
-    )?;
+    let mut ins =
+        tx.prepare("INSERT OR REPLACE INTO chunk_vectors (chunk_id, embed_fp, embedding) VALUES (?1, ?2, ?3)")?;
     let mut last_id: i64 = 0;
     loop {
         let mut batch: Vec<(i64, String, Vec<u8>)> = Vec::new();
@@ -548,9 +582,8 @@ fn backfill_chunk_vectors(tx: &rusqlite::Transaction) -> rusqlite_migration::Hoo
 }
 
 fn backfill_ident_batch(tx: &rusqlite::Transaction, last_id: &mut i64) -> rusqlite::Result<bool> {
-    let mut select = tx.prepare_cached(
-        "SELECT id, COALESCE(content, '') FROM chunks WHERE id > ?1 ORDER BY id LIMIT 1000",
-    )?;
+    let mut select =
+        tx.prepare_cached("SELECT id, COALESCE(content, '') FROM chunks WHERE id > ?1 ORDER BY id LIMIT 1000")?;
     let mut updates: Vec<(i64, String)> = Vec::new();
     let mut seen = 0usize;
     {
@@ -660,24 +693,44 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     // R46.7: image assets — deduped blobs + per-reference rows
     (include_str!("../migrations/26_assets.sql"), None, "adding image storage"),
     // R45.10: legacy entity cleanup (backup first, see `init_db`)
-    (include_str!("../migrations/27_legacy_entities.sql"), Some(cleanup_legacy_entities), "cleaning up legacy entities"),
+    (
+        include_str!("../migrations/27_legacy_entities.sql"),
+        Some(cleanup_legacy_entities),
+        "cleaning up legacy entities",
+    ),
     // R36.2: chunker generation per item (re-chunk runs in `init_db`)
     (include_str!("../migrations/28_chunker_version.sql"), None, "adding chunker generations"),
-    (include_str!("../migrations/29_sensitive_bundle.sql"), Some(bundle_sensitive), "rewriting the search index for Sensitive labels (can take several minutes on large libraries)"),
+    (
+        include_str!("../migrations/29_sensitive_bundle.sql"),
+        Some(bundle_sensitive),
+        "rewriting the search index for Sensitive labels (can take several minutes on large libraries)",
+    ),
     // R47.2: dismissable system events (column added by the hook)
     (include_str!("../migrations/30_event_dismiss.sql"), Some(add_event_dismissed_at), "making errors dismissable"),
     // R41.10: per-item chunk lookups (re-chunk check, chunk deletes) use an index
-    (include_str!("../migrations/31_chunk_item_index.sql"), None, "indexing chunks by document (can take a minute on large libraries)"),
+    (
+        include_str!("../migrations/31_chunk_item_index.sql"),
+        None,
+        "indexing chunks by document (can take a minute on large libraries)",
+    ),
     // R41.8: entity cascades use indexes (the migration 27 hook runs it first)
     (ENTITY_FK_INDEXES, None, "indexing records"),
     // R48.18: extractor generation per item (stale items re-extract on their next sync)
     (include_str!("../migrations/33_extractor_gen.sql"), None, "adding extractor generations"),
     // R50.6: drop the unused second vector copy (vectors stay in chunks.embedding)
-    (include_str!("../migrations/34_drop_vec_chunks.sql"), Some(drop_vec_chunks), "removing an unused copy of the vectors"),
+    (
+        include_str!("../migrations/34_drop_vec_chunks.sql"),
+        Some(drop_vec_chunks),
+        "removing an unused copy of the vectors",
+    ),
     // R50.8: one item per (source, external id): duplicates removed, key enforced
     (include_str!("../migrations/35_item_natural_key.sql"), None, "removing duplicate documents"),
     // R50.18: stored PDF-suspect verdict; the hook scores existing rows
-    (include_str!("../migrations/36_pdf_suspect.sql"), Some(backfill_pdf_suspect), "checking PDF text quality (reads each PDF once)"),
+    (
+        include_str!("../migrations/36_pdf_suspect.sql"),
+        Some(backfill_pdf_suspect),
+        "checking PDF text quality (reads each PDF once)",
+    ),
     // R51.5: fire chunks_fts_au only on content updates + add missing FK indexes
     (include_str!("../migrations/37_fts_trigger_and_fk_indexes.sql"), None, "tuning search triggers and indexes"),
     // R51.8: real document modification timestamp for retrieval age decay
@@ -685,11 +738,21 @@ const MIGRATIONS: &[(&str, Option<Hook>, &str)] = &[
     // R51.11: partial index for GET /health pending_embeddings count
     (include_str!("../migrations/39_pending_embeddings_idx.sql"), None, "indexing pending embeddings"),
     // R51.12 / R43.10: narrow chunk_vectors table for fast pre-normalized vector scans
-    (include_str!("../migrations/40_chunk_vectors.sql"), Some(backfill_chunk_vectors), "building the vector scan table"),
+    (
+        include_str!("../migrations/40_chunk_vectors.sql"),
+        Some(backfill_chunk_vectors),
+        "building the vector scan table",
+    ),
     // R43.18 / R51.15: user roles, invites, and revocable scoped read-only API tokens
     (include_str!("../migrations/41_team_tokens_and_roles.sql"), None, "adding roles, invites, and API tokens"),
     // R52.3 / R36.5: identifier-split FTS column + 2-column chunks_fts rebuild
-    (include_str!("../migrations/42_fts_ident_tokens.sql"), Some(backfill_ident_tokens), "indexing code identifiers for keyword search"),
+    (
+        include_str!("../migrations/42_fts_ident_tokens.sql"),
+        Some(backfill_ident_tokens),
+        "indexing code identifiers for keyword search",
+    ),
+    // R53.1: Team admin user lifecycle (disabled_at, token_version, password_resets)
+    (include_str!("../migrations/43_user_lifecycle.sql"), None, "updating team accounts"),
 ];
 
 const ENTITY_FK_INDEXES: &str = include_str!("../migrations/32_entity_fk_indexes.sql");
@@ -765,13 +828,15 @@ fn cleanup_legacy_entities(tx: &rusqlite::Transaction) -> rusqlite_migration::Ho
     } else {
         "SELECT id FROM ingested_items WHERE 0"
     };
-    let deleted = tx.execute(&format!("DELETE FROM entities WHERE {LEGACY_ENTITY} AND item_id NOT IN ({records})"), [marker])?;
+    let deleted =
+        tx.execute(&format!("DELETE FROM entities WHERE {LEGACY_ENTITY} AND item_id NOT IN ({records})"), [marker])?;
     let demoted = tx.execute(
         &format!("UPDATE entities SET status = 'unverified', updated_at = datetime('now') WHERE {LEGACY_ENTITY} AND status = 'verified'"),
         [marker],
     )?;
     let after = before - deleted as i64;
-    let detail = format!(r#"{{"before":{before},"legacy":{legacy},"deleted":{deleted},"demoted":{demoted},"after":{after}}}"#);
+    let detail =
+        format!(r#"{{"before":{before},"legacy":{legacy},"deleted":{deleted},"demoted":{demoted},"after":{after}}}"#);
     tracing::warn!("R45.10: legacy entities — {}", detail);
     tx.execute(
         "INSERT INTO system_events (component, level, message, detail) VALUES ('migration', 'info', 'R45.10 legacy entity cleanup', ?1)",
@@ -781,11 +846,9 @@ fn cleanup_legacy_entities(tx: &rusqlite::Transaction) -> rusqlite_migration::Ho
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
-        [table, column],
-        |r| r.get::<_, i64>(0),
-    )
+    conn.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", [table, column], |r| {
+        r.get::<_, i64>(0)
+    })
     .unwrap_or(0)
         > 0
 }
@@ -1013,7 +1076,9 @@ mod tests {
             ("chunks", "line_end"),
         ] {
             let n: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{col}'"), [], |r| r.get(0))
+                .query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{col}'"), [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             assert_eq!(n, 1, "{table}.{col} must exist after migrate");
         }
@@ -1056,13 +1121,13 @@ mod tests {
         drop_entity_fk_indexes(&conn);
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         conn.execute("INSERT INTO ingested_items (source_id, content_hash) VALUES (1,'h')", []).unwrap();
-        conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','x','llm')", []).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','x','llm')", [])
+            .unwrap();
         conn.execute("INSERT INTO chunks (item_id, entity_id, content) VALUES (1, 1, 'entity chunk')", []).unwrap();
         let tx = conn.transaction().unwrap();
         cleanup_legacy_entities(&tx).unwrap();
-        let plan: String = tx
-            .query_row("EXPLAIN QUERY PLAN DELETE FROM chunks WHERE entity_id = 1", [], |r| r.get(3))
-            .unwrap();
+        let plan: String =
+            tx.query_row("EXPLAIN QUERY PLAN DELETE FROM chunks WHERE entity_id = 1", [], |r| r.get(3)).unwrap();
         assert!(plan.contains("ix_chunks_entity_id"), "the hook indexes before its delete: {plan}");
         let left: i64 = tx.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0, "the entity chunk still cascades");
@@ -1101,8 +1166,11 @@ mod tests {
             )
             .unwrap();
             let iid = conn.last_insert_rowid();
-            conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1, ?2)", rusqlite::params![iid, format!("dup chunk {hash}")])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO chunks (item_id, content) VALUES (?1, ?2)",
+                rusqlite::params![iid, format!("dup chunk {hash}")],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO sections (item_id, level, title, path, created_at) VALUES (?1, 1, ?2, ?2, datetime('now'))",
                 rusqlite::params![iid, format!("dup section {hash}")],
@@ -1115,7 +1183,11 @@ mod tests {
     /// clean PDF and one shredded non-PDF wait for migration 36's hook.
     fn seed_unscored_pdfs(conn: &Connection, sid: i64) {
         let shredded = "Cancellati ons and Correcti ons with noti fi cati ons for processi ng of subscripti ons";
-        for (ext, text) in [("shredded.PDF", shredded), ("clean.pdf", "Cancellations and notifications for processing."), ("shredded.md", shredded)] {
+        for (ext, text) in [
+            ("shredded.PDF", shredded),
+            ("clean.pdf", "Cancellations and notifications for processing."),
+            ("shredded.md", shredded),
+        ] {
             conn.execute(
                 "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,?2,?2,?3,'pdf')",
                 rusqlite::params![sid, ext, text],
@@ -1138,7 +1210,11 @@ mod tests {
             .collect();
         assert_eq!(suspects, vec!["shredded.PDF".to_string()], "migration 36 scores existing PDFs from their text");
         let idx: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_ingested_items_pdf_suspect'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_ingested_items_pdf_suspect'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(idx, 1);
     }
@@ -1156,15 +1232,40 @@ mod tests {
             .collect();
         assert_eq!(kept, vec!["keep".to_string()], "the most recent copy survives");
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk keep'"), 1, "the survivor keeps its chunk");
-        assert_eq!(count("SELECT COUNT(*) FROM sections WHERE title = 'dup section keep'"), 1, "the survivor keeps its section");
-        assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk lose'"), 0, "the loser's chunk cascades");
-        assert_eq!(count("SELECT COUNT(*) FROM sections WHERE title = 'dup section lose'"), 0, "the loser's section cascades");
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk keep'"),
+            1,
+            "the survivor keeps its chunk"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sections WHERE title = 'dup section keep'"),
+            1,
+            "the survivor keeps its section"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chunks WHERE content = 'dup chunk lose'"),
+            0,
+            "the loser's chunk cascades"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sections WHERE title = 'dup section lose'"),
+            0,
+            "the loser's section cascades"
+        );
         assert_eq!(count("SELECT COUNT(*) FROM chunks WHERE item_id NOT IN (SELECT id FROM ingested_items)"), 0);
-        assert_eq!(count("SELECT COUNT(*) FROM ingested_items WHERE content_hash IN ('h','r')"), 2, "empty external ids are not merged");
+        assert_eq!(
+            count("SELECT COUNT(*) FROM ingested_items WHERE content_hash IN ('h','r')"),
+            2,
+            "empty external ids are not merged"
+        );
         assert_eq!(count("SELECT COUNT(*) FROM ingested_items WHERE external_id LIKE '#legacy-item-%'"), 1);
-        let sid: i64 = conn.query_row("SELECT source_id FROM ingested_items WHERE external_id = 'dup.md'", [], |r| r.get(0)).unwrap();
-        let dup = conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'dup.md','again')", [sid]);
+        let sid: i64 = conn
+            .query_row("SELECT source_id FROM ingested_items WHERE external_id = 'dup.md'", [], |r| r.get(0))
+            .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'dup.md','again')",
+            [sid],
+        );
         assert!(dup.is_err(), "the unique key rejects a second copy");
         let plan: String = conn
             .query_row("EXPLAIN QUERY PLAN SELECT id FROM ingested_items WHERE source_id = 1", [], |r| r.get(3))
@@ -1211,8 +1312,7 @@ mod tests {
             }
             // A real v10 DB also predates R27.4 — drop `note` so migration 15
             // has real work to do (same "duplicate column by design" rule).
-            conn.execute("ALTER TABLE relationships DROP COLUMN note", [])
-                .unwrap_or_else(|e| panic!("drop note: {e}"));
+            conn.execute("ALTER TABLE relationships DROP COLUMN note", []).unwrap_or_else(|e| panic!("drop note: {e}"));
             // A real v10 DB predates F-03 too — drop `processed_hash` so
             // migration 18 has real work to do (ALTER + one-shot backfill).
             conn.execute("ALTER TABLE ingested_items DROP COLUMN processed_hash", [])
@@ -1232,8 +1332,7 @@ mod tests {
             }
             // A real v10 DB also predates R40.7 — drop the vocabulary table
             // so migration 20 has real work to do (same rule).
-            conn.execute("DROP TABLE vocabulary", [])
-                .unwrap_or_else(|e| panic!("drop vocabulary: {e}"));
+            conn.execute("DROP TABLE vocabulary", []).unwrap_or_else(|e| panic!("drop vocabulary: {e}"));
             // A real v10 DB also predates R51.12 — drop chunk_vectors + triggers
             // before dropping chunks.embed_fp (DROP COLUMN re-validates triggers).
             conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_ai", []).unwrap();
@@ -1255,8 +1354,11 @@ mod tests {
             // R45.10: legacy rows for migration 27 — one on the unbucketed
             // item (deleted, with its entity chunk), one on a record item
             // (demoted), and a person-verified parser row (kept).
-            conn.execute("INSERT INTO ingested_items (source_id, content_hash, doc_type) VALUES (?1,'r','record')", [sid])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO ingested_items (source_id, content_hash, doc_type) VALUES (?1,'r','record')",
+                [sid],
+            )
+            .unwrap();
             let rec = conn.last_insert_rowid();
             for (iid, summary, reasoning) in [
                 (item, "legacy on reference", "rule-based classifier"),
@@ -1269,9 +1371,14 @@ mod tests {
                 )
                 .unwrap();
             }
-            let legacy_ref: i64 = conn.query_row("SELECT id FROM entities WHERE summary='legacy on reference'", [], |r| r.get(0)).unwrap();
-            conn.execute("INSERT INTO chunks (item_id, entity_id, content) VALUES (?1, ?2, 'entity chunk')", [item, legacy_ref])
+            let legacy_ref: i64 = conn
+                .query_row("SELECT id FROM entities WHERE summary='legacy on reference'", [], |r| r.get(0))
                 .unwrap();
+            conn.execute(
+                "INSERT INTO chunks (item_id, entity_id, content) VALUES (?1, ?2, 'entity chunk')",
+                [item, legacy_ref],
+            )
+            .unwrap();
             drop_entity_record_columns(&conn);
             drop_glossary_artifacts(&conn);
             drop_entity_fk_indexes(&conn);
@@ -1328,7 +1435,8 @@ mod tests {
             )
             .unwrap();
             conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", []).unwrap();
-            let item_for_ident: i64 = conn.query_row("SELECT id FROM ingested_items LIMIT 1", [], |r| r.get(0)).unwrap();
+            let item_for_ident: i64 =
+                conn.query_row("SELECT id FROM ingested_items LIMIT 1", [], |r| r.get(0)).unwrap();
             conn.execute(
                 "INSERT INTO chunks (item_id, content) VALUES (?1, 'fn billingProviderMigration(auth_token_hours: u64)')",
                 [item_for_ident],
@@ -1339,6 +1447,9 @@ mod tests {
             }
             // A real v10 DB also predates R43.18 / R51.15 — drop roles, invites, and api_tokens
             // before removing vec_chunks (DROP COLUMN re-validates triggers).
+            conn.execute("DROP TABLE IF EXISTS password_resets", []).unwrap();
+            conn.execute("ALTER TABLE users DROP COLUMN disabled_at", []).unwrap();
+            conn.execute("ALTER TABLE users DROP COLUMN token_version", []).unwrap();
             conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
             conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
             conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
@@ -1367,7 +1478,10 @@ mod tests {
         let mut conn = open_db(&path).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 42);
+        assert_eq!(v, 43);
+        assert!(column_exists(&conn, "users", "disabled_at"), "migration 43 adds users.disabled_at");
+        assert!(column_exists(&conn, "users", "token_version"), "migration 43 adds users.token_version");
+        assert!(table_exists(&conn, "password_resets"), "migration 43 creates password_resets");
         assert!(column_exists(&conn, "chunks", "ident_tokens"), "migration 42 adds chunks.ident_tokens");
         let ident_hits: i64 = conn
             .query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'provider AND token'", [], |r| r.get(0))
@@ -1399,7 +1513,11 @@ mod tests {
             ("system_events", "ix_system_events_source_id"),
         ] {
             let n: i64 = conn
-                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2", [table, index], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2",
+                    [table, index],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(n, 1, "migration 37 must create {index}");
         }
@@ -1417,35 +1535,50 @@ mod tests {
             ("entities", "ix_entities_item_id"),
         ] {
             let n: i64 = conn
-                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2", [table, index], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name=?2",
+                    [table, index],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(n, 1, "migrations 31/32 must create {index}");
         }
-        let plan: String = conn
-            .query_row("EXPLAIN QUERY PLAN DELETE FROM chunks WHERE entity_id = 1", [], |r| r.get(3))
-            .unwrap();
+        let plan: String =
+            conn.query_row("EXPLAIN QUERY PLAN DELETE FROM chunks WHERE entity_id = 1", [], |r| r.get(3)).unwrap();
         assert!(plan.contains("ix_chunks_entity_id"), "entity cascade must use the index: {plan}");
         // R47.2 (migration 30): migration 13 rebuilt system_events without
         // the column, so the hook must have added it.
         assert!(column_exists(&conn, "system_events", "dismissed_at"), "migration 30 adds dismissed_at");
         // R35.4 (migration 29): legacy `pii` labels bundle into `sensitive`,
         // `is_pii` becomes the tri-state override, chunk PII columns go.
-        let pii_labels: i64 = conn.query_row("SELECT COUNT(*) FROM sources WHERE label = 'pii'", [], |r| r.get(0)).unwrap();
+        let pii_labels: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sources WHERE label = 'pii'", [], |r| r.get(0)).unwrap();
         assert_eq!(pii_labels, 0, "migration 29 must bundle pii labels into sensitive");
         assert_eq!(
             conn.query_row("SELECT label FROM sources WHERE name = 's'", [], |r| r.get::<_, String>(0)).unwrap(),
             "sensitive"
         );
-        let is_pii_col: i64 =
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('ingested_items') WHERE name = 'is_pii'", [], |r| r.get(0)).unwrap();
+        let is_pii_col: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('ingested_items') WHERE name = 'is_pii'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(is_pii_col, 0, "is_pii must be renamed to sensitive_override");
-        let kept: Option<i64> =
-            conn.query_row("SELECT sensitive_override FROM ingested_items WHERE content_hash = 'h'", [], |r| r.get(0)).unwrap();
+        let kept: Option<i64> = conn
+            .query_row("SELECT sensitive_override FROM ingested_items WHERE content_hash = 'h'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(kept, Some(1), "an explicit mark survives as the override");
-        let cleared: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE sensitive_override IS NULL", [], |r| r.get(0)).unwrap();
+        let cleared: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ingested_items WHERE sensitive_override IS NULL", [], |r| r.get(0))
+            .unwrap();
         assert!(cleared >= 1, "unmarked rows become NULL (inherit)");
-        let chunk_pii: i64 =
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name IN ('is_pii','pii_categories')", [], |r| r.get(0)).unwrap();
+        let chunk_pii: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name IN ('is_pii','pii_categories')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(chunk_pii, 0, "migration 29 must drop the chunk PII columns");
         let generations: Vec<i64> = conn
             .prepare("SELECT chunker_version FROM ingested_items")
@@ -1454,7 +1587,10 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert!(!generations.is_empty() && generations.iter().all(|&g| g == 1), "migration 28 (R36.2) starts existing items at generation 1: {generations:?}");
+        assert!(
+            !generations.is_empty() && generations.iter().all(|&g| g == 1),
+            "migration 28 (R36.2) starts existing items at generation 1: {generations:?}"
+        );
         let egens: Vec<i64> = conn
             .prepare("SELECT extractor_gen FROM ingested_items")
             .unwrap()
@@ -1462,7 +1598,10 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert!(!egens.is_empty() && egens.iter().all(|&g| g == 1), "migration 33 (R48.18) starts existing items at generation 1: {egens:?}");
+        assert!(
+            !egens.is_empty() && egens.iter().all(|&g| g == 1),
+            "migration 33 (R48.18) starts existing items at generation 1: {egens:?}"
+        );
         let asset_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('assets','asset_blobs','assets_blob_gc_delete','assets_blob_gc_update')",
@@ -1471,22 +1610,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(asset_tables, 4, "migration 26 (R46.7) must create the asset tables + GC triggers");
-        let distilled: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind = 'distilled'", [], |r| r.get(0)).unwrap();
+        let distilled: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind = 'distilled'", [], |r| r.get(0)).unwrap();
         assert_eq!(distilled, 0, "migration 25 (R45.18) must drop distilled chunks");
         let glossary_col: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('ingested_items') WHERE name = 'is_glossary'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('ingested_items') WHERE name = 'is_glossary'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(glossary_col, 1, "migration 24 (R45.13) must add is_glossary");
         // R45.5 (migration 22): legacy vectors are stamped with the default
         // HTTP-embedder fingerprint; the state table exists, empty.
-        let fp: String = conn
-            .query_row("SELECT embed_fp FROM chunks WHERE content = 'legacy'", [], |r| r.get(0))
-            .unwrap();
+        let fp: String =
+            conn.query_row("SELECT embed_fp FROM chunks WHERE content = 'legacy'", [], |r| r.get(0)).unwrap();
         assert_eq!(fp, "ollama:nomic-embed-text:2");
         let states: i64 = conn.query_row("SELECT COUNT(*) FROM embed_state", [], |r| r.get(0)).unwrap();
         assert_eq!(states, 0);
         let record_cols: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('entities') WHERE name IN ('record_id','due','done')", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('entities') WHERE name IN ('record_id','due','done')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(record_cols, 3, "migration 23 (R45.8) must add the record columns");
         let vocab: String = conn
@@ -1512,21 +1657,19 @@ mod tests {
         let entity_chunks: i64 =
             conn.query_row("SELECT COUNT(*) FROM chunks WHERE content = 'entity chunk'", [], |r| r.get(0)).unwrap();
         assert_eq!(entity_chunks, 0, "the deleted entity's chunk cascades");
-        let detail: String = conn
-            .query_row("SELECT detail FROM system_events WHERE component = 'migration'", [], |r| r.get(0))
-            .unwrap();
+        let detail: String =
+            conn.query_row("SELECT detail FROM system_events WHERE component = 'migration'", [], |r| r.get(0)).unwrap();
         assert_eq!(detail, r#"{"before":3,"legacy":2,"deleted":1,"demoted":1,"after":2}"#);
-        let adopted: String =
-            conn.query_row("SELECT processed_hash FROM ingested_items WHERE content_hash = 'h'", [], |r| r.get(0)).unwrap();
-        assert_eq!(adopted, "h", "migration 18 must backfill processed_hash=content_hash");
-        let sys_sql: String = conn
-            .query_row("SELECT sql FROM sqlite_master WHERE name = 'system_events'", [], |r| r.get(0))
+        let adopted: String = conn
+            .query_row("SELECT processed_hash FROM ingested_items WHERE content_hash = 'h'", [], |r| r.get(0))
             .unwrap();
+        assert_eq!(adopted, "h", "migration 18 must backfill processed_hash=content_hash");
+        let sys_sql: String =
+            conn.query_row("SELECT sql FROM sqlite_master WHERE name = 'system_events'", [], |r| r.get(0)).unwrap();
         assert!(sys_sql.contains("DEFAULT CURRENT_TIMESTAMP"), "migration 13 must apply: {sys_sql}");
         // Chunk writes (insert, embedding update, delete) work again.
         let item: i64 = conn.query_row("SELECT id FROM ingested_items", [], |r| r.get(0)).unwrap();
-        conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'body', x'00')", [item])
-            .unwrap();
+        conn.execute("INSERT INTO chunks (item_id, content, embedding) VALUES (?1, 'body', x'00')", [item]).unwrap();
         let chunk = conn.last_insert_rowid();
         conn.execute("UPDATE chunks SET embedding = x'01' WHERE id = ?1", [chunk]).unwrap();
         conn.execute("DELETE FROM chunks WHERE id = ?1", [chunk]).unwrap();
@@ -1542,12 +1685,16 @@ mod tests {
         assert!(!exports.exists(), "at version 27 nothing is backed up");
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         conn.execute("INSERT INTO ingested_items (source_id, content_hash) VALUES (1,'h')", []).unwrap();
-        conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','x','record parser')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','x','record parser')",
+            [],
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 26).unwrap();
         backup_before_legacy_cleanup(&conn, &path).unwrap();
         assert!(!exports.exists(), "parser rows alone need no backup");
-        conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','y','llm')", []).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary, reasoning) VALUES (1,'decision','y','llm')", [])
+            .unwrap();
         backup_before_legacy_cleanup(&conn, &path).unwrap();
         let files: Vec<_> = std::fs::read_dir(&exports).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(files.len(), 1);
@@ -1579,16 +1726,23 @@ mod tests {
         conn.execute("DROP INDEX ix_ingested_items_pdf_suspect", []).unwrap();
         conn.execute("ALTER TABLE ingested_items DROP COLUMN pdf_suspect", []).unwrap();
         conn.execute("ALTER TABLE ingested_items DROP COLUMN doc_updated_at", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS password_resets", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN disabled_at", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN token_version", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
         conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
         conn.pragma_update(None, "user_version", 33).unwrap();
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 42);
+        assert_eq!(v, 43);
+        assert!(column_exists(&conn, "users", "disabled_at"), "migration 43 adds users.disabled_at");
+        assert!(column_exists(&conn, "users", "token_version"), "migration 43 adds users.token_version");
+        assert!(table_exists(&conn, "password_resets"), "migration 43 creates password_resets");
         assert!(!table_exists(&conn, "vec_chunks"));
         assert!(vec_trigger_sql(&conn).is_empty(), "the sync triggers go with the table");
-        let blob: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
+        let blob: Vec<u8> =
+            conn.query_row("SELECT embedding FROM chunks WHERE content = 'v'", [], |r| r.get(0)).unwrap();
         assert_eq!(blob, vec![0x00, 0x00, 0x80, 0x3f], "the vector itself stays in chunks.embedding");
         conn.execute("UPDATE chunks SET embedding = x'00000040' WHERE content = 'v'", []).unwrap();
         conn.execute("DELETE FROM chunks WHERE content = 'v'", []).unwrap();
@@ -1643,7 +1797,10 @@ mod tests {
         for (sql, idx) in [
             ("EXPLAIN QUERY PLAN UPDATE assets SET section_id = NULL WHERE section_id = 1", "ix_assets_section_id"),
             ("EXPLAIN QUERY PLAN DELETE FROM vocabulary WHERE item_id = 1", "ix_vocabulary_item_id"),
-            ("EXPLAIN QUERY PLAN UPDATE system_events SET source_id = NULL WHERE source_id = 1", "ix_system_events_source_id"),
+            (
+                "EXPLAIN QUERY PLAN UPDATE system_events SET source_id = NULL WHERE source_id = 1",
+                "ix_system_events_source_id",
+            ),
         ] {
             let plan: String = conn.query_row(sql, [], |r| r.get(3)).unwrap();
             assert!(plan.contains(idx), "expected {idx} in query plan for `{sql}`: {plan}");
@@ -1661,7 +1818,8 @@ mod tests {
 
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         let sid = conn.last_insert_rowid();
-        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid])
+            .unwrap();
         let iid = conn.last_insert_rowid();
         conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1, 'alpha_token original')", [iid]).unwrap();
         let cid = conn.last_insert_rowid();
@@ -1672,14 +1830,21 @@ mod tests {
         };
 
         let before = fts_snapshot(&conn);
-        conn.execute("UPDATE chunks SET embedding = x'0000803f', embed_fp = 'ollama:nomic-embed-text:1' WHERE id = ?1", [cid])
-            .unwrap();
+        conn.execute(
+            "UPDATE chunks SET embedding = x'0000803f', embed_fp = 'ollama:nomic-embed-text:1' WHERE id = ?1",
+            [cid],
+        )
+        .unwrap();
         let after_embed = fts_snapshot(&conn);
         assert_eq!(before, after_embed, "updating embedding/embed_fp must not fire chunks_fts_au");
 
         conn.execute("UPDATE chunks SET content = 'beta_token updated' WHERE id = ?1", [cid]).unwrap();
-        let alpha_hits: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'alpha_token'", [], |r| r.get(0)).unwrap();
-        let beta_hits: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'beta_token'", [], |r| r.get(0)).unwrap();
+        let alpha_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'alpha_token'", [], |r| r.get(0))
+            .unwrap();
+        let beta_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'beta_token'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(alpha_hits, 0, "old content token must be removed from FTS");
         assert_eq!(beta_hits, 1, "new content token must be indexed in FTS");
         conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')", []).unwrap();
@@ -1690,16 +1855,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let conn = init_db(&dir.path().join("idx39.db")).unwrap();
         let plan: String = conn
-            .query_row(
-                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM chunks WHERE embedding IS NULL",
-                [],
-                |r| r.get(3),
-            )
+            .query_row("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(3))
             .unwrap();
-        assert!(
-            plan.contains("ix_chunks_embedding_null"),
-            "expected ix_chunks_embedding_null in query plan: {plan}"
-        );
+        assert!(plan.contains("ix_chunks_embedding_null"), "expected ix_chunks_embedding_null in query plan: {plan}");
     }
 
     #[test]
@@ -1712,6 +1870,9 @@ mod tests {
         conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_ai", []).unwrap();
         conn.execute("DROP TRIGGER IF EXISTS chunk_vectors_au", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS chunk_vectors", []).unwrap();
+        conn.execute("DROP TABLE IF EXISTS password_resets", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN disabled_at", []).unwrap();
+        conn.execute("ALTER TABLE users DROP COLUMN token_version", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS api_tokens", []).unwrap();
         conn.execute("DROP TABLE IF EXISTS invites", []).unwrap();
         conn.execute("ALTER TABLE users DROP COLUMN role", []).unwrap();
@@ -1719,7 +1880,8 @@ mod tests {
 
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         let sid = conn.last_insert_rowid();
-        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid])
+            .unwrap();
         let iid = conn.last_insert_rowid();
         let raw_3_4 = crate::embedder::pack_single(&[3.0, 4.0]);
         let unit_3_4 = crate::embedder::pack_single(&[0.6, 0.8]);
@@ -1743,25 +1905,38 @@ mod tests {
 
         migrate_all(&mut conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 42);
+        assert_eq!(v, 43);
+        assert!(column_exists(&conn, "users", "disabled_at"), "migration 43 adds users.disabled_at");
+        assert!(column_exists(&conn, "users", "token_version"), "migration 43 adds users.token_version");
+        assert!(table_exists(&conn, "password_resets"), "migration 43 creates password_resets");
 
         // Leaf chunks backfilled & normalized; summary chunk excluded.
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap();
         assert_eq!(total, 2, "only document and caption chunks are backfilled");
         let (doc_blob, doc_fp): (Vec<u8>, String) = conn
-            .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [doc_cid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [doc_cid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(doc_blob, unit_3_4, "backfill must normalize vectors to unit L2 norm");
         assert_eq!(doc_fp, "ollama:nomic-embed-text:2");
-        let cap_fp: String = conn
-            .query_row("SELECT embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r.get(0))
-            .unwrap();
+        let cap_fp: String =
+            conn.query_row("SELECT embed_fp FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r.get(0)).unwrap();
         assert_eq!(cap_fp, "", "NULL embed_fp maps to empty string");
 
         // Clearing embedding removes row via trigger; deleting item/source cascades.
         conn.execute("UPDATE chunks SET embedding = NULL WHERE id = ?1", [cap_cid]).unwrap();
-        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r.get(0)).unwrap(), 0);
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors WHERE chunk_id = ?1", [cap_cid], |r| r
+                .get(0))
+                .unwrap(),
+            0
+        );
         conn.execute("DELETE FROM sources WHERE id = ?1", [sid]).unwrap();
-        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap(), 0, "ON DELETE CASCADE must remove chunk_vectors rows");
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM chunk_vectors", [], |r| r.get(0)).unwrap(),
+            0,
+            "ON DELETE CASCADE must remove chunk_vectors rows"
+        );
     }
 }

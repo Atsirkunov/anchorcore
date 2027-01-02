@@ -5,7 +5,7 @@ mod common;
 
 use common::TestServer;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "test-auth-secret-0123456789abcdef";
@@ -40,13 +40,8 @@ async fn create_and_sync_folder(
         .expect("source json");
     let sid = created["id"].as_i64().expect("source id");
 
-    let sync_resp = srv
-        .client
-        .post(srv.url(&format!("/sources/{sid}/sync")))
-        .bearer_auth(jwt)
-        .send()
-        .await
-        .expect("sync source");
+    let sync_resp =
+        srv.client.post(srv.url(&format!("/sources/{sid}/sync"))).bearer_auth(jwt).send().await.expect("sync source");
     assert!(sync_resp.status().is_success(), "sync failed: {}", sync_resp.status());
     let job: Value = sync_resp.json().await.expect("job json");
     let jid = job["id"].as_i64().expect("job id");

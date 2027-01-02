@@ -50,12 +50,7 @@ const RECORD_PATTERNS: &[&str] = &[
 /// extension fast path, never here.
 pub fn assign_bucket(text: &str) -> String {
     static RECORD_SET: OnceLock<regex::RegexSet> = OnceLock::new();
-    let set = RECORD_SET.get_or_init(|| {
-        RegexSetBuilder::new(RECORD_PATTERNS)
-            .case_insensitive(true)
-            .build()
-            .unwrap()
-    });
+    let set = RECORD_SET.get_or_init(|| RegexSetBuilder::new(RECORD_PATTERNS).case_insensitive(true).build().unwrap());
     if set.is_match(text) {
         "record".to_string()
     } else {
@@ -193,7 +188,18 @@ mod tests {
         // Only the record bucket extracts; reference, code, and every
         // legacy 8-way value yield nothing (chunks keep them findable).
         let text = "We decided to approve the budget. Next step: Alice will draft the plan.";
-        for t in ["reference", "code", "meeting", "decision_log", "documentation", "standards", "runbook", "prd", "general", ""] {
+        for t in [
+            "reference",
+            "code",
+            "meeting",
+            "decision_log",
+            "documentation",
+            "standards",
+            "runbook",
+            "prd",
+            "general",
+            "",
+        ] {
             assert!(classify_rules_typed(text, "ref", t).is_empty(), "{t:?} must emit nothing");
         }
     }
@@ -306,7 +312,8 @@ mod tests {
         assert!(filler.chars().count() > 15_000);
         assert_eq!(assign_bucket(&filler), "reference");
 
-        let late_decision = format!("{filler}\n# Decision: Migrate to Postgres — D0042\n\n**Status:** Approved\n**Owner:** @alice\n");
+        let late_decision =
+            format!("{filler}\n# Decision: Migrate to Postgres — D0042\n\n**Status:** Approved\n**Owner:** @alice\n");
         assert_eq!(assign_bucket(&late_decision), "record");
 
         let late_actions = format!("{filler}\n## Action items\n- [ ] @bob: verify failover\n");

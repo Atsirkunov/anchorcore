@@ -24,7 +24,7 @@ same retrieval the UI uses. Agents that prefer plain HTTP use the REST skill.
 
 | Tool | Parameters | Returns | Maps to |
 |---|---|---|---|
-| `ask` | `question` (required), `project_id?`, `public_only?`, `include_content?` | composed answer (local mode) or `agent_compose` evidence (agent mode, §2.2) + citations with provenance (item id + file path + title + env class on every citation; full chunk bytes on opt-in — always in agent mode — capped at 4000 chars with `content_truncated`) + `mode`/`warning` flags (§2.1) | `POST /qa`, `POST /qa/public` |
+| `ask` | `question` (required), `project_id?`, `public_only?`, `include_content?` | composed answer (model mode) or `agent_compose` evidence (agent mode, §2.2) + citations with provenance (item id + file path + title + env class on every citation; full chunk bytes on opt-in — always in agent mode — capped at 4000 chars with `content_truncated`) + `mode`/`warning` flags (§2.1) | `POST /qa`, `POST /qa/public` |
 | `search` | `query` (required), `k` (default 8, max 50), `project_id?`, `public_only?`, `env?` (`live`/`test`) | cited chunks with provenance (item id/title/path, env class, source ref, score); summaries/snippets window on the match; test fixtures rank below live hits unless the query names them; long chunks capped at 4000 chars with `content_truncated` flagged; `images` (asset refs on the passage, R46.10 — fetch with `get_asset`) | `POST /qa/search` |
 | `get_asset` | `asset_id` (from `images` on a hit/citation) | the image as an MCP image block + metadata (`mime`, `w`, `h`, `size`, `url`); SVG returns as markup text; over 1.5 MB → error with size + raw url; sensitive sources gated like `search` (R46.10) | `GET /media/:uid?format=json` |
 | `get_entity` | `entity_id` | entity + parent item/chunk links (`item_id`, `chunk_id`) + parent item's Sensitive state (`item_sensitive`) | Entity graph |
@@ -119,11 +119,14 @@ AnchorCore never picks a model behind the user's back. The contract:
   the wizard's "Ask a question" step) verifies the endpoint end to end: only
   `mode: "composed"` means answers really work.
 
-### 2.2 Agentic vs local LLM — `llm_mode` (R45.2)
+### 2.2 Agent vs answer model — `llm_mode` (R45.2, R53.2)
 
-One setting (`PUT /settings {"llm_mode":"agent"|"local"}`, Settings → "Who
-writes the answers?"; default `local`, so upgrades keep today's behavior).
-`GET /system/status` reports it as `llm_mode` (and `answer.mode`).
+One setting (`PUT /settings {"llm_mode":"agent"|"model"}`, Settings → "Who
+writes the answers?"; default `model`, so upgrades keep answering; legacy
+`"local"` is accepted as a backwards-compatible alias and canonicalizes to
+`"model"`). `GET /system/status` reports it as `llm_mode` (and `answer.mode`),
+alongside `answer.provider` (`ollama` | `configured` | `missing`) and
+`answer.base_url`.
 
 - **`agent`** — the user's AI agent writes answers, over **MCP or the REST
   `ask-docs` skill** (equal channels; no feature is MCP-only).
@@ -133,9 +136,9 @@ writes the answers?"; default `local`, so upgrades keep today's behavior).
   `mode: "agent_compose"` — `answer` is a one-line "compose from the cited
   passages" instruction, citations always carry `content`, and there is
   **no warning**. `answer_ready` is `true` with no answer model configured.
-- **`local`** — the configured answer model writes answers (`composed`;
-  `context_only` + warning when it can't). A BYO OpenAI-compatible endpoint
-  is an advanced setting on this same path, not a third mode.
+- **`model`** — the configured answer model (local Ollama or a BYO cloud
+  OpenAI-compatible API) writes answers (`composed`; `context_only` + warning
+  when it can't).
 
 `search` / `POST /qa/search` is identical in both modes. The Sensitive gate
 uses the same caller rule for `ask` and `search` in both modes (R35.5):
@@ -145,7 +148,7 @@ Settings → Sensitive sources (R35.6) or the admin set `ANCHOR_CLOUD_TRUST=1`.
 Agent trust is its own destination, never inferred from the answer provider:
 a local Ollama answer model does not open agents. Separate switches allow
 the cloud embedder and the cloud answer provider (each bound to the host it
-named — a new host closes it). In local mode an agent caller without the
+named — a new host closes it). In model mode an agent caller without the
 agents switch also gets an answer composed without Sensitive input, so the
 composed text cannot carry it. Only the app UI can flip a switch
 (`PUT /settings/sensitive-sharing`, audited in `system_events`); agents

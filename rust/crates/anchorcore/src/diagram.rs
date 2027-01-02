@@ -101,11 +101,8 @@ pub fn render(d: &Diagram) -> String {
 fn layout(d: &Diagram) -> Ctx<'_> {
     let frame_ix: HashMap<&str, usize> = d.frames.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
     let node_ix: HashMap<&str, usize> = d.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
-    let node_group: Vec<usize> = d
-        .nodes
-        .iter()
-        .map(|n| n.frame.as_deref().and_then(|id| frame_ix.get(id)).map_or(0, |&i| i + 1))
-        .collect();
+    let node_group: Vec<usize> =
+        d.nodes.iter().map(|n| n.frame.as_deref().and_then(|id| frame_ix.get(id)).map_or(0, |&i| i + 1)).collect();
     let tol = row_tolerance(&d.nodes);
     let mut groups = vec![Group::default(); d.frames.len() + 1];
     place_nodes(d, &node_group, tol, &mut groups);
@@ -127,7 +124,13 @@ fn place_nodes(d: &Diagram, node_group: &[usize], tol: f64, groups: &mut [Group]
 /// Edge sort key: (source rank, target rank, label, input index).
 type EdgeKey = (usize, usize, String, usize);
 
-fn place_edges<'a>(d: &'a Diagram, node_ix: &HashMap<&str, usize>, node_group: &[usize], tol: f64, groups: &mut [Group]) {
+fn place_edges<'a>(
+    d: &'a Diagram,
+    node_ix: &HashMap<&str, usize>,
+    node_group: &[usize],
+    tol: f64,
+    groups: &mut [Group],
+) {
     let pts: Vec<(f64, f64)> = d.nodes.iter().map(|n| (n.x, n.y)).collect();
     let mut rank = vec![0usize; d.nodes.len()];
     for (r, i) in reading_order(&pts, tol).into_iter().enumerate() {
@@ -343,10 +346,7 @@ mod tests {
             ],
             edges: vec![],
         };
-        assert_eq!(
-            render(&d),
-            "## Outer\n\n### Inner\n\n- Deep\n\n## Cycle A\n\n- In A\n\n## Cycle B\n\n- In B\n"
-        );
+        assert_eq!(render(&d), "## Outer\n\n### Inner\n\n- Deep\n\n## Cycle A\n\n- In A\n\n## Cycle B\n\n- In B\n");
     }
 
     #[test]
@@ -388,7 +388,10 @@ mod tests {
             edges: vec![edge(Some("m"), Some("r"), "reopen"), edge(None, Some("r"), "start")],
         };
         let out = render(&d);
-        assert_eq!(out, "- Merge\n\n- Merge → Review PR: reopen\n\n## Review\n\n- Review PR\n\n- ? → Review PR: start\n");
+        assert_eq!(
+            out,
+            "- Merge\n\n- Merge → Review PR: reopen\n\n## Review\n\n- Review PR\n\n- ? → Review PR: start\n"
+        );
     }
 
     #[test]
@@ -416,7 +419,10 @@ mod tests {
         assert!(paths.iter().any(|p| p.ends_with("Ship")), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("not a heading")), "{paths:?}");
         assert!(paths.iter().all(|p| !p.starts_with(" > ")), "{paths:?}");
-        let edge_chunk = chunks.iter().find(|c| c.content.contains("Bump version → Push tag: after notes")).expect("edge line chunked");
+        let edge_chunk = chunks
+            .iter()
+            .find(|c| c.content.contains("Bump version → Push tag: after notes"))
+            .expect("edge line chunked");
         assert!(edge_chunk.path.ends_with("Prepare"), "{}", edge_chunk.path);
         assert!(edge_chunk.line_start > 0);
     }

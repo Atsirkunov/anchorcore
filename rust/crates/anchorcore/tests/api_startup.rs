@@ -79,7 +79,8 @@ async fn failed_migration_keeps_serving_the_error_with_data_rolled_back() {
         return;
     }
     let mut srv = TestServer::spawn_unready(&[("ANCHOR_TEST_FAIL_MIGRATION", "30")]);
-    let body = wait_for(&srv, "503 failed", |s, b| s == StatusCode::SERVICE_UNAVAILABLE && b["status"] == "failed").await;
+    let body =
+        wait_for(&srv, "503 failed", |s, b| s == StatusCode::SERVICE_UNAVAILABLE && b["status"] == "failed").await;
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("migration 30") && error.contains("simulated migration failure"), "{body}");
     let data = body["data_state"].as_str().unwrap();
@@ -88,7 +89,10 @@ async fn failed_migration_keeps_serving_the_error_with_data_rolled_back() {
     assert!(data.contains("versions 1–29") && data.contains("kept"), "{data}");
     assert!(body["log_file"].as_str().unwrap().ends_with("anchorcore.log"), "{body}");
     let support = body["support"].as_str().unwrap();
-    assert!(support.contains(env!("CARGO_PKG_VERSION")) && support.contains("simulated migration failure"), "{support}");
+    assert!(
+        support.contains(env!("CARGO_PKG_VERSION")) && support.contains("simulated migration failure"),
+        "{support}"
+    );
     // The home directory never leaks into the public /health body.
     if let Ok(home) = std::env::var("HOME") {
         assert!(!body.to_string().contains(&home), "{body}");
@@ -108,7 +112,9 @@ async fn failed_migration_keeps_serving_the_error_with_data_rolled_back() {
         let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 29, "migration 30 rolled back, 1–29 kept");
         let has: i64 = db
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('system_events') WHERE name = 'dismissed_at'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('system_events') WHERE name = 'dismissed_at'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(has, 0, "migration 30's column was rolled back");
     }

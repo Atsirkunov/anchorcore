@@ -14,9 +14,7 @@ impl FolderWatcher {
     pub fn new(path: &Path) -> Result<Self, String> {
         let (tx, rx) = channel();
         let mut watcher = notify::recommended_watcher(tx).map_err(|e| e.to_string())?;
-        watcher
-            .watch(path, RecursiveMode::Recursive)
-            .map_err(|e| e.to_string())?;
+        watcher.watch(path, RecursiveMode::Recursive).map_err(|e| e.to_string())?;
         Ok(Self { _watcher: watcher, rx })
     }
 

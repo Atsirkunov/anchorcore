@@ -17,12 +17,8 @@ const DEFAULT_URL: &str = "http://127.0.0.1:8000";
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 fn http_client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("client")
-    })
+    CLIENT
+        .get_or_init(|| reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("client"))
 }
 
 /// R43.7 follow-up: the MCP hop must outlast a legitimately slow backend.
@@ -48,13 +44,17 @@ fn csrf_cache() -> &'static tokio::sync::Mutex<Option<String>> {
 async fn get_csrf_token() -> Option<String> {
     {
         let guard = csrf_cache().lock().await;
-        if let Some(t) = &*guard { return Some(t.clone()); }
+        if let Some(t) = &*guard {
+            return Some(t.clone());
+        }
     }
     // fetch fresh
     let base = backend_url().await;
     let url = format!("{}/csrf", base.trim_end_matches('/'));
     let resp = http_client().get(&url).send().await.ok()?;
-    if !resp.status().is_success() { return None; }
+    if !resp.status().is_success() {
+        return None;
+    }
     let v: Value = resp.json().await.ok()?;
     let token = v.get("csrf_token")?.as_str()?.to_string();
     let mut guard = csrf_cache().lock().await;
@@ -205,10 +205,7 @@ enum CallCtx {
     Stdio,
     /// Streamable HTTP `/mcp` mode: dispatches to the server's own local
     /// loopback URL without UI headers, preserving the caller's auth.
-    LocalHttp {
-        state: crate::health::AppState,
-        auth_header: Option<String>,
-    },
+    LocalHttp { state: crate::health::AppState, auth_header: Option<String> },
 }
 
 fn local_loopback_base(data_dir: &str) -> String {
@@ -248,10 +245,7 @@ async fn local_http_call(
     if method == "POST" {
         req = req.header("X-CSRF-Token", state.csrf_token.as_str());
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| unreachable_message(&base, &e.to_string()))?;
+    let resp = req.send().await.map_err(|e| unreachable_message(&base, &e.to_string()))?;
     if resp.status() == 404 {
         return Err("not found".to_string());
     }
@@ -286,40 +280,92 @@ fn audit_mcp(ctx: &CallCtx, tool: &str, detail: &str) {
     };
     let db_path = crate::db::resolve_db_path(&data_dir);
     if let Ok(conn) = crate::db::open_db(&db_path) {
-        crate::common::best_effort("audit_mcp", conn.execute("INSERT INTO system_events (component, level, message, detail) VALUES ('mcp','info',?1,?2)",
-            rusqlite::params![format!("mcp tool {}", tool), detail.chars().take(800).collect::<String>()]));
+        crate::common::best_effort(
+            "audit_mcp",
+            conn.execute(
+                "INSERT INTO system_events (component, level, message, detail) VALUES ('mcp','info',?1,?2)",
+                rusqlite::params![format!("mcp tool {}", tool), detail.chars().take(800).collect::<String>()],
+            ),
+        );
     }
+}
+
+/// R53.6: write text body (`content` when present; else `summary`/`snippet`),
+/// avoiding redundant 500-char previews alongside verbatim chunk bytes.
+fn push_compact_body(map: &mut serde_json::Map<String, Value>, src: &Value, is_citation: bool) {
+    let raw_content = src.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let truncated =
+        raw_content.chars().count() > 4000 || src.get("content_truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let content: String = raw_content.chars().take(4000).collect();
+    if !content.is_empty() {
+        map.insert("content".to_string(), json!(content));
+        if truncated {
+            map.insert("content_truncated".to_string(), json!(true));
+        }
+        return;
+    }
+    let summary: String = src.get("summary").and_then(|v| v.as_str()).unwrap_or("").chars().take(500).collect();
+    if !summary.is_empty() {
+        map.insert("summary".to_string(), json!(summary));
+    }
+    if is_citation {
+        let snippet: String = src.get("snippet").and_then(|v| v.as_str()).unwrap_or("").chars().take(500).collect();
+        if !snippet.is_empty() && snippet != summary {
+            map.insert("snippet".to_string(), json!(snippet));
+        }
+    }
+}
+
+/// R53.6: write provenance & non-default metadata, omitting null/empty/default
+/// noise (`entity_id: null`, `conflicts_with: []`, `images: []`, `kind: document`).
+fn push_compact_meta(map: &mut serde_json::Map<String, Value>, src: &Value) {
+    for key in ["chunk_id", "entity_id", "section_id", "source_id", "item_id", "score"] {
+        if let Some(v) = src.get(key).filter(|v| !v.is_null()) {
+            map.insert(key.to_string(), v.clone());
+        }
+    }
+    for (key, default_val) in [("kind", "document"), ("env", "live")] {
+        let val = src.get(key).and_then(|v| v.as_str()).unwrap_or(default_val);
+        if val != default_val {
+            map.insert(key.to_string(), json!(val));
+        }
+    }
+    let breadcrumb = src.get("breadcrumb").and_then(|v| v.as_str()).unwrap_or("");
+    let path = src.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    map.insert("breadcrumb".to_string(), json!(breadcrumb));
+    if !path.is_empty() && path != breadcrumb {
+        map.insert("path".to_string(), json!(path));
+    }
+    for key in ["source_ref", "item_title", "doc_type"] {
+        if let Some(s) = src.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            map.insert(key.to_string(), json!(s));
+        }
+    }
+    let line_start = src.get("line_start").and_then(|v| v.as_i64()).unwrap_or(0);
+    let line_end = src.get("line_end").and_then(|v| v.as_i64()).unwrap_or(0);
+    if line_start > 0 || line_end > 0 {
+        map.insert("line_start".to_string(), json!(line_start));
+        map.insert("line_end".to_string(), json!(line_end));
+    }
+    for key in ["conflicts_with", "images"] {
+        if let Some(arr) = src.get(key).and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+            map.insert(key.to_string(), Value::Array(arr.clone()));
+        }
+    }
+}
+
+fn push_compact_common(map: &mut serde_json::Map<String, Value>, src: &Value, is_citation: bool) {
+    push_compact_meta(map, src);
+    push_compact_body(map, src, is_citation);
 }
 
 /// MCP citation projection: caps bytes but says so ("unknown" backends
 /// have no content key — empty string, never truncated). R36.3 passes the
 /// parent-return shape through (`chunk_id`/`section_id`/`breadcrumb`).
 fn citation_json(c: &Value) -> Value {
-    let content = c.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let content_truncated = content.chars().count() > 4000;
-    json!({
-    "entity_id": c.get("entity_id"),
-    "item_id": c.get("item_id"),
-    "chunk_id": c.get("chunk_id"),
-    "section_id": c.get("section_id"),
-    "kind": c.get("kind").and_then(|v| v.as_str()).unwrap_or("document"),
-    "summary": c.get("summary").and_then(|v| v.as_str()).unwrap_or("").chars().take(500).collect::<String>(),
-    "content": content.chars().take(4000).collect::<String>(),
-    "content_truncated": content_truncated,
-    "source_ref": c.get("source_ref").and_then(|v| v.as_str()).unwrap_or(""),
-    "path": c.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-    "breadcrumb": c.get("breadcrumb").and_then(|v| v.as_str()).unwrap_or(""),
-    "item_title": c.get("item_title").and_then(|v| v.as_str()).unwrap_or(""),
-    "doc_type": c.get("doc_type").and_then(|v| v.as_str()).unwrap_or(""),
-    "env": c.get("env").and_then(|v| v.as_str()).unwrap_or("live"),
-    "conflicts_with": c.get("conflicts_with").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
-    "score": c.get("score"),
-    "line_start": c.get("line_start").and_then(|v| v.as_i64()).unwrap_or(0),
-    "line_end": c.get("line_end").and_then(|v| v.as_i64()).unwrap_or(0),
-    "snippet": c.get("snippet").and_then(|v| v.as_str()).unwrap_or("").chars().take(500).collect::<String>(),
-    // R46.9/R46.10: image refs (agent_compose); fetch bytes with get_asset
-    "images": c.get("images").cloned().unwrap_or_else(|| json!([]))
-    })
+    let mut map = serde_json::Map::new();
+    push_compact_common(&mut map, c, true);
+    Value::Object(map)
 }
 
 /// MCP search-hit projection: context budget caps chunk bytes but says so
@@ -327,34 +373,18 @@ fn citation_json(c: &Value) -> Value {
 /// agent re-fetch the entity for the rest). R36.3 passes the parent-return
 /// shape through (`section_id`/`breadcrumb`).
 fn search_hit_json(h: &Value) -> Value {
-    let content = h.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let content_truncated = content.chars().count() > 4000;
-    json!({
-    "chunk_id": h.get("chunk_id"),
-    "entity_id": h.get("entity_id"),
-    "section_id": h.get("section_id"),
-    "kind": h.get("kind").and_then(|v| v.as_str()).unwrap_or("document"),
-    "summary": h.get("summary").and_then(|v| v.as_str()).unwrap_or("").chars().take(500).collect::<String>(),
-    "content": content.chars().take(4000).collect::<String>(),
-    "content_truncated": content_truncated,
-    "source_ref": h.get("source_ref").and_then(|v| v.as_str()).unwrap_or(""),
-    "path": h.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-    "breadcrumb": h.get("breadcrumb").and_then(|v| v.as_str()).unwrap_or(""),
-    "doc_type": h.get("doc_type").and_then(|v| v.as_str()).unwrap_or(""),
-    "env": h.get("env").and_then(|v| v.as_str()).unwrap_or("live"),
-    "conflicts_with": h.get("conflicts_with").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
-    "source_id": h.get("source_id"),
-    "item_id": h.get("item_id"),
-    "item_title": h.get("item_title").and_then(|v| v.as_str()).unwrap_or(""),
-    "line_start": h.get("line_start").and_then(|v| v.as_i64()).unwrap_or(0),
-    "line_end": h.get("line_end").and_then(|v| v.as_i64()).unwrap_or(0),
-    "score": h.get("score"),
-    // R46.10: `fields: all` carries image refs; fetch bytes with get_asset
-    "images": h.get("images").cloned().unwrap_or_else(|| json!([]))
-    })
+    let mut map = serde_json::Map::new();
+    push_compact_common(&mut map, h, false);
+    Value::Object(map)
 }
 
-async fn tool_ask(ctx: &CallCtx, question: &str, project_id: Option<i64>, public_only: bool, include_content: bool) -> Result<Value, String> {
+async fn tool_ask(
+    ctx: &CallCtx,
+    question: &str,
+    project_id: Option<i64>,
+    public_only: bool,
+    include_content: bool,
+) -> Result<Value, String> {
     if question.trim().is_empty() {
         return Err("question must be a non-empty string".to_string());
     }
@@ -370,7 +400,16 @@ async fn tool_ask(ctx: &CallCtx, question: &str, project_id: Option<i64>, public
     }
     let path = if public_only { "/qa/public" } else { "/qa" };
     let result = call_backend(ctx, "POST", path, Some(payload)).await?;
-    audit_mcp(ctx, "ask", &format!("q={} public_only={} hits={}", question.chars().take(80).collect::<String>(), public_only, result.get("citations").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
+    audit_mcp(
+        ctx,
+        "ask",
+        &format!(
+            "q={} public_only={} hits={}",
+            question.chars().take(80).collect::<String>(),
+            public_only,
+            result.get("citations").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)
+        ),
+    );
     let answer = result.get("answer").and_then(|v| v.as_str()).unwrap_or("").chars().take(4000).collect::<String>();
     let refusal = result.get("refusal").and_then(|v| v.as_str()).map(|s| s.to_string());
     // B58: pass degradation flags through ("unknown" against an older backend).
@@ -385,8 +424,17 @@ async fn tool_ask(ctx: &CallCtx, question: &str, project_id: Option<i64>, public
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| fallback_ask_warning(&mode));
-    let citations: Vec<Value> = result.get("citations").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|c| citation_json(&c)).collect();
-    Ok(json!({"answer": answer, "citations": citations, "refusal": refusal, "mode": mode, "retrieval": retrieval, "warning": warning}))
+    let citations: Vec<Value> = result
+        .get("citations")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| citation_json(&c))
+        .collect();
+    Ok(
+        json!({"answer": answer, "citations": citations, "refusal": refusal, "mode": mode, "retrieval": retrieval, "warning": warning}),
+    )
 }
 
 /// R23.4: MCP-side fallback when the server predates `AskResponse.warning`
@@ -418,7 +466,14 @@ struct SearchFilterArgs<'a> {
 /// R36.6: `/qa/search` body for MCP search — filters pass through
 /// verbatim; the server normalizes (unknown kinds unfilter, like `env`).
 /// R33.5: `mode` passes through the same way (unknown modes stay ranked).
-fn build_search_payload(query: &str, k: usize, project_id: Option<i64>, public_only: bool, filters: &SearchFilterArgs, mode: Option<&str>) -> Value {
+fn build_search_payload(
+    query: &str,
+    k: usize,
+    project_id: Option<i64>,
+    public_only: bool,
+    filters: &SearchFilterArgs,
+    mode: Option<&str>,
+) -> Value {
     // The agent composes from these bytes, so opt back into full content
     // (server default is compact citable hits; verbatim drill-down is get_entity).
     let mut payload = json!({"query": query.trim(), "k": k, "fields": "all"});
@@ -446,21 +501,56 @@ fn build_search_payload(query: &str, k: usize, project_id: Option<i64>, public_o
     payload
 }
 
-async fn tool_search(ctx: &CallCtx, query: &str, k: usize, project_id: Option<i64>, public_only: bool, filters: SearchFilterArgs<'_>, mode: Option<&str>) -> Result<Value, String> {
+async fn tool_search(
+    ctx: &CallCtx,
+    query: &str,
+    k: usize,
+    project_id: Option<i64>,
+    public_only: bool,
+    filters: SearchFilterArgs<'_>,
+    mode: Option<&str>,
+) -> Result<Value, String> {
     if query.trim().is_empty() {
         return Err("query must be a non-empty string".to_string());
     }
-    if k < 1 || k > 50 {
+    if !(1..=50).contains(&k) {
         return Err("k must be between 1 and 50".to_string());
     }
     let payload = build_search_payload(query, k, project_id, public_only, &filters, mode);
     let result = call_backend(ctx, "POST", "/qa/search", Some(payload)).await?;
-    audit_mcp(ctx, "search", &format!("q={} k={} public_only={} hits={}", query.chars().take(80).collect::<String>(), k, public_only, result.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)));
-    let hits: Vec<Value> = result.get("hits").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().map(|h| search_hit_json(&h)).collect();
+    audit_mcp(
+        ctx,
+        "search",
+        &format!(
+            "q={} k={} public_only={} hits={}",
+            query.chars().take(80).collect::<String>(),
+            k,
+            public_only,
+            result.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)
+        ),
+    );
+    let hits: Vec<Value> = result
+        .get("hits")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| search_hit_json(&h))
+        .collect();
     let refusal = result.get("refusal").and_then(|v| v.as_str()).map(|s| s.to_string());
     let blocked = result.get("blocked").and_then(|v| v.as_u64()).unwrap_or(0);
     let retrieval = result.get("retrieval").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-    Ok(json!({"query": query, "hits": hits, "blocked": blocked, "refusal": refusal, "retrieval": retrieval}))
+    let mut out = serde_json::Map::new();
+    out.insert("query".to_string(), json!(query));
+    out.insert("hits".to_string(), json!(hits));
+    if blocked > 0 {
+        out.insert("blocked".to_string(), json!(blocked));
+    }
+    if let Some(r) = refusal {
+        out.insert("refusal".to_string(), json!(r));
+    }
+    out.insert("retrieval".to_string(), json!(retrieval));
+    Ok(Value::Object(out))
 }
 
 /// R46.10: one image through the REST agent form (`/media/:uid?format=json`)
@@ -500,7 +590,13 @@ async fn tool_get_entity(ctx: &CallCtx, entity_id: i64) -> Result<Value, String>
     // Sensitive item under an untrusted provider fails with gated_provider
     // (the 403 reaches the agent as a tool error). Sensitivity still rides
     // along as the parent item's effective Sensitive state.
-    let v = call_backend(ctx, "GET", &format!("/entities/{}", entity_id), None).await.map_err(|e| if e=="not found" { format!("entity {entity_id} not found") } else { e })?;
+    let v = call_backend(ctx, "GET", &format!("/entities/{}", entity_id), None).await.map_err(|e| {
+        if e == "not found" {
+            format!("entity {entity_id} not found")
+        } else {
+            e
+        }
+    })?;
     Ok(json!({
         "id": v.get("id"),
         "item_id": v.get("item_id"),
@@ -522,7 +618,13 @@ async fn tool_get_entity(ctx: &CallCtx, entity_id: i64) -> Result<Value, String>
 }
 
 async fn tool_get_source(ctx: &CallCtx, source_id: i64) -> Result<Value, String> {
-    call_backend(ctx, "GET", &format!("/sources/{}", source_id), None).await.map_err(|e| if e=="not found" { format!("source {source_id} not found") } else { e })
+    call_backend(ctx, "GET", &format!("/sources/{}", source_id), None).await.map_err(|e| {
+        if e == "not found" {
+            format!("source {source_id} not found")
+        } else {
+            e
+        }
+    })
 }
 
 async fn tool_list_sources(ctx: &CallCtx) -> Result<Value, String> {
@@ -596,11 +698,16 @@ fn record_query_path(base: &str, args: &Value, keys: &[&str]) -> String {
             parts.push(format!("{key}={}", encode_query_value(&text)));
         }
     }
-    if parts.is_empty() { base.to_string() } else { format!("{base}?{}", parts.join("&")) }
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", parts.join("&"))
+    }
 }
 
 const DECISION_KEYS: &[&str] = &["q", "status", "source_ids", "project_id", "public_only", "limit", "offset"];
-const ACTION_KEYS: &[&str] = &["q", "owner", "state", "overdue", "source_ids", "project_id", "public_only", "limit", "offset"];
+const ACTION_KEYS: &[&str] =
+    &["q", "owner", "state", "overdue", "source_ids", "project_id", "public_only", "limit", "offset"];
 
 async fn tool_decisions(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
     call_backend(ctx, "GET", &record_query_path("/decisions", args, DECISION_KEYS), None).await
@@ -658,7 +765,11 @@ async fn tool_get_item(ctx: &CallCtx, args: &Value) -> Result<Value, String> {
     let id = positive_id(args, "item_id")?;
     let path = record_query_path(&format!("/items/{id}"), args, GET_ITEM_KEYS);
     let v = call_backend(ctx, "GET", &path, None).await.map_err(not_found_as(format!("item {id}")))?;
-    audit_mcp(ctx, "get_item", &format!("item={id} lines={}", args.get("lines").and_then(|l| l.as_str()).unwrap_or("-")));
+    audit_mcp(
+        ctx,
+        "get_item",
+        &format!("item={id} lines={}", args.get("lines").and_then(|l| l.as_str()).unwrap_or("-")),
+    );
     Ok(item_for_mcp(v))
 }
 
@@ -942,11 +1053,7 @@ async fn dispatch_tool(ctx: &CallCtx, name: &str, args: &Value) -> Result<Value,
     }
 }
 
-async fn handle_request_with(
-    ctx: &CallCtx,
-    req: Request,
-    user: Option<&crate::auth::AuthUser>,
-) -> Option<Response> {
+async fn handle_request_with(ctx: &CallCtx, req: Request, user: Option<&crate::auth::AuthUser>) -> Option<Response> {
     let id = req.id.clone().unwrap_or(Value::Null);
     let is_notification = req.id.is_none();
     match req.method.as_str() {
@@ -994,7 +1101,12 @@ async fn handle_request_with(
             if is_notification {
                 None
             } else {
-                Some(Response { jsonrpc: "2.0".to_string(), id, result: None, error: Some(json!({"code": -32601, "message": format!("Method not found: {}", req.method)})) })
+                Some(Response {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: None,
+                    error: Some(json!({"code": -32601, "message": format!("Method not found: {}", req.method)})),
+                })
             }
         }
     }
@@ -1022,10 +1134,7 @@ pub async fn http_handler(
             return (StatusCode::BAD_REQUEST, axum::Json(err)).into_response();
         }
     };
-    let auth_header = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
     let ctx = CallCtx::LocalHttp { state, auth_header };
     match handle_request_with(&ctx, req, user.as_ref().map(|e| &e.0)).await {
         Some(resp) => (StatusCode::OK, axum::Json(resp)).into_response(),
@@ -1048,14 +1157,19 @@ pub async fn run() {
                 Err(_) => break,
             }
         };
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
-        if trimmed.is_empty() { continue; }
+        if trimmed.is_empty() {
+            continue;
+        }
         let req: Result<Request, _> = serde_json::from_str(trimmed);
         let req = match req {
             Ok(r) => r,
             Err(e) => {
-                let err = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {e}")}});
+                let err =
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {e}")}});
                 use tokio::io::AsyncWriteExt;
                 let _ = stdout.write_all(format!("{}\n", err).as_bytes()).await;
                 let _ = stdout.flush().await;
@@ -1077,7 +1191,12 @@ mod tests {
 
     #[test]
     fn search_payload_passes_filters_through() {
-        let full = SearchFilterArgs { env: Some("live"), kind: Some("document,entity"), path_prefix: Some("cfg/"), symbol: Some("fetch_user") };
+        let full = SearchFilterArgs {
+            env: Some("live"),
+            kind: Some("document,entity"),
+            path_prefix: Some("cfg/"),
+            symbol: Some("fetch_user"),
+        };
         let v = build_search_payload("  acme ledger ", 5, Some(3), true, &full, None);
         assert_eq!(v.get("query").and_then(|q| q.as_str()), Some("acme ledger"));
         assert_eq!(v.get("k").and_then(|k| k.as_u64()), Some(5));
@@ -1104,7 +1223,11 @@ mod tests {
         let v = build_search_payload("connectTimeout", 8, None, true, &none, Some("exact"));
         assert_eq!(v.get("mode").and_then(|m| m.as_str()), Some("exact"));
         assert_eq!(v.get("public_only").and_then(|p| p.as_bool()), Some(true));
-        assert_eq!(v.get("fields").and_then(|f| f.as_str()), Some("all"), "exact hits still carry bytes for the composing model");
+        assert_eq!(
+            v.get("fields").and_then(|f| f.as_str()),
+            Some("all"),
+            "exact hits still carry bytes for the composing model"
+        );
         let bare = build_search_payload("q", 8, None, false, &none, None);
         assert!(bare.get("mode").is_none(), "absent mode stays absent (ranked)");
     }
@@ -1153,7 +1276,12 @@ mod tests {
     fn ask_tool_description_states_warning_contract() {
         // R23.4: harness agents learn the contract from the tool itself.
         let defs = tool_defs();
-        let ask = defs.as_array().unwrap().iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some("ask")).expect("ask tool");
+        let ask = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("ask"))
+            .expect("ask tool");
         let desc = ask.get("description").and_then(|d| d.as_str()).unwrap_or("");
         assert!(desc.contains("warning"), "ask description must name the warning: {desc}");
         assert!(desc.contains("server's configured answer model"), "ask description must name BYOM: {desc}");
@@ -1165,7 +1293,13 @@ mod tests {
         // R47.3: people ask in their own words; the routing hints must say so.
         let defs = tool_defs();
         let desc = |name: &str| {
-            defs.as_array().unwrap().iter().find(|t| t["name"] == name).and_then(|t| t["description"].as_str()).unwrap_or("").to_string()
+            defs.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .and_then(|t| t["description"].as_str())
+                .unwrap_or("")
+                .to_string()
         };
         assert!(desc("search").contains("in their own words"), "{}", desc("search"));
         assert!(desc("decisions").contains("what did we decide"), "{}", desc("decisions"));
@@ -1177,7 +1311,8 @@ mod tests {
 
     #[tokio::test]
     async fn initialize_carries_instructions() {
-        let req: Request = serde_json::from_value(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+        let req: Request =
+            serde_json::from_value(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
         let resp = handle_request(req).await.expect("initialize answers");
         assert_eq!(resp.result.unwrap()["instructions"], SERVER_INSTRUCTIONS);
     }
@@ -1240,11 +1375,7 @@ mod tests {
                 if slow_qa && head.contains("POST /qa ") {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }
-                let body = if head.contains("/csrf") {
-                    "{\"csrf_token\":\"t\"}"
-                } else {
-                    qa_body
-                };
+                let body = if head.contains("/csrf") { "{\"csrf_token\":\"t\"}" } else { qa_body };
                 let _ = s
                     .write_all(
                         format!(
@@ -1316,9 +1447,7 @@ mod tests {
         let saved_to = std::env::var("ANCHOR_MCP_ASK_TIMEOUT").ok();
         std::env::set_var("ANCHOR_BACKEND_URL", &base);
         std::env::set_var("ANCHOR_MCP_ASK_TIMEOUT", "30");
-        let v = http_call("POST", "/qa", Some(serde_json::json!({"q": "x"})))
-            .await
-            .expect("fast /qa must succeed");
+        let v = http_call("POST", "/qa", Some(serde_json::json!({"q": "x"}))).await.expect("fast /qa must succeed");
         assert_eq!(v.get("answer").and_then(|a| a.as_str()), Some("ok"));
         if let Some(v) = saved_url {
             std::env::set_var("ANCHOR_BACKEND_URL", v);
@@ -1335,7 +1464,12 @@ mod tests {
     #[test]
     fn search_tool_schema_advertises_filters() {
         let defs = tool_defs();
-        let search = defs.as_array().unwrap().iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some("search")).expect("search tool");
+        let search = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("search"))
+            .expect("search tool");
         let props = search.pointer("/inputSchema/properties").and_then(|p| p.as_object()).expect("properties");
         for key in ["query", "k", "project_id", "public_only", "env", "kind", "path_prefix", "symbol", "mode"] {
             assert!(props.contains_key(key), "schema must advertise {key}");
@@ -1358,7 +1492,12 @@ mod tests {
         // No feature MCP-only: every advertised arg is a REST query key.
         let defs = tool_defs();
         for (name, keys) in [("decisions", DECISION_KEYS), ("actions", ACTION_KEYS)] {
-            let tool = defs.as_array().unwrap().iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name)).expect("tool");
+            let tool = defs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
+                .expect("tool");
             let props = tool.pointer("/inputSchema/properties").and_then(|p| p.as_object()).expect("properties");
             for key in props.keys() {
                 assert!(keys.contains(&key.as_str()), "{name}.{key} is not a REST key");
@@ -1378,7 +1517,8 @@ mod tests {
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                let body = serde_json::json!({"path": target, "actions": [{"task": "draft spec", "owner": "Alex"}]}).to_string();
+                let body = serde_json::json!({"path": target, "actions": [{"task": "draft spec", "owner": "Alex"}]})
+                    .to_string();
                 let _ = s
                     .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes())
                     .await;
@@ -1465,11 +1605,64 @@ mod tests {
     fn hits_and_citations_pass_images_through_and_schema_has_get_asset() {
         let img = json!([{"asset_id": "ab12", "alt": "Map", "url": "/media/ab12"}]);
         assert_eq!(search_hit_json(&json!({"chunk_id": 1, "images": img}))["images"], img);
-        assert_eq!(search_hit_json(&json!({"chunk_id": 1}))["images"], json!([]));
+        assert!(
+            search_hit_json(&json!({"chunk_id": 1})).get("images").is_none(),
+            "empty images omitted for compact MCP payloads (R53.6)"
+        );
         assert_eq!(citation_json(&json!({"chunk_id": 1, "images": img}))["images"], img);
         let defs = tool_defs();
         let tool = defs.as_array().unwrap().iter().find(|t| t["name"] == "get_asset").expect("get_asset tool");
         assert_eq!(tool.pointer("/inputSchema/required/0"), Some(&json!("asset_id")));
+    }
+
+    #[test]
+    fn r53_6_compact_search_and_citation_omits_duplicates_and_noise() {
+        let raw = json!({
+            "chunk_id": 42,
+            "entity_id": null,
+            "section_id": 7,
+            "kind": "document",
+            "env": "live",
+            "summary": "Duplicate 500-char preview of content",
+            "snippet": "Duplicate snippet of content",
+            "content": "Full verbatim section bytes.",
+            "content_truncated": false,
+            "path": "Runbook > Steps",
+            "breadcrumb": "Runbook > Steps",
+            "source_ref": "docs/runbook.md",
+            "item_id": 9,
+            "item_title": "runbook.md",
+            "line_start": 10,
+            "line_end": 22,
+            "score": 0.032,
+            "conflicts_with": [],
+            "images": []
+        });
+        let hit = search_hit_json(&raw);
+        assert_eq!(hit["content"], "Full verbatim section bytes.");
+        assert!(hit.get("summary").is_none(), "summary must be omitted when content is present");
+        assert!(hit.get("path").is_none(), "path omitted when identical to breadcrumb");
+        assert!(hit.get("entity_id").is_none());
+        assert!(hit.get("kind").is_none(), "default kind=document omitted");
+        assert!(hit.get("env").is_none(), "default env=live omitted");
+        assert!(hit.get("conflicts_with").is_none());
+        assert!(hit.get("content_truncated").is_none());
+        assert!(hit.get("images").is_none());
+        assert_eq!(hit["line_start"], 10);
+        assert_eq!(hit["breadcrumb"], "Runbook > Steps");
+
+        // When content is absent (compact ask citation), summary is preserved.
+        let compact_cit = citation_json(&json!({
+            "chunk_id": 42,
+            "summary": "Short summary",
+            "snippet": "Short summary",
+            "env": "test",
+            "conflicts_with": [5]
+        }));
+        assert_eq!(compact_cit["summary"], "Short summary");
+        assert!(compact_cit.get("snippet").is_none(), "identical snippet omitted");
+        assert_eq!(compact_cit["env"], "test");
+        assert_eq!(compact_cit["conflicts_with"], json!([5]));
     }
 
     fn runtime_for(base: &str) -> crate::runtime::RuntimeInfo {
@@ -1541,14 +1734,24 @@ mod tests {
         let mock = spawn_path_echo_mock().await;
         let base = mock.base.clone();
         let path = |v: Result<Value, String>| v.expect("tool ok")["path"].as_str().unwrap_or_default().to_string();
-        let v = with_backend(&base, "tool_list_items", json!({"path_prefix": "cfg/", "public_only": true, "bogus": 1})).await;
+        let v = with_backend(&base, "tool_list_items", json!({"path_prefix": "cfg/", "public_only": true, "bogus": 1}))
+            .await;
         assert_eq!(path(v), "/items?path_prefix=cfg%2F&public_only=true");
         let v = with_backend(&base, "tool_get_item", json!({"item_id": 7, "lines": "3-9"})).await;
         assert_eq!(path(v), "/items/7?lines=3-9");
         let v = with_backend(&base, "tool_get_outline", json!({"item_id": 7, "depth": 1, "include": "text"})).await;
         assert_eq!(path(v), "/items/7/outline?depth=1", "outline forwards outline keys only");
-        let v = with_backend(&base, "tool_get_outline", json!({"item_id": 7, "node_id": 12, "include": "text,parent", "max_chars": 500})).await;
-        assert_eq!(path(v), "/nodes/12?include=text%2Cparent&max_chars=500", "node_id folds nodes into the outline tool");
+        let v = with_backend(
+            &base,
+            "tool_get_outline",
+            json!({"item_id": 7, "node_id": 12, "include": "text,parent", "max_chars": 500}),
+        )
+        .await;
+        assert_eq!(
+            path(v),
+            "/nodes/12?include=text%2Cparent&max_chars=500",
+            "node_id folds nodes into the outline tool"
+        );
         let err = with_backend(&base, "tool_get_item", json!({"item_id": 0})).await.unwrap_err();
         assert!(err.contains("item_id"), "{err}");
         let err = with_backend(&base, "tool_get_outline", json!({})).await.unwrap_err();
@@ -1558,11 +1761,19 @@ mod tests {
     #[tokio::test]
     async fn get_item_forwards_rest_errors_and_404s() {
         let _guard = crate::retrieval::ENV_LOCK.lock().unwrap();
-        let bad = spawn_fixed_mock("400 Bad Request", json!({"detail": "lines must be \"a-b\" (1-based, inclusive, a <= b)"}).to_string()).await;
-        let err = with_backend(&bad.base.clone(), "tool_get_item", json!({"item_id": 3, "lines": "9-2"})).await.unwrap_err();
+        let bad = spawn_fixed_mock(
+            "400 Bad Request",
+            json!({"detail": "lines must be \"a-b\" (1-based, inclusive, a <= b)"}).to_string(),
+        )
+        .await;
+        let err =
+            with_backend(&bad.base.clone(), "tool_get_item", json!({"item_id": 3, "lines": "9-2"})).await.unwrap_err();
         assert!(err.contains("400") && err.contains("a-b"), "{err}");
-        let gated = spawn_fixed_mock("403 Forbidden", json!({"detail": "withheld", "refusal": "gated_provider"}).to_string()).await;
-        let err = with_backend(&gated.base.clone(), "tool_get_item", json!({"item_id": 3, "lines": "1"})).await.unwrap_err();
+        let gated =
+            spawn_fixed_mock("403 Forbidden", json!({"detail": "withheld", "refusal": "gated_provider"}).to_string())
+                .await;
+        let err =
+            with_backend(&gated.base.clone(), "tool_get_item", json!({"item_id": 3, "lines": "1"})).await.unwrap_err();
         assert!(err.contains("gated_provider"), "{err}");
         let missing = spawn_fixed_mock("404 Not Found", json!({"detail": "Item not found"}).to_string()).await;
         let err = with_backend(&missing.base.clone(), "tool_get_item", json!({"item_id": 3})).await.unwrap_err();
@@ -1573,11 +1784,17 @@ mod tests {
     fn item_for_mcp_drops_the_alias_and_caps_content() {
         let small = item_for_mcp(json!({"id": 1, "text": "abc", "content": "abc"}));
         assert!(small.get("text").is_none());
-        assert_eq!((small["content"].as_str(), small["content_truncated"].as_bool(), small["total_chars"].as_u64()), (Some("abc"), Some(false), Some(3)));
+        assert_eq!(
+            (small["content"].as_str(), small["content_truncated"].as_bool(), small["total_chars"].as_u64()),
+            (Some("abc"), Some(false), Some(3))
+        );
         let big = "x".repeat(GET_ITEM_MAX_CHARS + 5);
         let v = item_for_mcp(json!({"text": big.clone(), "content": big}));
         assert_eq!(v["content"].as_str().map(|c| c.len()), Some(GET_ITEM_MAX_CHARS));
-        assert_eq!((v["content_truncated"].as_bool(), v["total_chars"].as_u64()), (Some(true), Some((GET_ITEM_MAX_CHARS + 5) as u64)));
+        assert_eq!(
+            (v["content_truncated"].as_bool(), v["total_chars"].as_u64()),
+            (Some(true), Some((GET_ITEM_MAX_CHARS + 5) as u64))
+        );
     }
 
     #[test]
@@ -1585,7 +1802,17 @@ mod tests {
         let defs = all_tool_defs();
         let names: Vec<&str> = defs.as_array().unwrap().iter().filter_map(|d| d["name"].as_str()).collect();
         assert_eq!(names.len(), 12, "{names:?}");
-        for t in ["ask", "search", "get_entity", "get_source", "list_sources", "memory_status", "list_items", "get_item", "get_outline"] {
+        for t in [
+            "ask",
+            "search",
+            "get_entity",
+            "get_source",
+            "list_sources",
+            "memory_status",
+            "list_items",
+            "get_item",
+            "get_outline",
+        ] {
             assert!(names.contains(&t), "{t} missing: {names:?}");
         }
         let get_item = defs.as_array().unwrap().iter().find(|d| d["name"] == "get_item").unwrap();

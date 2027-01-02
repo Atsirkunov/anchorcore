@@ -81,11 +81,7 @@ pub fn run_event_loop(guard: TrayGuard) -> ! {
 
 /// Create the tray icon unless disabled (flag/env/platform). Failures log and
 /// fall back to tray-less — the server must run even without a tray.
-pub fn spawn_if_enabled(
-    addr: &str,
-    no_tray_flag: bool,
-    shutdown: Arc<tokio::sync::Notify>,
-) -> Option<TrayGuard> {
+pub fn spawn_if_enabled(addr: &str, no_tray_flag: bool, shutdown: Arc<tokio::sync::Notify>) -> Option<TrayGuard> {
     let env = std::env::var("ANCHOR_TRAY").ok();
     if let Some(reason) = disabled_reason(no_tray_flag, env.as_deref()) {
         tracing::info!("tray disabled ({})", reason);
@@ -123,9 +119,7 @@ fn in_rounded(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i32) -> boo
 fn fill_rounded(buf: &mut [u8], x0: u32, y0: u32, x1: u32, y1: u32, r: u32, c: [u8; 4]) {
     for y in y0..y1 {
         for x in x0..x1 {
-            if in_rounded(
-                x as i32, y as i32, x0 as i32, y0 as i32, x1 as i32, y1 as i32, r as i32,
-            ) {
+            if in_rounded(x as i32, y as i32, x0 as i32, y0 as i32, x1 as i32, y1 as i32, r as i32) {
                 put(buf, x, y, c);
             }
         }
@@ -198,10 +192,7 @@ mod imp {
         b.with_icon(icon)
     }
 
-    pub(super) fn spawn(
-        addr: &str,
-        shutdown: Arc<tokio::sync::Notify>,
-    ) -> Option<super::TrayGuard> {
+    pub(super) fn spawn(addr: &str, shutdown: Arc<tokio::sync::Notify>) -> Option<super::TrayGuard> {
         #[cfg(target_os = "macos")]
         let app = init_appkit()?;
         let url = format!("http://{}", addr);
@@ -319,12 +310,7 @@ mod imp {
         }
     }
 
-    fn event_loop(
-        url: &str,
-        open_id: &MenuId,
-        quit_id: &MenuId,
-        shutdown: &Arc<tokio::sync::Notify>,
-    ) {
+    fn event_loop(url: &str, open_id: &MenuId, quit_id: &MenuId, shutdown: &Arc<tokio::sync::Notify>) {
         while let Ok(event) = MenuEvent::receiver().recv() {
             if event.id == *open_id {
                 if let Err(e) = super::open_url(url) {
@@ -345,10 +331,7 @@ mod imp {
 
     pub(super) struct Guard;
 
-    pub(super) fn spawn(
-        _addr: &str,
-        _shutdown: Arc<tokio::sync::Notify>,
-    ) -> Option<super::TrayGuard> {
+    pub(super) fn spawn(_addr: &str, _shutdown: Arc<tokio::sync::Notify>) -> Option<super::TrayGuard> {
         // Unreachable: disabled_reason() already filtered this platform out.
         // Kept as a no-op (not unreachable!()) so a future Linux tray lands here.
         None

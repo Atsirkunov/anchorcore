@@ -7,9 +7,9 @@
 
 mod common;
 
-use common::{TestServer, action_doc, decision_doc};
+use common::{action_doc, decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn health_reports_components() {
@@ -40,9 +40,7 @@ async fn health_agent_mode_ready_without_ollama() {
     assert_eq!(h["components"]["embedder"]["provider"], "local", "{h}");
 
     // A cloud embed base flips the provider (no key needed for the label).
-    let set = srv
-        .put("/settings", &json!({"embed_base_url": "https://api.openai.com/v1"}))
-        .await;
+    let set = srv.put("/settings", &json!({"embed_base_url": "https://api.openai.com/v1"})).await;
     assert_eq!(set.status(), StatusCode::OK);
     let h: Value = srv.get("/health").await.json().await.expect("health");
     assert_eq!(h["components"]["embedder"]["provider"], "cloud", "{h}");
@@ -56,6 +54,13 @@ async fn system_status_shape() {
     assert!(status["ollama"]["reachable"].is_boolean(), "{status}");
     assert!(status["pending_embeddings"].is_i64(), "{status}");
     assert!(status.get("answer").is_some(), "{status}");
+    assert_eq!(status["llm_mode"], "model", "{status}");
+    assert_eq!(status["answer"]["mode"], "model", "{status}");
+    // R53.2: "local" stays accepted as a backwards-compatible alias for "model".
+    let alias = srv.put("/settings", &json!({"llm_mode": "local"})).await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let alias_body: Value = alias.json().await.expect("alias body");
+    assert_eq!(alias_body["llm_mode"], "model", "{alias_body}");
     // R50.22: invented constants are gone from the payload.
     for gone in ["retrieval", "tasks", "data_dir", "database"] {
         assert!(status.get(gone).is_none(), "{gone} still in {status}");
@@ -66,13 +71,8 @@ async fn system_status_shape() {
 async fn fts_table_exists_and_no_vector_copy() {
     let srv = TestServer::start().await;
     let db = srv.db();
-    let fts: Option<String> = db
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='chunks_fts'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
+    let fts: Option<String> =
+        db.query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='chunks_fts'", [], |r| r.get(0)).ok();
     assert_eq!(fts.as_deref(), Some("chunks_fts"));
     // Scan-backed contract (R50.6): vectors live only in chunks.embedding —
     // no vec_chunks table and no triggers copying into one.
@@ -85,11 +85,8 @@ async fn fts_table_exists_and_no_vector_copy() {
 #[tokio::test]
 async fn folder_ingest_flow_with_records() {
     let srv = TestServer::start().await;
-    let doc = decision_doc(
-        "Postpone the launch",
-        "We decided to postpone the launch and Sarah owns the migration",
-        "Sarah",
-    );
+    let doc =
+        decision_doc("Postpone the launch", "We decided to postpone the launch and Sarah owns the migration", "Sarah");
     let source = srv.mk_folder_source("notes", &[("notes.md", &doc)], None).await;
 
     let job = srv.sync_and_wait(source["id"].as_i64().unwrap(), "sync").await;
@@ -103,12 +100,7 @@ async fn folder_ingest_flow_with_records() {
 
     let entities: Value = srv.get("/entities").await.json().await.expect("entities");
     assert!(entities.as_array().map(|a| !a.is_empty()).unwrap_or(false), "{entities}");
-    let kinds: Vec<&str> = entities
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["kind"].as_str())
-        .collect();
+    let kinds: Vec<&str> = entities.as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
     assert!(kinds.contains(&"decision"), "{kinds:?}");
 
     // QA degrades gracefully without models.
@@ -133,11 +125,7 @@ async fn delete_source_cascades_items_entities_chunks() {
         .expect("item row");
     let count = |table: &str| -> i64 {
         srv.db()
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE item_id = ?1"),
-                [item_id],
-                |r| r.get(0),
-            )
+            .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE item_id = ?1"), [item_id], |r| r.get(0))
             .expect("count")
     };
     assert!(count("entities") >= 1);
@@ -168,18 +156,8 @@ async fn job_history_and_progress() {
     assert_eq!(job["total"], 2, "{job}");
     assert_eq!(job["processed"], job["total"], "{job}");
 
-    let history: Value = srv
-        .get(&format!("/sources/jobs?source_id={sid}"))
-        .await
-        .json()
-        .await
-        .expect("history");
-    let ids: Vec<i64> = history
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|j| j["id"].as_i64())
-        .collect();
+    let history: Value = srv.get(&format!("/sources/jobs?source_id={sid}")).await.json().await.expect("history");
+    let ids: Vec<i64> = history.as_array().unwrap().iter().filter_map(|j| j["id"].as_i64()).collect();
     assert!(ids.contains(&job["id"].as_i64().unwrap()), "{history}");
     assert_eq!(history[0]["kind"], "sync", "{history}");
     assert_eq!(history[0]["status"], "done", "{history}");
@@ -242,27 +220,12 @@ async fn sync_error_tracking_and_structured_event() {
     assert!(job["error"].as_str().unwrap_or_default().contains("does not exist"), "{job}");
 
     let sources: Value = srv.get("/sources").await.json().await.expect("sources");
-    let failing = sources
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == sid)
-        .expect("own source");
+    let failing = sources.as_array().unwrap().iter().find(|s| s["id"] == sid).expect("own source");
     assert_eq!(failing["error_count"], 1, "{failing}");
     assert!(failing["last_error"].as_str().unwrap_or_default().contains("does not exist"), "{failing}");
 
-    let events: Value = srv
-        .get("/system/errors?component=pipeline")
-        .await
-        .json()
-        .await
-        .expect("events");
-    let mine: Vec<&Value> = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["source_id"] == sid)
-        .collect();
+    let events: Value = srv.get("/system/errors?component=pipeline").await.json().await.expect("events");
+    let mine: Vec<&Value> = events.as_array().unwrap().iter().filter(|e| e["source_id"] == sid).collect();
     assert!(!mine.is_empty(), "no pipeline event for the failed sync: {events}");
     assert!(mine[0]["message"].as_str().unwrap_or_default().contains("sync failed for source"), "{mine:?}");
     assert!(mine[0]["detail"].as_str().unwrap_or_default().contains("does not exist"), "{mine:?}");
@@ -272,18 +235,14 @@ async fn sync_error_tracking_and_structured_event() {
 async fn job_404_and_cancel_404() {
     let srv = TestServer::start().await;
     assert_eq!(srv.get("/sources/jobs/999999").await.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        srv.post_empty("/sources/jobs/999999/cancel").await.status(),
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(srv.post_empty("/sources/jobs/999999/cancel").await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn cancel_running_job_then_409() {
     let srv = TestServer::start().await;
     // A big doc keeps reclassification in flight long enough to cancel.
-    let big = format!("We decided to ship the platform in June. {}", "x".repeat(40))
-        .repeat(400);
+    let big = format!("We decided to ship the platform in June. {}", "x".repeat(40)).repeat(400);
     let source = srv.mk_folder_source("cancel", &[("big.md", &big)], None).await;
     let sid = source["id"].as_i64().unwrap();
     srv.sync_and_wait(sid, "sync").await;
@@ -300,10 +259,7 @@ async fn cancel_running_job_then_409() {
     let terminal = srv.wait_job(job_id).await;
     assert_eq!(terminal["status"], "cancelled", "{terminal}");
 
-    assert_eq!(
-        srv.post_empty(&format!("/sources/jobs/{job_id}/cancel")).await.status(),
-        StatusCode::CONFLICT
-    );
+    assert_eq!(srv.post_empty(&format!("/sources/jobs/{job_id}/cancel")).await.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -315,45 +271,28 @@ async fn orphaned_running_job_cancelled_via_endpoint_and_restart() {
 
     // A running row with no live task behind it must cancel, not 409 forever.
     srv.db()
-        .execute(
-            "INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'reclassify', 'running')",
-            [sid],
-        )
+        .execute("INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'reclassify', 'running')", [sid])
         .expect("plant orphan");
     let orphan: i64 = srv
         .db()
-        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| r.get(0))
         .expect("orphan id");
     let cancel = srv.post_empty(&format!("/sources/jobs/{orphan}/cancel")).await;
     assert_eq!(cancel.status(), StatusCode::OK, "cancel orphaned job");
-    let status: String = srv
-        .db()
-        .query_row("SELECT status FROM jobs WHERE id = ?1", [orphan], |r| r.get(0))
-        .expect("status");
+    let status: String =
+        srv.db().query_row("SELECT status FROM jobs WHERE id = ?1", [orphan], |r| r.get(0)).expect("status");
     assert_eq!(status, "cancelled");
 
     // A restart sweeps running rows left by the dead process.
     srv.db()
-        .execute(
-            "INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')",
-            [sid],
-        )
+        .execute("INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')", [sid])
         .expect("plant crash orphan");
     let crash: i64 = srv
         .db()
-        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| r.get(0))
         .expect("crash id");
     srv.restart(&[]).await;
-    let fetched: Value = srv
-        .get(&format!("/sources/jobs/{crash}"))
-        .await
-        .json()
-        .await
-        .expect("job");
+    let fetched: Value = srv.get(&format!("/sources/jobs/{crash}")).await.json().await.expect("job");
     assert_eq!(fetched["status"], "cancelled", "{fetched}");
 }
 
@@ -367,16 +306,11 @@ async fn second_sync_while_running_returns_409_with_live_job_id() {
     let sid = source["id"].as_i64().unwrap();
 
     srv.db()
-        .execute(
-            "INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')",
-            [sid],
-        )
+        .execute("INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')", [sid])
         .expect("plant running");
     let live: i64 = srv
         .db()
-        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT id FROM jobs WHERE source_id = ?1 ORDER BY id DESC LIMIT 1", [sid], |r| r.get(0))
         .expect("live id");
 
     // sync+sync → 409 naming the live job, no new row
@@ -384,14 +318,9 @@ async fn second_sync_while_running_returns_409_with_live_job_id() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let body: Value = resp.json().await.expect("409 json");
     assert_eq!(body["job_id"], live, "{body}");
-    assert!(
-        body["detail"].as_str().unwrap_or_default().contains(&format!("#{live}")),
-        "{body}"
-    );
-    let n: i64 = srv
-        .db()
-        .query_row("SELECT COUNT(*) FROM jobs WHERE source_id = ?1", [sid], |r| r.get(0))
-        .expect("count");
+    assert!(body["detail"].as_str().unwrap_or_default().contains(&format!("#{live}")), "{body}");
+    let n: i64 =
+        srv.db().query_row("SELECT COUNT(*) FROM jobs WHERE source_id = ?1", [sid], |r| r.get(0)).expect("count");
     assert_eq!(n, 1, "a 409 must not add a row");
 
     // sync+reclassify (cross-kind) → same 409, same live job
@@ -417,17 +346,10 @@ async fn duplicate_sync_while_pending_returns_409() {
     let a = srv.mk_folder_source("pa", &[("a.md", &doc)], None).await;
     let b = srv.mk_folder_source("pb", &[("b.md", &doc)], None).await;
     let c = srv.mk_folder_source("pc", &[("c.md", &doc)], None).await;
-    let (sa, sb, sc) = (
-        a["id"].as_i64().unwrap(),
-        b["id"].as_i64().unwrap(),
-        c["id"].as_i64().unwrap(),
-    );
+    let (sa, sb, sc) = (a["id"].as_i64().unwrap(), b["id"].as_i64().unwrap(), c["id"].as_i64().unwrap());
     for sid in [sa, sb] {
         srv.db()
-            .execute(
-                "INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')",
-                [sid],
-            )
+            .execute("INSERT INTO jobs (source_id, kind, status) VALUES (?1, 'sync', 'running')", [sid])
             .expect("park a slot");
     }
     let parked: Vec<i64> = srv
@@ -465,11 +387,7 @@ async fn duplicate_sync_while_pending_returns_409() {
 #[tokio::test]
 async fn full_document_chunking_with_citations() {
     let srv = TestServer::start().await;
-    let mut paras = vec![decision_doc(
-        "Launch the beta",
-        "We decided to launch the beta in June",
-        "Beth",
-    )];
+    let mut paras = vec![decision_doc("Launch the beta", "We decided to launch the beta in June", "Beth")];
     for i in 1..29 {
         paras.push(format!("Paragraph number {i} discussing the feature set in detail."));
     }
@@ -480,11 +398,7 @@ async fn full_document_chunking_with_citations() {
 
     let db = srv.db();
     let (item_id, text): (i64, String) = db
-        .query_row(
-            "SELECT id, text FROM ingested_items WHERE source_id = ?1",
-            [sid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT id, text FROM ingested_items WHERE source_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?)))
         .expect("item");
     assert!(!text.is_empty(), "raw text must be stored");
     let doc_chunks: Vec<String> = db
@@ -496,9 +410,8 @@ async fn full_document_chunking_with_citations() {
         .expect("rows");
     assert!(doc_chunks.len() >= 2, "long doc must chunk: {}", doc_chunks.len());
     assert!(doc_chunks.iter().any(|c| c.contains("Paragraph number 28")), "tail must be chunked");
-    let entities: i64 = db
-        .query_row("SELECT COUNT(*) FROM entities WHERE item_id = ?1", [item_id], |r| r.get(0))
-        .expect("count");
+    let entities: i64 =
+        db.query_row("SELECT COUNT(*) FROM entities WHERE item_id = ?1", [item_id], |r| r.get(0)).expect("count");
     assert!(entities >= 1, "record still yields entities");
 
     let qa = srv.post("/qa", &json!({"question": "feature set"})).await;
@@ -519,12 +432,7 @@ async fn qa_without_hits_records_no_warnings() {
     assert_eq!(body["mode"], "none", "{body}");
     assert!(body["answer"].as_str().unwrap_or_default().contains("No relevant knowledge"), "{body}");
 
-    let events: Value = srv
-        .get("/system/errors?component=qa")
-        .await
-        .json()
-        .await
-        .expect("events");
+    let events: Value = srv.get("/system/errors?component=qa").await.json().await.expect("events");
     assert!(events.as_array().unwrap().is_empty(), "{events}");
 }
 
@@ -548,12 +456,8 @@ async fn get_config_redacts_secrets() {
         .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let source: Value = resp.json().await.expect("source");
-    let config: Value = srv
-        .get(&format!("/sources/{}/config", source["id"].as_i64().unwrap()))
-        .await
-        .json()
-        .await
-        .expect("config");
+    let config: Value =
+        srv.get(&format!("/sources/{}/config", source["id"].as_i64().unwrap())).await.json().await.expect("config");
     assert_eq!(config["token"], "***set***", "{config}");
     assert!(!config.to_string().contains("supersecret"), "{config}");
 }
@@ -583,7 +487,10 @@ async fn onboarding_state_delta_on_fresh_server() {
     assert!(before["ollama"]["missing_models"].is_array(), "{before}");
     assert!(before["answer_ready"].is_boolean(), "{before}");
     assert!(before["sample"]["available"].is_boolean(), "{before}");
-    assert!(["ollama", "configured", "missing"].contains(&before["answer_provider"].as_str().unwrap_or("")), "{before}");
+    assert!(
+        ["ollama", "configured", "missing"].contains(&before["answer_provider"].as_str().unwrap_or("")),
+        "{before}"
+    );
 
     let doc = decision_doc("Keep going", "We decided to keep going", "Wiz");
     srv.mk_folder_source("wiz", &[("d.md", &doc)], None).await;
@@ -622,7 +529,10 @@ async fn sample_corpus_materializes_from_a_relocated_binary() {
 
     // The wizard's next step: a folder source over the returned path.
     let resp = srv
-        .post("/sources", &json!({"connector": "folder", "name": "Sample company memory", "config": {"path": first["path"]}}))
+        .post(
+            "/sources",
+            &json!({"connector": "folder", "name": "Sample company memory", "config": {"path": first["path"]}}),
+        )
         .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let source: Value = resp.json().await.expect("source json");

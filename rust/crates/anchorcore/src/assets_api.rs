@@ -22,11 +22,11 @@
 //! caption, and MCP exposes neither route.
 
 use axum::extract::{Path, Query, State};
-use base64::Engine;
-use serde::Deserialize;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::health::AppState;
@@ -55,10 +55,16 @@ fn image_response(mime: &str, bytes: Vec<u8>) -> Response {
     let mime = if mime.starts_with("image/") { mime } else { "application/octet-stream" };
     let mut resp = bytes.into_response();
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
     resp
 }
@@ -79,7 +85,12 @@ fn agent_json(uid: &str, mime: &str, dims: (Option<i64>, Option<i64>), bytes: &[
     .into_response()
 }
 
-pub async fn media_handler(State(state): State<AppState>, Path(uid): Path<String>, Query(q): Query<MediaQuery>, headers: HeaderMap) -> Response {
+pub async fn media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(q): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Response {
     let want_json = q.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json"));
     let uid_for_db = uid.clone();
     // R35.5: the person at the UI always sees their images; other callers

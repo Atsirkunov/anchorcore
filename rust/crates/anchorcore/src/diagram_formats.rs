@@ -42,9 +42,7 @@ fn attr(e: &BytesStart, key: &str) -> Option<String> {
 
 fn attr_f64(e: &BytesStart, key: &str) -> f64 {
     // SVG allows coordinate lists (`x="10 20 30"`): the first one places the text.
-    attr(e, key)
-        .and_then(|v| v.split([' ', ',']).find(|s| !s.is_empty()).and_then(|s| s.parse().ok()))
-        .unwrap_or(0.0)
+    attr(e, key).and_then(|v| v.split([' ', ',']).find(|s| !s.is_empty()).and_then(|s| s.parse().ok())).unwrap_or(0.0)
 }
 
 fn local_name(e: &BytesStart) -> String {
@@ -181,7 +179,8 @@ fn drawio_open(e: &BytesStart, pages: &mut Vec<Page>, w: &mut DrawioWalk, outer:
 fn drawio_cell(e: &BytesStart, wrapper: Option<&(String, Option<String>)>) -> Cell {
     let style = attr(e, "style").unwrap_or_default();
     let id = wrapper.map(|w| w.0.clone()).filter(|s| !s.is_empty()).or_else(|| attr(e, "id")).unwrap_or_default();
-    let text = attr(e, "value").filter(|v| !v.is_empty()).or_else(|| wrapper.and_then(|w| w.1.clone())).unwrap_or_default();
+    let text =
+        attr(e, "value").filter(|v| !v.is_empty()).or_else(|| wrapper.and_then(|w| w.1.clone())).unwrap_or_default();
     Cell {
         id,
         text,
@@ -348,7 +347,8 @@ fn excalidraw_diagram(elements: &[serde_json::Value]) -> Diagram {
     let mut d = Diagram::default();
     for e in &live {
         let (id, ty) = (s(e, "id"), s(e, "type"));
-        let (x, y, h) = (e["x"].as_f64().unwrap_or(0.0), e["y"].as_f64().unwrap_or(0.0), e["height"].as_f64().unwrap_or(0.0));
+        let (x, y, h) =
+            (e["x"].as_f64().unwrap_or(0.0), e["y"].as_f64().unwrap_or(0.0), e["height"].as_f64().unwrap_or(0.0));
         let label = bound.get(&id).map(|t| t.join(" ")).unwrap_or_default();
         let frame = e["frameId"].as_str().map(str::to_string);
         match ty.as_str() {
@@ -578,7 +578,11 @@ fn vsdx_rels(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, rels: &str) -> H
 }
 
 /// `(name, part file)` per foreground page (or master) in index order.
-fn vsdx_page_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, index: &str, rels: &str) -> Result<Vec<(String, String)>, String> {
+fn vsdx_page_index(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: &str,
+    rels: &str,
+) -> Result<Vec<(String, String)>, String> {
     let targets = vsdx_rels(zip, rels);
     let xml = crate::extract::read_zip_entry(zip, index).map_err(|e| format!("not a Visio package: {e}"))?;
     let mut reader = quick_xml::Reader::from_str(&xml);
@@ -630,7 +634,9 @@ fn vsdx_master_ids(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Vec<(St
             Event::Start(e) | Event::Empty(e) => match local_name(&e).as_str() {
                 "Master" => current = attr(&e, "ID"),
                 "Rel" => {
-                    if let (Some(id), Some(t)) = (current.take(), attr(&e, "r:id").and_then(|r| targets.get(&r).cloned())) {
+                    if let (Some(id), Some(t)) =
+                        (current.take(), attr(&e, "r:id").and_then(|r| targets.get(&r).cloned()))
+                    {
                         out.push((id, t));
                     }
                 }
@@ -657,7 +663,10 @@ fn vsdx_walk(xml: &str) -> Result<VsdxWalk, String> {
                 vsdx_close(&mut w, e.local_name().as_ref());
                 w.depth = w.depth.saturating_sub(1);
             }
-            Ok(Event::Text(t)) => vsdx_text(&mut w, &quick_xml::escape::unescape(&t.into_inner()).map(|c| c.into_owned()).unwrap_or_default()),
+            Ok(Event::Text(t)) => vsdx_text(
+                &mut w,
+                &quick_xml::escape::unescape(&t.into_inner()).map(|c| c.into_owned()).unwrap_or_default(),
+            ),
             Ok(Event::GeneralRef(r)) => {
                 if let Some(c) = crate::extract::resolve_ref(&r.into_inner()) {
                     vsdx_text(&mut w, &c.to_string());
@@ -677,7 +686,12 @@ fn vsdx_open(w: &mut VsdxWalk, e: &BytesStart, empty: bool) {
     match local_name(e).as_str() {
         "Shape" if !empty => {
             let parent = w.stack.last().map(|(i, _)| *i);
-            w.shapes.push(VShape { id: attr(e, "ID").unwrap_or_default(), master: attr(e, "Master"), parent, ..Default::default() });
+            w.shapes.push(VShape {
+                id: attr(e, "ID").unwrap_or_default(),
+                master: attr(e, "Master"),
+                parent,
+                ..Default::default()
+            });
             w.stack.push((w.shapes.len() - 1, w.depth));
         }
         "Cell" => {
@@ -744,10 +758,22 @@ fn vsdx_abs(shapes: &[VShape], i: usize) -> (f64, f64) {
     (x, -y)
 }
 
-fn vsdx_emit(w: &VsdxWalk, masters: &HashMap<String, String>, prefix: &str, frame: Option<String>, y_offset: f64, d: &mut Diagram) {
+fn vsdx_emit(
+    w: &VsdxWalk,
+    masters: &HashMap<String, String>,
+    prefix: &str,
+    frame: Option<String>,
+    y_offset: f64,
+    d: &mut Diagram,
+) {
     let key = |id: &str| format!("{prefix}{id}");
     for (i, s) in w.shapes.iter().enumerate() {
-        let text = s.text.clone().filter(|t| !t.trim().is_empty()).or_else(|| s.master.as_ref().and_then(|m| masters.get(m).cloned())).unwrap_or_default();
+        let text = s
+            .text
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| s.master.as_ref().and_then(|m| masters.get(m).cloned()))
+            .unwrap_or_default();
         if s.one_d || w.connects.contains_key(&s.id) {
             let (from, to) = w.connects.get(&s.id).cloned().unwrap_or_default();
             // A connector's master text ("Dynamic connector") is not a label.
@@ -842,7 +868,10 @@ mod tests {
 <g><title>tooltip, not the title</title><text x="200" y="10">Router</text>
 <text><tspan x="10" y="10">Core</tspan><tspan x="10" y="24">switch</tspan></text>
 <text x="10 20 30" y="300">VPN <![CDATA[gateway]]></text></g></svg>"#;
-        assert_eq!(svg_to_text(svg).expect("parse"), "# Network map\n\n- Office LAN & VPN\n- Core switch\n- Router\n- VPN gateway\n");
+        assert_eq!(
+            svg_to_text(svg).expect("parse"),
+            "# Network map\n\n- Office LAN & VPN\n- Core switch\n- Router\n- VPN gateway\n"
+        );
         assert_eq!(svg_to_text(r#"<svg><path d="M0 0"/></svg>"#).expect("icon"), "");
         assert!(svg_to_text("<svg><text>broken</svg>").is_err());
     }
@@ -850,7 +879,9 @@ mod tests {
     #[test]
     fn svg_with_embedded_drawio_or_excalidraw_scene() {
         let escaped = quick_xml::escape::escape(ORDER_FLOW).into_owned();
-        let drawio_svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" content="{escaped}"><text>Text is not SVG - cannot display</text></svg>"#);
+        let drawio_svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" content="{escaped}"><text>Text is not SVG - cannot display</text></svg>"#
+        );
         assert!(svg_to_text(&drawio_svg).expect("parse").contains("Payment authorized → Capture funds: same day"));
 
         let payload = "eyJ2ZXJzaW9uIjogIjEiLCAiZW5jb2RpbmciOiAiYnN0cmluZyIsICJjb21wcmVzc2VkIjogdHJ1ZSwgImVuY29kZWQiOiAieFx1MDA5Y1x1MDBhNVx1MDA5Mk1cdTAwOGJcdTAwYzIwXHUwMDEwXHUwMDg2XHUwMGZmSlx1MDBjOVx1MDBkOUNbXHUwMDExXHUwMGM0XHUwMGEzXHUwMGFjXHUwMDg3XHUwMGJkeVx1MDAxN1x1MDAwZkkzXHUwMGI2XHUwMDAzXHUwMGRkXHUwMGE5XHUwMGE0XHUwMGEzXHUwMGFkXHUwMDE0XHUwMGZmXHUwMGJiXHUwMDEzaTBlXVx1MDAxN1x1MDBmMVx1MDA5NFx1MDBiY1x1MDBmM1x1MDBmNVx1MDBlNFx1MDAxZDIoXHUwMGJlXHUwMDFjQVx1MDBhZFx1MDAxMlx1MDAwNX1cdTAwYTFrXHUwMGI0TndqXHUwMDk2XHUwMGE4M1x1MDBiOFx1MDAxNlx1MDAxYlx1MDA5MkQuXG5qXHUwMGY4XHUwMDAxXHUwMGUyVlx1MDBlNG5QaH1cdTAwYmRcdTAwZjZlXHUwMGExXHUwMGQ5QVx1MDBjMVx1MDA5YVx1MDBjYVx1MDAxYXxcdTAwYjBcdTAwOTdIKlx1MDBlN2U8O1x1MDBiNFxcXHUwMGM5PUtcdTAwYmRcdTAwYWFcdTAwMDBcdTAwY2JcdTAwOGFFLlx1MDBiYzJcdTAwY2RcdTAwODlcdTAwZWNcdTAwZTZcdTAwYzl4XHUwMDllXHUwMGNjZ1x1MDBlOFldXHUwMGY3XHUwMGQ3WVx1MDBmMlwiP1x1MDBhMlx1MDBiM1x1MDBjMFx1MDBjZWJcdTAwZjhyXHUwMGMyXHUwMGNlXHUwMGJkXHUwMGJhN0lcdTAwZjNcdTAwOTdcdTAwZDNcdTAwODd7d1x1MDBkMVx1MDAxMGskcFx1MDBkZlx1MDBhM1x1MDBjM1x1MDA4OGdeXHUwMGRhXHUwMDlkXHUwMGE3XHUwMDlmXHUwMDFiNlx1MDBmZlx1MDAxOFx1MDBmZVx1MDA5ZFx1MDAwZlx1MDBmMFx1MDBiN1x1MDAxZG9PXHUwMGE2XHUwMGM2XHUwMGI2elx1MDBlMlx1MDBkOVx1MDBjNFx1MDA5ZVx1MDBiNXMxU2RcdTAwZDM9XHUwMGI2XHUwMDFjXHUwMGEwXHUwMGY5XCJcdTAwODJcdTAwZTZTXHUwMGNiXlx1MDBiNFx1MDBhY1x1MDAxZFx1MDBhZlx1MDA5MSxSKVx1MDBhMSFcdTAwZmNcdTAwYTZoXHUwMGM5XG5cdTAwYzhcdTAwZmVZIU9cdTAwOTJFXHUwMGRjXHUwMDAwbVx1MDBiOFx1MDBjMDcifQ==";
@@ -876,7 +907,8 @@ mod tests {
     const NS: &str = "xmlns='http://schemas.microsoft.com/office/visio/2012/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'";
 
     fn rels(targets: &[(&str, &str)]) -> String {
-        let rows: String = targets.iter().map(|(id, t)| format!("<Relationship Id='{id}' Type='x' Target='{t}'/>")).collect();
+        let rows: String =
+            targets.iter().map(|(id, t)| format!("<Relationship Id='{id}' Type='x' Target='{t}'/>")).collect();
         format!("<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>{rows}</Relationships>")
     }
 
@@ -892,16 +924,23 @@ mod tests {
               <Shapes><Shape ID='5'><Cell N='PinX' V='1'/><Cell N='PinY' V='1'/><Cell N='Height' V='0.5'/><Text>Pack<cp IX='0'/>ing</Text></Shape></Shapes>\
             </Shape></Shapes>\
             <Connects><Connect FromSheet='3' FromCell='BeginX' ToSheet='1' ToCell='PinX'/><Connect FromSheet='3' FromCell='EndX' ToSheet='2' ToCell='PinX'/></Connects></PageContents>");
-        let page3 = format!("<PageContents {NS}><Shapes>\
+        let page3 = format!(
+            "<PageContents {NS}><Shapes>\
             <Shape ID='1'><Cell N='PinX' V='1'/><Cell N='PinY' V='2'/><Text>Ship it</Text></Shape>\
             <Shape ID='2'><Cell N='BeginX' V='0'/><Text>loose</Text></Shape>\
-            </Shapes><Connects><Connect FromSheet='2' FromCell='BeginX' ToSheet='1'/></Connects></PageContents>");
+            </Shapes><Connects><Connect FromSheet='2' FromCell='BeginX' ToSheet='1'/></Connects></PageContents>"
+        );
         let bg = format!("<PageContents {NS}><Shapes><Shape ID='1'><Text>Confidential watermark</Text></Shape></Shapes></PageContents>");
         let masters = format!("<Masters {NS}><Master ID='3' NameU='Decision'><Rel r:id='rId1'/></Master></Masters>");
-        let master1 = format!("<MasterContents {NS}><Shapes><Shape ID='5'><Text>Decision</Text></Shape></Shapes></MasterContents>");
+        let master1 = format!(
+            "<MasterContents {NS}><Shapes><Shape ID='5'><Text>Decision</Text></Shape></Shapes></MasterContents>"
+        );
         let bytes = vsdx(&[
             ("visio/pages/pages.xml", &pages),
-            ("visio/pages/_rels/pages.xml.rels", &rels(&[("rId1", "page1.xml"), ("rId2", "page2.xml"), ("rId3", "page3.xml")])),
+            (
+                "visio/pages/_rels/pages.xml.rels",
+                &rels(&[("rId1", "page1.xml"), ("rId2", "page2.xml"), ("rId3", "page3.xml")]),
+            ),
             ("visio/pages/page1.xml", &page1),
             ("visio/pages/page2.xml", &bg),
             ("visio/pages/page3.xml", &page3),

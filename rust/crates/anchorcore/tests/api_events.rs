@@ -29,7 +29,11 @@ fn seed(srv: &TestServer) {
 }
 
 fn count_rows(srv: &TestServer) -> i64 {
-    srv.db().query_row("SELECT COUNT(*) FROM system_events WHERE component IN ('pipeline','embedder','mcp')", [], |r| r.get(0)).unwrap()
+    srv.db()
+        .query_row("SELECT COUNT(*) FROM system_events WHERE component IN ('pipeline','embedder','mcp')", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
 }
 
 #[tokio::test]
@@ -56,7 +60,12 @@ async fn dismiss_hides_without_deleting_and_restore_brings_back() {
     let before = count_rows(&srv);
 
     // `source_id: null` = events with no source (the grouped row's own key).
-    let resp = srv.post("/system/errors/dismiss", &json!({"component": "pipeline", "level": "error", "source_id": null, "message": "extract failed"})).await;
+    let resp = srv
+        .post(
+            "/system/errors/dismiss",
+            &json!({"component": "pipeline", "level": "error", "source_id": null, "message": "extract failed"}),
+        )
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["dismissed"], 3);
@@ -88,7 +97,8 @@ async fn empty_body_clears_everything_shown_but_a_missing_body_is_refused() {
     assert!(resp.status().is_client_error(), "no body must never mean 'dismiss all': {}", resp.status());
     assert!(!srv.get_json("/system/errors").await.as_array().unwrap().is_empty());
 
-    let body: Value = srv.post("/system/errors/dismiss", &json!({"levels": ["error", "warning"]})).await.json().await.unwrap();
+    let body: Value =
+        srv.post("/system/errors/dismiss", &json!({"levels": ["error", "warning"]})).await.json().await.unwrap();
     assert_eq!(body["dismissed"], 4);
     let left = srv.get_json("/system/errors").await;
     assert!(left.as_array().unwrap().iter().all(|r| r["level"] == "info"), "{left}");

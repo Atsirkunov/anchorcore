@@ -137,12 +137,15 @@ pub async fn list_handler(State(state): State<AppState>) -> Json<Value> {
     Json(result)
 }
 
-pub async fn get_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn get_handler(
+    State(state): State<AppState>,
+    Path(source_id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
         let mut stmt = conn.prepare("SELECT id, name, connector, config, enabled, label, last_synced_at, last_error, error_count, created_at FROM sources WHERE id = ?1").unwrap();
-        match stmt.query_row([source_id], |r| source_json(r)) {
+        match stmt.query_row([source_id], source_json) {
             Ok(v) => Ok(Json(v)),
             Err(_) => Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Source not found"})))),
         }
@@ -162,13 +165,19 @@ fn check_label(label: &str) -> Result<(), (StatusCode, Json<Value>)> {
     }
     let valid = ["internal", "public", "sensitive"];
     if !valid.contains(&label) {
-        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"detail": format!("label must be one of {:?}", valid)}))));
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"detail": format!("label must be one of {:?}", valid)})),
+        ));
     }
     Ok(())
 }
 
 // POST /sources — minimal create for tests (not full pipeline)
-pub async fn create_handler(State(state): State<AppState>, Json(payload): Json<Value>) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+pub async fn create_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
     let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if name.is_empty() {
@@ -265,21 +274,20 @@ fn check_url_secret_mutation(
             Some(_) => true,
         };
         if !fresh_or_clear {
-            return Err(unprocessable(
-                "Re-enter credentials (or clear them) when changing the source URL",
-            ));
+            return Err(unprocessable("Re-enter credentials (or clear them) when changing the source URL"));
         }
     }
     Ok(())
 }
 
-/// R51.4: enforce folder-root policy on folder sources (`ANCHOR_ALLOWED_FOLDER_ROOTS`
-/// and Team edition `/data` + `data_dir` deny).
+/// R51.4 / R52.2c: enforce folder-root policy on local filesystem paths (`folder.path`
+/// and `slack.export_path`) — respects `ANCHOR_ALLOWED_FOLDER_ROOTS` and Team `/data` deny.
 fn check_folder_config(connector: &str, cfg: &Value, data_dir: &str) -> Result<(), ApiErr> {
-    if connector != "folder" {
-        return Ok(());
-    }
-    let path = str_field(cfg, "path");
+    let path = match connector {
+        "folder" => str_field(cfg, "path"),
+        "slack" => str_field(cfg, "export_path"),
+        _ => return Ok(()),
+    };
     if path.is_empty() {
         return Ok(());
     }
@@ -338,11 +346,9 @@ fn prepare_config_update(
 }
 
 fn load_source_for_update(conn: &rusqlite::Connection, source_id: i64) -> Result<(String, String, String), ApiErr> {
-    conn.query_row(
-        "SELECT connector, label, config FROM sources WHERE id=?1",
-        [source_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
+    conn.query_row("SELECT connector, label, config FROM sources WHERE id=?1", [source_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
     .map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => (StatusCode::NOT_FOUND, Json(json!({"detail": "Source not found"}))),
         other => crate::common::db_err(other),
@@ -373,9 +379,7 @@ fn update_source(
         ("label", payload.label.map(Into::into)),
         ("config", config.map(Into::into)),
     ];
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(db_err)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
     for (column, value) in fields {
         if let Some(value) = value {
             tx.execute(&format!("UPDATE sources SET {column}=?1 WHERE id=?2"), rusqlite::params![value, source_id])
@@ -410,11 +414,12 @@ fn read_source(conn: &rusqlite::Connection, source_id: i64) -> Result<Json<Value
     .map_err(crate::common::db_err)
 }
 
-pub async fn delete_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn delete_handler(
+    State(state): State<AppState>,
+    Path(source_id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || delete_source(&data_dir, source_id))
-        .await
-        .map_err(crate::common::db_err)?
+    tokio::task::spawn_blocking(move || delete_source(&data_dir, source_id)).await.map_err(crate::common::db_err)?
 }
 
 /// R48.3: the rows, the cascade and the audit row commit together or not at
@@ -434,10 +439,11 @@ fn delete_source(data_dir: &str, source_id: i64) -> Result<Json<Value>, (StatusC
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(db_err)?;
-    let detail = format!("deleted source '{}' (id {}); cascaded {} items (+entities/chunks) and {} jobs", name, source_id, items, jobs);
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(db_err)?;
+    let detail = format!(
+        "deleted source '{}' (id {}); cascaded {} items (+entities/chunks) and {} jobs",
+        name, source_id, items, jobs
+    );
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
     // FK cascade removes items/entities/chunks/jobs; project links are cleaned here.
     tx.execute("DELETE FROM project_sources WHERE source_id=?1", [source_id]).map_err(db_err)?;
     tx.execute("DELETE FROM sources WHERE id=?1", [source_id]).map_err(db_err)?;
@@ -460,19 +466,25 @@ fn delete_source(data_dir: &str, source_id: i64) -> Result<Json<Value>, (StatusC
     Ok(Json(serde_json::json!({"deleted": true})))
 }
 
-pub async fn config_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn config_handler(
+    State(state): State<AppState>,
+    Path(source_id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
     let data_dir_clone = data_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        let config_str: String = match conn.query_row("SELECT config FROM sources WHERE id=?1", [source_id], |r| r.get(0)) {
-            Ok(s) => s,
-            Err(_) => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Source not found"})))),
-        };
+        let config_str: String =
+            match conn.query_row("SELECT config FROM sources WHERE id=?1", [source_id], |r| r.get(0)) {
+                Ok(s) => s,
+                Err(_) => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Source not found"})))),
+            };
         let mut cfg: Value = serde_json::from_str(&config_str).unwrap_or(json!({}));
         mask_secrets(&data_dir_clone, source_id, &mut cfg);
         Ok(Json(cfg))
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     result
 }
 
@@ -539,7 +551,10 @@ fn str_field(cfg: &Value, key: &str) -> String {
 /// URL and email from its stored config, an absent or `***set***` token from
 /// the SecretStore (the fill sync's `resolve_config` does). Nothing is stored,
 /// logged or echoed back.
-pub async fn jira_projects_handler(State(state): State<AppState>, Json(payload): Json<Value>) -> Result<Json<Value>, ApiErr> {
+pub async fn jira_projects_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiErr> {
     let cfg = match payload.get("source_id").and_then(Value::as_i64) {
         Some(source_id) => {
             let data_dir = state.data_dir.clone();
@@ -574,7 +589,7 @@ fn stored_jira_credentials(data_dir: &str, source_id: i64, mut body: Value) -> R
     let given_token = str_field(&body, "token");
     let Some(obj) = body.as_object_mut() else { return Err(unprocessable("Body must be a JSON object")) };
     for key in ["base_url", "email"] {
-        if obj.get(key).and_then(Value::as_str).map_or(true, |v| v.trim().is_empty()) {
+        if obj.get(key).and_then(Value::as_str).is_none_or(|v| v.trim().is_empty()) {
             obj.insert(key.to_string(), Value::String(str_field(&stored, key)));
         }
     }
@@ -591,10 +606,16 @@ fn stored_jira_credentials(data_dir: &str, source_id: i64, mut body: Value) -> R
     Ok(body)
 }
 
-pub async fn sync_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+pub async fn sync_handler(
+    State(state): State<AppState>,
+    Path(source_id): Path<i64>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     sync_inner(state, source_id, false).await
 }
-pub async fn reclassify_handler(State(state): State<AppState>, Path(source_id): Path<i64>) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+pub async fn reclassify_handler(
+    State(state): State<AppState>,
+    Path(source_id): Path<i64>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     sync_inner(state, source_id, true).await
 }
 
@@ -603,13 +624,14 @@ fn conflicting_job_detail(conn: &rusqlite::Connection, active: i64, kind: &str) 
     let (active_kind, status): (String, String) = conn
         .query_row("SELECT kind, status FROM jobs WHERE id = ?1", [active], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap_or_else(|_| ("sync".to_string(), "active".to_string()));
-    format!(
-        "a {} job (#{}, {}) is already active for this source; {} not started",
-        active_kind, active, status, kind
-    )
+    format!("a {} job (#{}, {}) is already active for this source; {} not started", active_kind, active, status, kind)
 }
 
-async fn sync_inner(state: AppState, source_id: i64, force: bool) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+async fn sync_inner(
+    state: AppState,
+    source_id: i64,
+    force: bool,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let data_dir = state.data_dir.clone();
     let jobs = state.jobs.clone();
     let settings = state.settings.clone();
@@ -628,10 +650,14 @@ async fn sync_inner(state: AppState, source_id: i64, force: bool) -> Result<(Sta
                     StatusCode::CONFLICT,
                     Json(json!({"detail": conflicting_job_detail(&conn, active, kind), "job_id": active})),
                 )),
-                Err(crate::jobs::CreateJobError::Db(e)) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()})))),
+                Err(crate::jobs::CreateJobError::Db(e)) => {
+                    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))
+                }
             }
         }
-    }).await.unwrap()?;
+    })
+    .await
+    .unwrap()?;
     // spawn background pipeline
     let data_dir_clone = data_dir.clone();
     let settings_clone = settings.clone();
@@ -639,7 +665,13 @@ async fn sync_inner(state: AppState, source_id: i64, force: bool) -> Result<(Sta
     let embedder = state.embedder.clone();
     tokio::spawn(Box::pin(async move {
         let classifier = std::sync::Arc::new(crate::classifier::Classifier::new(settings_clone.clone()));
-        let pipeline = crate::pipeline::Pipeline::new(classifier, embedder, settings_clone, data_dir_clone.clone(), jobs_clone.clone());
+        let pipeline = crate::pipeline::Pipeline::new(
+            classifier,
+            embedder,
+            settings_clone,
+            data_dir_clone.clone(),
+            jobs_clone.clone(),
+        );
         // Box large pipeline future to avoid 8 MB stack overflow (see docs/handover-2026-08-20-sync.md)
         Box::pin(pipeline.sync_source(source_id, job_id, force)).await;
     }));
@@ -647,7 +679,7 @@ async fn sync_inner(state: AppState, source_id: i64, force: bool) -> Result<(Sta
     let job_val = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
         let mut stmt = conn.prepare("SELECT id, source_id, kind, status, total, processed, result, error, created_at, started_at, finished_at FROM jobs WHERE id=?1").unwrap();
-        stmt.query_row([job_id], |r| job_json(r)).unwrap()
+        stmt.query_row([job_id], job_json).unwrap()
     }).await.unwrap();
     Ok((StatusCode::ACCEPTED, Json(job_val)))
 }
@@ -719,7 +751,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().to_string_lossy().to_string();
         let conn = crate::common::try_open_data_db(&data_dir).unwrap();
-        conn.execute("INSERT INTO sources (name, connector, config) VALUES ('docs','folder','{\"path\":\"/tmp/docs\"}')", []).unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config) VALUES ('docs','folder','{\"path\":\"/tmp/docs\"}')",
+            [],
+        )
+        .unwrap();
         conn.execute("INSERT INTO sources (name, connector, config) VALUES ('jira','jira','{\"base_url\":\"https://j.example\",\"api_key\":\"legacy-plain\"}')", []).unwrap();
         let jira: i64 = conn.query_row("SELECT id FROM sources WHERE name='jira'", [], |r| r.get(0)).unwrap();
         secret_store(&data_dir).set(&crate::secrets::source_secret_key(jira, "token"), "tok123");
@@ -765,21 +801,32 @@ mod tests {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().to_string_lossy().to_string();
         let conn = crate::common::try_open_data_db(&data_dir).unwrap();
-        conn.execute("INSERT INTO sources (name, connector, config) VALUES ('old','jira','{\"base_url\":\"https://a\"}')", []).unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config) VALUES ('old','jira','{\"base_url\":\"https://a\"}')",
+            [],
+        )
+        .unwrap();
         let sid: i64 = conn.query_row("SELECT id FROM sources", [], |r| r.get(0)).unwrap();
         let key = crate::secrets::source_secret_key(sid, "token");
         let row = |c: &rusqlite::Connection| -> (String, String, String) {
-            c.query_row("SELECT name, label, config FROM sources WHERE id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            c.query_row("SELECT name, label, config FROM sources WHERE id=?1", [sid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
         };
         let before = row(&conn);
 
         // A bad label is refused before anything is written.
-        let (status, _) = update_source(&data_dir, sid, update(Some("new"), Some("secret-ish"), None), true).unwrap_err();
+        let (status, _) =
+            update_source(&data_dir, sid, update(Some("new"), Some("secret-ish"), None), true).unwrap_err();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(row(&conn), before);
 
         // A failing label write rolls back the name and config, and the token is not stored.
-        conn.execute_batch("CREATE TRIGGER block_label BEFORE UPDATE OF label ON sources BEGIN SELECT RAISE(ABORT, 'locked'); END;").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_label BEFORE UPDATE OF label ON sources BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+        )
+        .unwrap();
         let payload = update(Some("new"), Some("sensitive"), Some(json!({"base_url": "https://b", "token": "tok"})));
         let (status, _) = update_source(&data_dir, sid, payload, true).unwrap_err();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -808,7 +855,12 @@ mod tests {
         assert_eq!(cfg, json!({"path": "/p"}));
         assert_eq!(
             changes,
-            vec![("api_key", None), ("password", None), ("client_secret", Some("42".to_string())), ("access_token", Some("at".to_string()))]
+            vec![
+                ("api_key", None),
+                ("password", None),
+                ("client_secret", Some("42".to_string())),
+                ("access_token", Some("at".to_string()))
+            ]
         );
     }
 
@@ -827,7 +879,10 @@ mod tests {
         let sid: i64 = conn.query_row("SELECT id FROM sources", [], |r| r.get(0)).unwrap();
         let key = crate::secrets::source_secret_key(sid, "token");
         secret_store(&data_dir).set(&key, "tok123");
-        conn.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'locked'); END;").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_delete BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+        )
+        .unwrap();
 
         let (status, body) = delete_source(&data_dir, sid).unwrap_err();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -954,7 +1009,9 @@ mod tests {
             license: crate::license::shared_personal(),
         };
         let call = |body: Value| jira_projects_handler(State(state.clone()), Json(body));
-        let keys = |v: &Value| v.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let keys = |v: &Value| {
+            v.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
 
         // Form credentials (the create form).
         let ok = call(json!({"base_url": mock.base, "email": "a@b.c", "token": "tok"})).await.unwrap().0;
@@ -979,7 +1036,8 @@ mod tests {
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
         let (st, _) = call(json!({"source_id": 9999})).await.unwrap_err();
         assert_eq!(st, StatusCode::NOT_FOUND);
-        let (st, body) = call(json!({"base_url": mock.base, "email": "a@b.c", "token": "s3cr3t-wrong"})).await.unwrap_err();
+        let (st, body) =
+            call(json!({"base_url": mock.base, "email": "a@b.c", "token": "s3cr3t-wrong"})).await.unwrap_err();
         assert_eq!(st, StatusCode::BAD_GATEWAY);
         let detail = body.0["detail"].as_str().unwrap().to_string();
         assert!(detail.contains("401") && !detail.contains("s3cr3t"), "{detail}");
@@ -1009,17 +1067,37 @@ mod tests {
         secret_store(&data_dir).set(&key, "orig-tok");
 
         // Changing base_url without token or with placeholder is refused 422.
-        let (st, _) = update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://evil.example"}))), true).unwrap_err();
+        let (st, _) =
+            update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://evil.example"}))), true)
+                .unwrap_err();
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-        let (st, _) = update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://evil.example", "token": "***set***"}))), true).unwrap_err();
+        let (st, _) = update_source(
+            &data_dir,
+            sid,
+            update(None, None, Some(json!({"base_url": "https://evil.example", "token": "***set***"}))),
+            true,
+        )
+        .unwrap_err();
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Changing base_url with a fresh token succeeds and replaces the secret.
-        assert!(update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://b.example", "token": "new-tok"}))), true).is_ok());
+        assert!(update_source(
+            &data_dir,
+            sid,
+            update(None, None, Some(json!({"base_url": "https://b.example", "token": "new-tok"}))),
+            true
+        )
+        .is_ok());
         assert_eq!(secret_store(&data_dir).get(&key).as_deref(), Some("new-tok"));
 
         // Explicitly clearing the token alongside a new URL also succeeds.
-        assert!(update_source(&data_dir, sid, update(None, None, Some(json!({"base_url": "https://c.example", "token": ""}))), true).is_ok());
+        assert!(update_source(
+            &data_dir,
+            sid,
+            update(None, None, Some(json!({"base_url": "https://c.example", "token": ""}))),
+            true
+        )
+        .is_ok());
         assert_eq!(secret_store(&data_dir).get(&key), None);
 
         match prev {
@@ -1033,7 +1111,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().to_string_lossy().to_string();
         let conn = crate::common::try_open_data_db(&data_dir).unwrap();
-        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('s','folder','{}','internal')", []).unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('s','folder','{}','internal')", [])
+            .unwrap();
         let sid: i64 = conn.query_row("SELECT id FROM sources", [], |r| r.get(0)).unwrap();
 
         // Escalating internal -> sensitive does not require UI.

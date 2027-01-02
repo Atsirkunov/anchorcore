@@ -11,7 +11,7 @@ export type AppSettings = {
   embed_api_key: string; // masked as "***set***" when stored
   tag_reuse_threshold?: string;
   update_check_enabled?: string; // "1" on, "0"/"" off (startup update check)
-  llm_mode?: LlmMode; // R45.2: who writes answers (default "local")
+  llm_mode?: LlmMode; // R45.2 / R53.2: who writes answers (default "model"; "local" accepted as legacy alias)
   embed_provider?: EmbedProvider; // R45.4: which engine embeds (default "auto")
   folder_scan_minutes?: string; // R52.4: periodic folder catch-up scan (0 = off)
   jira_poll_minutes?: string;
@@ -20,6 +20,9 @@ export type AppSettings = {
   miro_poll_minutes?: string;
   rest_poll_minutes?: string;
   github_poll_minutes?: string;
+  notion_poll_minutes?: string;
+  confluence_poll_minutes?: string;
+  slack_poll_minutes?: string;
 };
 
 /** R35.6: one Sensitive-sharing destination (`GET /settings/sensitive-sharing`). */
@@ -69,7 +72,7 @@ export type EmbedModelStatus = {
 
 /** R45.2: `agent` — your AI agent (MCP or the REST skill) writes answers and the
  * server runs no chat model; `local` — the configured answer model does. */
-export type LlmMode = "agent" | "local";
+export type LlmMode = "agent" | "model";
 
 export type TestConnectionResult = {
   ok: boolean;
@@ -678,5 +681,24 @@ export type CreatedTeamInvite = {
   id: number;
   code: string;
   role: string;
+  expires_at: string;
+};
+
+/** R53.1: Team member row returned by `GET /auth/users` / `PATCH /auth/users/:id`. */
+export type TeamUser = {
+  id: number;
+  email: string;
+  role: "admin" | "member" | string;
+  active: boolean;
+  disabled_at: string | null;
+  created_at: string | null;
+  active_tokens: number;
+};
+
+export type CreatedPasswordReset = {
+  id: number;
+  user_id: number;
+  email: string;
+  code: string;
   expires_at: string;
 };

@@ -75,7 +75,8 @@ fn bad_request(msg: String) -> ApiError {
 }
 
 fn parse_levels(single: Option<String>, many: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let mut out: Vec<String> = many.into_iter().chain(single).map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
+    let mut out: Vec<String> =
+        many.into_iter().chain(single).map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
     out.sort();
     out.dedup();
     match out.iter().find(|l| !LEVELS.contains(&l.as_str())) {
@@ -212,17 +213,23 @@ fn list_grouped(conn: &Connection, f: &Filter, limit: i64) -> Result<Vec<Value>,
 
 /// GET /system/errors — newest first; dismissed rows only with
 /// `include_dismissed=true`.
-pub async fn errors_handler(State(state): State<AppState>, Query(q): Query<ErrorsQuery>) -> Result<Json<Value>, ApiError> {
+pub async fn errors_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ErrorsQuery>,
+) -> Result<Json<Value>, ApiError> {
     let filter = Filter::from_query(&q)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let group = q.group;
-    run_db(&state.data_dir, move |conn| {
-        if group {
-            list_grouped(conn, &filter, limit)
-        } else {
-            list_flat(conn, &filter, limit)
-        }
-    })
+    run_db(
+        &state.data_dir,
+        move |conn| {
+            if group {
+                list_grouped(conn, &filter, limit)
+            } else {
+                list_flat(conn, &filter, limit)
+            }
+        },
+    )
     .await
     .map(|rows| Json(Value::Array(rows)))
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e }))))
@@ -230,7 +237,8 @@ pub async fn errors_handler(State(state): State<AppState>, Query(q): Query<Error
 
 fn count_by(conn: &Connection, column: &str, f: &Filter) -> Result<Vec<(Value, i64)>, String> {
     let (where_sql, params) = f.where_sql();
-    let sql = format!("SELECT {column}, COUNT(*) FROM system_events{where_sql} GROUP BY {column} ORDER BY COUNT(*) DESC");
+    let sql =
+        format!("SELECT {column}, COUNT(*) FROM system_events{where_sql} GROUP BY {column} ORDER BY COUNT(*) DESC");
     let mut stmt = conn.prepare(&sql).map_err(db_err)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params), |r| {
@@ -256,10 +264,13 @@ fn summary(conn: &Connection, f: &Filter) -> Result<Value, String> {
         count_by(conn, "component", f)?.into_iter().map(|(c, n)| json!({ "component": c, "count": n })).collect();
     let sources: Vec<Value> = count_by(conn, "source_id", f)?
         .into_iter()
-        .filter_map(|(sid, n)| sid.as_i64().map(|s| json!({ "source_id": s, "source_name": source_name(conn, Some(s)), "count": n })))
+        .filter_map(|(sid, n)| {
+            sid.as_i64().map(|s| json!({ "source_id": s, "source_name": source_name(conn, Some(s)), "count": n }))
+        })
         .collect();
-    let dismissed: i64 =
-        conn.query_row("SELECT COUNT(*) FROM system_events WHERE dismissed_at IS NOT NULL", [], |r| r.get(0)).map_err(db_err)?;
+    let dismissed: i64 = conn
+        .query_row("SELECT COUNT(*) FROM system_events WHERE dismissed_at IS NOT NULL", [], |r| r.get(0))
+        .map_err(db_err)?;
     Ok(json!({ "levels": levels, "components": components, "sources": sources, "dismissed": dismissed }))
 }
 
@@ -267,7 +278,10 @@ fn summary(conn: &Connection, f: &Filter) -> Result<Value, String> {
 /// the filter controls (shown rows unless `include_dismissed=true`), plus
 /// the dismissed total. Level/component/source query keys are ignored so
 /// every option keeps its count while another is selected.
-pub async fn summary_handler(State(state): State<AppState>, Query(q): Query<ErrorsQuery>) -> Result<Json<Value>, ApiError> {
+pub async fn summary_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ErrorsQuery>,
+) -> Result<Json<Value>, ApiError> {
     let filter = Filter { dismissed: if q.include_dismissed { None } else { Some(false) }, ..Filter::default() };
     run_db(&state.data_dir, move |conn| summary(conn, &filter))
         .await
@@ -281,8 +295,11 @@ async fn set_dismissed(state: AppState, body: DismissBody, dismiss: bool) -> Res
     let set = if dismiss { "datetime('now')" } else { "NULL" };
     let n = run_db(&state.data_dir, move |conn| {
         let (where_sql, params) = filter.where_sql();
-        conn.execute(&format!("UPDATE system_events SET dismissed_at = {set}{where_sql}"), rusqlite::params_from_iter(params))
-            .map_err(db_err)
+        conn.execute(
+            &format!("UPDATE system_events SET dismissed_at = {set}{where_sql}"),
+            rusqlite::params_from_iter(params),
+        )
+        .map_err(db_err)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "detail": e }))))?;
@@ -291,12 +308,18 @@ async fn set_dismissed(state: AppState, body: DismissBody, dismiss: bool) -> Res
 }
 
 /// POST /system/errors/dismiss — hide every shown event the body matches.
-pub async fn dismiss_handler(State(state): State<AppState>, Json(body): Json<DismissBody>) -> Result<Json<Value>, ApiError> {
+pub async fn dismiss_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DismissBody>,
+) -> Result<Json<Value>, ApiError> {
     set_dismissed(state, body, true).await
 }
 
 /// POST /system/errors/restore — show again every dismissed event the body matches.
-pub async fn restore_handler(State(state): State<AppState>, Json(body): Json<DismissBody>) -> Result<Json<Value>, ApiError> {
+pub async fn restore_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DismissBody>,
+) -> Result<Json<Value>, ApiError> {
     set_dismissed(state, body, false).await
 }
 
@@ -306,7 +329,10 @@ mod tests {
 
     #[test]
     fn levels_merge_dedupe_and_reject_unknown() {
-        assert_eq!(parse_levels(Some("Error".into()), vec!["warning".into(), "error".into()]).unwrap(), vec!["error", "warning"]);
+        assert_eq!(
+            parse_levels(Some("Error".into()), vec!["warning".into(), "error".into()]).unwrap(),
+            vec!["error", "warning"]
+        );
         assert!(parse_levels(None, vec![]).unwrap().is_empty());
         assert!(parse_levels(Some("fatal".into()), vec![]).is_err());
     }

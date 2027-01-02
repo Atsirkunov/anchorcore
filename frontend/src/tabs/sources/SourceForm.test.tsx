@@ -242,4 +242,45 @@ describe("GitHub edit form & per-source poll override (R52.2a + R52.4)", () => {
     expect(body.config.token).toBeUndefined();
     expect(JSON.stringify(body)).not.toContain("***set***");
   });
+
+  it("strips masked tokens on Notion, Confluence, and Slack edit forms (R52.2b + R52.2c)", async () => {
+    for (const [id, connector, cfg] of [
+      [34, "notion", { token: "***set***", root_ids: "db-1" }],
+      [35, "confluence", { base_url: "https://acme.atlassian.net/wiki", email: "ops@acme.dev", token: "***set***", spaces: "ENG" }],
+      [36, "slack", { token: "***set***", channels: "deploys", export_path: "" }],
+    ] as [number, string, Record<string, string>][]) {
+      const src: Source = {
+        id,
+        connector,
+        name: `Test ${connector}`,
+        enabled: true,
+        label: "internal",
+        last_synced_at: null,
+        last_error: null,
+        error_count: 0,
+        created_at: "2027-01-02T00:00:00+00:00",
+      };
+      const fetchMock = stubFetch(json(src));
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(<SourceEditForm source={src} config={cfg} onSaved={() => {}} onCancel={() => {}} />);
+      });
+      const saveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+      await act(async () => {
+        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 5));
+      });
+      const call = fetchMock.mock.calls.find((c) => c[0] === `/sources/${id}`) as unknown as [string, RequestInit] | undefined;
+      expect(call).toBeTruthy();
+      expect(call![1].body as string).not.toContain("***set***");
+      await act(async () => {
+        root!.unmount();
+      });
+      container.remove();
+      root = null;
+      container = null;
+    }
+  });
 });

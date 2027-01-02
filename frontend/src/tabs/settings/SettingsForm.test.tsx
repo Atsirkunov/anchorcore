@@ -48,7 +48,7 @@ afterEach(async () => {
 });
 
 describe("SettingsForm Answers section (R51.18)", () => {
-  it("hides the Answer model card in agent mode and shows it when switched to local mode", async () => {
+  it("hides the Answer model card in agent mode and shows it when switched to model mode", async () => {
     vi.spyOn(api, "getSettings").mockResolvedValue(mkSettings({ llm_mode: "agent" }));
 
     container = document.createElement("div");
@@ -65,12 +65,13 @@ describe("SettingsForm Answers section (R51.18)", () => {
 
     const select = container.querySelector("select") as HTMLSelectElement;
     await act(async () => {
-      select.value = "local";
+      select.value = "model";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
 
     expect(container.textContent).toContain("Answer model (Q&A)");
+    expect(container.textContent).toContain("Effective provider:");
     expect(container.textContent).not.toContain("Agent mode active");
   });
 });
@@ -86,6 +87,9 @@ describe("SettingsForm Advanced polling schedules (R52.4)", () => {
         miro_poll_minutes: "60",
         rest_poll_minutes: "60",
         github_poll_minutes: "15",
+        notion_poll_minutes: "30",
+        confluence_poll_minutes: "30",
+        slack_poll_minutes: "15",
       }),
     );
     const updateSpy = vi.spyOn(api, "updateSettings").mockImplementation(async (patch) => mkSettings(patch));

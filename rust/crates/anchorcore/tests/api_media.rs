@@ -5,7 +5,7 @@ mod common;
 
 use common::TestServer;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// 1×1 transparent PNG.
 const PNG: &[u8] = &[
@@ -15,7 +15,8 @@ const PNG: &[u8] = &[
     0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
-const DOC: &str = "# Topology\n\nThe ingress topology diagram: ![Ingress topology](img/ingress.png \"Ingress layout\")\n";
+const DOC: &str =
+    "# Topology\n\nThe ingress topology diagram: ![Ingress topology](img/ingress.png \"Ingress layout\")\n";
 
 /// Folder source with one markdown doc embedding one PNG, synced.
 async fn synced_image_source(srv: &TestServer, name: &str, label: Option<&str>) -> Value {
@@ -56,7 +57,10 @@ async fn media_served_from_db_after_folder_is_deleted() {
     let image = &hit["images"][0];
     assert_eq!(image["alt"], "Ingress topology");
     assert_eq!(image["caption"], "Ingress layout");
-    assert_eq!((image["mime"].as_str(), image["w"].as_i64(), image["h"].as_i64()), (Some("image/png"), Some(1), Some(1)));
+    assert_eq!(
+        (image["mime"].as_str(), image["w"].as_i64(), image["h"].as_i64()),
+        (Some("image/png"), Some(1), Some(1))
+    );
     let url = image["url"].as_str().expect("url").to_string();
     assert!(url.starts_with("/media/"), "{url}");
 
@@ -95,7 +99,8 @@ fn b64(bytes: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in bytes.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        let n =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
         for i in 0..4 {
             out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
@@ -108,7 +113,8 @@ async fn agent_form_refuses_images_over_its_cap_with_the_raw_url() {
     // Stored (under asset_max_bytes) but over the 1.5 MB agent cap: the JSON
     // form says so with size + url; the raw download still works.
     let srv = TestServer::start().await;
-    let source = srv.mk_folder_source("big", &[("big.md", "# Big\n\nA wide panorama: ![Panorama](pano.png)\n")], None).await;
+    let source =
+        srv.mk_folder_source("big", &[("big.md", "# Big\n\nA wide panorama: ![Panorama](pano.png)\n")], None).await;
     let mut pano = PNG.to_vec();
     pano.resize(1_700_000, 0);
     std::fs::write(srv.work.path().join("big").join("pano.png"), &pano).expect("png");
@@ -160,13 +166,8 @@ async fn agent_compose_citations_carry_images() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.expect("qa");
     assert_eq!(body["mode"], "agent_compose", "{body}");
-    let images: Vec<&Value> = body["citations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["images"].as_array())
-        .flatten()
-        .collect();
+    let images: Vec<&Value> =
+        body["citations"].as_array().unwrap().iter().filter_map(|c| c["images"].as_array()).flatten().collect();
     assert!(images.iter().any(|i| i["alt"] == "Ingress topology" && i["url"].is_string()), "{body}");
 }
 
@@ -181,12 +182,15 @@ async fn unplaced_source(srv: &TestServer, name: &str, label: Option<&str>) -> (
     std::fs::write(srv.work.path().join(name).join("flow.png"), PNG).expect("png");
     let sid = source["id"].as_i64().unwrap();
     assert_eq!(srv.sync_and_wait(sid, "sync").await["status"], "done");
-    let listed: Value = srv.get_ui(&format!("/media?attribution=none&source_id={sid}")).await.json().await.expect("media");
+    let listed: Value =
+        srv.get_ui(&format!("/media?attribution=none&source_id={sid}")).await.json().await.expect("media");
     assert_eq!(listed["total"], 1, "{listed}");
     let asset = listed["items"][0].clone();
     assert_eq!((asset["path"].as_str(), asset["origin"].as_str()), (Some("flow.png"), Some("file")), "{asset}");
     let items = srv.get_json(&format!("/items?source_id={sid}")).await;
-    let doc = items["items"].as_array().unwrap().iter().find(|i| i["path"] == "guide.md").expect("doc item")["id"].as_i64().unwrap();
+    let doc = items["items"].as_array().unwrap().iter().find(|i| i["path"] == "guide.md").expect("doc item")["id"]
+        .as_i64()
+        .unwrap();
     (sid, doc, asset)
 }
 
@@ -219,7 +223,12 @@ async fn unplaced_image_caption_answers_and_survives_resync() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(srv.get("/media?attribution=bogus").await.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let resp = srv.patch_ui(&format!("/media/{uid}"), &json!({"caption": "Quorvane payout flow: batches clear at midnight", "target": {"item_id": doc}})).await;
+    let resp = srv
+        .patch_ui(
+            &format!("/media/{uid}"),
+            &json!({"caption": "Quorvane payout flow: batches clear at midnight", "target": {"item_id": doc}}),
+        )
+        .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let row: Value = resp.json().await.unwrap();
     assert_eq!((row["attribution"].as_str(), row["target"]["item_id"].as_i64()), (Some("manual"), Some(doc)), "{row}");
@@ -229,13 +238,23 @@ async fn unplaced_image_caption_answers_and_survives_resync() {
         search(srv, json!({"query": "quorvane payout flow", "fields": "summary,images"})).await
     }
     let body = search_caption(&srv).await;
-    let hit = body["hits"].as_array().unwrap().iter().find(|h| h["kind"] == "caption").unwrap_or_else(|| panic!("no caption hit: {body}")).clone();
+    let hit = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["kind"] == "caption")
+        .unwrap_or_else(|| panic!("no caption hit: {body}"))
+        .clone();
     assert!(hit["path"].as_str().unwrap().ends_with("caption by a person"), "{hit}");
     assert_eq!(hit["item_id"].as_i64(), Some(doc), "caption sits on its target");
     assert!(hit["images"].as_array().unwrap().iter().any(|i| i["asset_id"] == uid.as_str()), "{hit}");
 
     // Edit the target doc and re-sync: caption + target survive.
-    std::fs::write(srv.work.path().join("ledger").join("guide.md"), format!("{GUIDE}\n## Audit\n\nAuditors read the ledger.\n")).unwrap();
+    std::fs::write(
+        srv.work.path().join("ledger").join("guide.md"),
+        format!("{GUIDE}\n## Audit\n\nAuditors read the ledger.\n"),
+    )
+    .unwrap();
     assert_eq!(srv.sync_and_wait(sid, "sync").await["status"], "done");
     let again = search_caption(&srv).await;
     assert_eq!(again["hits"].as_array().unwrap().iter().filter(|h| h["kind"] == "caption").count(), 1, "{again}");
@@ -248,7 +267,12 @@ async fn unplaced_image_caption_answers_and_survives_resync() {
     assert_eq!(ignored["attribution"], "ignored");
     assert!(search_caption(&srv).await["hits"].as_array().unwrap().iter().all(|h| h["kind"] != "caption"));
     assert_eq!(srv.get_json("/media?attribution=ignored").await["total"], 1);
-    let cleared: Value = srv.patch_ui(&format!("/media/{uid}"), &json!({"ignore": false, "caption": "", "target": null})).await.json().await.unwrap();
+    let cleared: Value = srv
+        .patch_ui(&format!("/media/{uid}"), &json!({"ignore": false, "caption": "", "target": null}))
+        .await
+        .json()
+        .await
+        .unwrap();
     assert_eq!((cleared["attribution"].as_str(), cleared["target"].is_null()), (Some("none"), true), "{cleared}");
     assert_eq!(srv.get_json("/media").await["total"], 1);
 

@@ -69,16 +69,10 @@ impl AllowList {
                 "http://127.0.0.1:80".into(),
                 "http://[::1]:80".into(),
             ],
-            Some(p) => vec![
-                format!("http://localhost:{p}"),
-                format!("http://127.0.0.1:{p}"),
-                format!("http://[::1]:{p}"),
-            ],
-            None => vec![
-                "http://localhost".into(),
-                "http://127.0.0.1".into(),
-                "http://[::1]".into(),
-            ],
+            Some(p) => {
+                vec![format!("http://localhost:{p}"), format!("http://127.0.0.1:{p}"), format!("http://[::1]:{p}")]
+            }
+            None => vec!["http://localhost".into(), "http://127.0.0.1".into(), "http://[::1]".into()],
         };
         for part in env_val.unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()) {
             hosts.insert(authority_host(url_authority(part)));
@@ -113,10 +107,7 @@ pub fn listen_port() -> Option<u16> {
 
 fn allow_list() -> &'static AllowList {
     ALLOW_LIST.get_or_init(|| {
-        AllowList::from_env_value(
-            std::env::var("ANCHOR_CORS_ORIGINS").ok().as_deref(),
-            LISTEN_PORT.get().copied(),
-        )
+        AllowList::from_env_value(std::env::var("ANCHOR_CORS_ORIGINS").ok().as_deref(), LISTEN_PORT.get().copied())
     })
 }
 
@@ -138,19 +129,13 @@ pub async fn host_origin_middleware(
     // Check Host header
     if let Some(host_val) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
         if !is_host_allowed(host_val) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Forbidden: invalid Host"})),
-            ));
+            return Err((StatusCode::FORBIDDEN, Json(json!({"detail": "Forbidden: invalid Host"}))));
         }
     }
     // Check Origin header if present
     if let Some(origin_val) = request.headers().get("origin").and_then(|v| v.to_str().ok()) {
         if !is_origin_allowed(origin_val) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Forbidden: invalid Origin"})),
-            ));
+            return Err((StatusCode::FORBIDDEN, Json(json!({"detail": "Forbidden: invalid Origin"}))));
         }
     }
     // Also check Referer as fallback for older browsers? optional
@@ -178,39 +163,41 @@ pub async fn csrf_middleware(
     }
 
     let path = request.uri().path().to_string();
-    // Exempt health, csrf endpoint, read-only MCP HTTP endpoint, and auth status/login/signup
-    if path == "/health" || path == "/csrf" || path == "/mcp" || path == "/auth/signup" || path == "/auth/login" || path == "/auth/status" {
+    // Exempt health, csrf endpoint, read-only MCP HTTP endpoint, and auth bootstrap/reset
+    if path == "/health"
+        || path == "/csrf"
+        || path == "/mcp"
+        || path == "/auth/signup"
+        || path == "/auth/login"
+        || path == "/auth/reset-password"
+        || path == "/auth/status"
+    {
         return Ok(next.run(request).await);
     }
 
     let token = &state.csrf_token;
-    let header_val = request
-        .headers()
-        .get("x-csrf-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let header_val = request.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
 
     // R48.16: constant time, like the password check.
     if crate::common::ct_eq(header_val, token) {
         return Ok(next.run(request).await);
     }
-    Err((
-        StatusCode::FORBIDDEN,
-        Json(json!({"detail": "Forbidden: missing or invalid CSRF token (X-CSRF-Token)"})),
-    ))
+    Err((StatusCode::FORBIDDEN, Json(json!({"detail": "Forbidden: missing or invalid CSRF token (X-CSRF-Token)"}))))
 }
 
 // ----- CORS builder -----
 pub fn cors_layer() -> tower_http::cors::CorsLayer {
     use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin};
 
-    let allow_origin = AllowOrigin::predicate(|origin: &HeaderValue, _| {
-        if let Ok(s) = origin.to_str() {
-            is_origin_allowed(s)
-        } else {
-            false
-        }
-    });
+    let allow_origin = AllowOrigin::predicate(
+        |origin: &HeaderValue, _| {
+            if let Ok(s) = origin.to_str() {
+                is_origin_allowed(s)
+            } else {
+                false
+            }
+        },
+    );
 
     tower_http::cors::CorsLayer::new()
         .allow_origin(allow_origin)
@@ -248,7 +235,7 @@ mod tests {
         assert!(list.origin_allowed("http://[::1]:8000"));
         assert!(list.origin_allowed("http://localhost:8000/"));
         assert!(list.origin_allowed("")); // missing
-        // R51.2: cross-port loopback origins are refused.
+                                          // R51.2: cross-port loopback origins are refused.
         assert!(!list.origin_allowed("http://localhost:9999"));
         assert!(!list.origin_allowed("http://127.0.0.1:9999"));
         assert!(!list.origin_allowed("http://[::1]:9999"));
@@ -260,10 +247,8 @@ mod tests {
 
     #[test]
     fn origin_allowlist_env() {
-        let list = AllowList::from_env_value(
-            Some("https://app.example/, http://localhost:3000, [fd00::5]:9000"),
-            Some(8000),
-        );
+        let list =
+            AllowList::from_env_value(Some("https://app.example/, http://localhost:3000, [fd00::5]:9000"), Some(8000));
         assert!(list.origin_allowed("https://app.example"));
         assert!(list.origin_allowed("http://localhost:3000"));
         assert!(list.origin_allowed("http://localhost:8000"));

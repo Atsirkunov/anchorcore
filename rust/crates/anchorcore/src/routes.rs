@@ -4,15 +4,15 @@
 
 use axum::{
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::{
-    answer, assets_api, auth, backup, entities, frontend, fsbrowse, glossary, health, items, jobs,
-    license, mcp, mcp_setup, ollama, projects, records_api, report, sections, security, settings,
-    skills_setup, sources, system, tags,
+    answer, assets_api, auth, backup, entities, frontend, fsbrowse, glossary, health, items, jobs, license, mcp,
+    mcp_setup, ollama, projects, records_api, report, sections, security, settings, skills_setup, sources, system,
+    tags,
 };
 
 pub fn build_router(state: health::AppState) -> Router {
@@ -55,7 +55,10 @@ pub fn build_router(state: health::AppState) -> Router {
         // projects (R4.4)
         .route("/projects", get(projects::list_handler).post(projects::create_handler))
         .route("/projects/default", get(projects::default_handler))
-        .route("/projects/:id", get(projects::get_handler).patch(projects::patch_handler).delete(projects::delete_handler))
+        .route(
+            "/projects/:id",
+            get(projects::get_handler).patch(projects::patch_handler).delete(projects::delete_handler),
+        )
         // sections (R14.1)
         .route("/sections", get(sections::list_handler))
         .route("/sections/:id/chunks", get(sections::chunks_handler))
@@ -100,11 +103,15 @@ pub fn build_router(state: health::AppState) -> Router {
         .route("/system/skills/:name", get(system::skills_handler))
         .route("/system/skills/install-targets", get(skills_setup::install_targets_handler))
         .route("/system/skills/:name/install", post(skills_setup::install_handler))
-        // auth (R6.3 B40, R43.18 roles & invites, R51.15 API tokens)
+        // auth (R6.3 B40, R43.18 roles & invites, R51.15 API tokens, R53.1 user lifecycle)
         .route("/auth/status", get(auth::status_handler))
         .route("/auth/signup", post(auth::signup_handler))
         .route("/auth/login", post(auth::login_handler))
+        .route("/auth/reset-password", post(auth::reset_password_handler))
         .route("/auth/me", get(auth::me_handler))
+        .route("/auth/users", get(auth::list_users_handler))
+        .route("/auth/users/:id", patch(auth::patch_user_handler))
+        .route("/auth/users/:id/reset-invite", post(auth::create_reset_invite_handler))
         .route("/auth/invites", get(auth::list_invites_handler).post(auth::create_invite_handler))
         .route("/auth/invites/:id", delete(auth::delete_invite_handler))
         .route("/auth/tokens", get(auth::list_tokens_handler).post(auth::create_token_handler))
@@ -187,7 +194,16 @@ async fn qa_stream_handler(
     let question = req.question.clone();
     let scope = report::scope_label(req.project_id, req.public_only.unwrap_or(false));
     let ui_caller = crate::read_gate::caller_is_ui(&headers);
-    let rx = answer::ask_stream_frames(state.settings.clone(), &state.embedder, req, &state.data_dir, ui_caller, question, scope).await?;
+    let rx = answer::ask_stream_frames(
+        state.settings.clone(),
+        &state.embedder,
+        req,
+        &state.data_dir,
+        ui_caller,
+        question,
+        scope,
+    )
+    .await?;
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|f| (Ok(axum::response::sse::Event::default().event(f.event).data(f.data)), rx))
     });
@@ -253,13 +269,10 @@ mod panic_tests {
 
     #[tokio::test]
     async fn panicking_handler_answers_500_with_detail() {
-        let app: Router = Router::new()
-            .route("/boom", get(|| async { panic!("disk on fire") as &'static str }))
-            .layer(panic_layer());
-        let res = app
-            .oneshot(axum::http::Request::get("/boom").body(axum::body::Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let app: Router =
+            Router::new().route("/boom", get(|| async { panic!("disk on fire") as &'static str })).layer(panic_layer());
+        let res =
+            app.oneshot(axum::http::Request::get("/boom").body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();

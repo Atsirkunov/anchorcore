@@ -7,12 +7,12 @@
 //! See `rust/BACKLOG.md:1` and `docs/rust-port.md:1`.
 //! Mirrors `backend/app/main.py:130` health shape + `backend/app/db.py:44` PRAGMAs.
 
-use anchorcore::{
-    auth, cli, db, embedder, health, jobs, license, mcp, routes, runtime, scheduler, secrets, security,
-    settings, startup, system, tray,
-};
 #[cfg(not(test))]
 use anchorcore::watcher;
+use anchorcore::{
+    auth, cli, db, embedder, health, jobs, license, mcp, routes, runtime, scheduler, secrets, security, settings,
+    startup, system, tray,
+};
 use clap::Parser;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -118,10 +118,7 @@ fn lan_bind_gate(host: &str, auth_enabled: bool, lan_no_auth: bool, in_container
     ))
 }
 
-fn format_panic_message(
-    payload: &(dyn std::any::Any + Send),
-    location: Option<&std::panic::Location>,
-) -> String {
+fn format_panic_message(payload: &(dyn std::any::Any + Send), location: Option<&std::panic::Location>) -> String {
     // Kept separate from install_panic_hook so unit tests can cover the
     // formatting without touching the process-global panic hook.
     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -131,9 +128,7 @@ fn format_panic_message(
     } else {
         "unknown panic payload".to_string()
     };
-    let loc = location
-        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-        .unwrap_or_else(|| "?".to_string());
+    let loc = location.map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "?".to_string());
     format!("PANIC at {}: {}", loc, msg)
 }
 
@@ -342,9 +337,7 @@ struct RotatingLogWriter {
 impl RotatingLogWriter {
     fn new(path: PathBuf) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAP);
-        let _ = std::thread::Builder::new()
-            .name("anchor-log-writer".into())
-            .spawn(move || log_writer_loop(path, rx));
+        let _ = std::thread::Builder::new().name("anchor-log-writer".into()).spawn(move || log_writer_loop(path, rx));
         Self { tx }
     }
 }
@@ -434,14 +427,8 @@ fn init_logging(data_dir: &std::path::Path) {
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
     let log_path = data_dir.join("anchorcore.log");
     let log_writer = RotatingLogWriter::new(log_path);
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .with_writer(move || log_writer.clone());
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(stdout_layer)
-        .with(file_layer)
-        .try_init();
+    let file_layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || log_writer.clone());
+    let _ = tracing_subscriber::registry().with(filter).with(stdout_layer).with(file_layer).try_init();
 }
 
 fn sweep_orphan_jobs(db_path: &std::path::Path) {
@@ -500,7 +487,9 @@ fn spawn_ollama_autolaunch(settings_svc: std::sync::Arc<settings::SettingsServic
         }
         // try to find ollama binary
         let Some(path) = system::find_ollama_binary() else {
-            tracing::info!("ollama not found in PATH or common locations, skipping auto-launch (install from https://ollama.com)");
+            tracing::info!(
+                "ollama not found in PATH or common locations, skipping auto-launch (install from https://ollama.com)"
+            );
             return;
         };
         tracing::info!("ollama not reachable at {}, trying to launch via {:?} serve", base, path);
@@ -534,7 +523,12 @@ fn maybe_open_browser(addr: &str) {
         let res = anchorcore::tray::open_url(&url_clone);
         match res {
             Ok(_) => tracing::info!("opened browser at {}", url_clone),
-            Err(e) => tracing::warn!("failed to open browser at {}: {} (try open http://{} manually)", url_clone, e, addr_clone),
+            Err(e) => tracing::warn!(
+                "failed to open browser at {}: {} (try open http://{} manually)",
+                url_clone,
+                e,
+                addr_clone
+            ),
         }
     });
 }
@@ -568,10 +562,7 @@ async fn wait_for_shutdown(notify: std::sync::Arc<tokio::sync::Notify>) {
             }
         }
         Err(e) => {
-            tracing::warn!(
-                "SIGTERM handler unavailable ({}), Ctrl+C + tray Quit only",
-                e
-            );
+            tracing::warn!("SIGTERM handler unavailable ({}), Ctrl+C + tray Quit only", e);
             wait_for_quit_or_ctrl_c(&notify).await;
         }
     }
@@ -587,10 +578,7 @@ fn mcp_mode_requested() -> bool {
             return true;
         }
     }
-    let stem = std::path::Path::new(&argv0)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let stem = std::path::Path::new(&argv0).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     stem == "anchorcore-mcp"
 }
 
@@ -633,7 +621,8 @@ fn run_with_tray(rt: tokio::runtime::Runtime, args: Args) {
     let server = std::thread::Builder::new()
         .name("server".to_string())
         .spawn(move || {
-            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(serve(args, Some(tx))))).is_ok();
+            let ok =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(serve(args, Some(tx))))).is_ok();
             std::process::exit(if ok { 0 } else { 101 });
         })
         .expect("failed to start server thread");

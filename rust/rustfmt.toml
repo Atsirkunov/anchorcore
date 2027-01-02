@@ -1,0 +1,6 @@
+# AnchorCore Rust formatting contract (R53.5 / R50.17).
+# Enforced in CI and scripts/ci_local.sh via `cargo fmt --check`.
+edition = "2021"
+max_width = 120
+use_small_heuristics = "Max"
+newline_style = "Unix"

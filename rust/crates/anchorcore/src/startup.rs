@@ -382,7 +382,9 @@ mod tests {
 
     #[test]
     fn agent_message_names_the_step_and_says_retry() {
-        let msg = agent_message(&json!({"status":"starting","step":2,"of":4,"detail":"Migration 29: rewriting the search index"}));
+        let msg = agent_message(
+            &json!({"status":"starting","step":2,"of":4,"detail":"Migration 29: rewriting the search index"}),
+        );
         assert!(msg.contains("upgrading its database (step 2 of 4"), "{msg}");
         assert!(msg.contains("try again shortly"), "{msg}");
         let failed = agent_message(&json!({"status":"failed","error":"disk I/O error"}));

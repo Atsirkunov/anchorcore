@@ -8,7 +8,7 @@ mod common;
 
 use common::TestServer;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::HashSet;
 
 const BODY_MARKER: &str = "VORTEXBODY-UNIQUE-STRING";
@@ -19,20 +19,12 @@ async fn seed_two_sources(srv: &TestServer) -> (Value, Value) {
     let a = srv
         .mk_folder_source(
             "rptsrc",
-            &[(
-                "alpha.md",
-                &format!("# {TITLE_A}\nQUASARFLUX {BODY_MARKER} SHAREDTOKEN.\n"),
-            )],
+            &[("alpha.md", &format!("# {TITLE_A}\nQUASARFLUX {BODY_MARKER} SHAREDTOKEN.\n"))],
             None,
         )
         .await;
-    let b = srv
-        .mk_folder_source(
-            "rptsrc2",
-            &[("beta.md", &format!("# {TITLE_B}\nVORTEXHELM SHAREDTOKEN.\n"))],
-            None,
-        )
-        .await;
+    let b =
+        srv.mk_folder_source("rptsrc2", &[("beta.md", &format!("# {TITLE_B}\nVORTEXHELM SHAREDTOKEN.\n"))], None).await;
     srv.sync_and_wait(a["id"].as_i64().unwrap(), "sync").await;
     srv.sync_and_wait(b["id"].as_i64().unwrap(), "sync").await;
     (a, b)
@@ -120,8 +112,7 @@ async fn report_after_search_redacted() {
         }
     }
     // Both items surface (shared token) under distinct stable pseudonyms.
-    let refs: HashSet<String> =
-        hits.iter().filter_map(|h| h["item_ref"].as_str().map(String::from)).collect();
+    let refs: HashSet<String> = hits.iter().filter_map(|h| h["item_ref"].as_str().map(String::from)).collect();
     assert_eq!(refs.len(), 2, "both items must surface: {refs:?}");
 
     // Sources are pseudonymized with counts only.
@@ -130,10 +121,7 @@ async fn report_after_search_redacted() {
     for s in sources {
         assert_eq!(
             keys(s),
-            ["source_ref", "kind", "label", "items", "error_count"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            ["source_ref", "kind", "label", "items", "error_count"].into_iter().map(String::from).collect(),
             "{s}"
         );
     }

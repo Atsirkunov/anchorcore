@@ -17,11 +17,21 @@ pub struct AnswerModel {
 
 /// Smallest first. Ollama default (q4) download sizes.
 pub const ANSWER_MODELS: &[AnswerModel] = &[
-    AnswerModel { model: "llama3.2:1b", label: "Llama 3.2 1B — fastest, basic answers", download_gb: 1.3, min_ram_gb: 0.0 },
+    AnswerModel {
+        model: "llama3.2:1b",
+        label: "Llama 3.2 1B — fastest, basic answers",
+        download_gb: 1.3,
+        min_ram_gb: 0.0,
+    },
     AnswerModel { model: "llama3.2:3b", label: "Llama 3.2 3B — small and quick", download_gb: 2.0, min_ram_gb: 8.0 },
     AnswerModel { model: "qwen2.5:7b", label: "Qwen 2.5 7B — good answers", download_gb: 4.7, min_ram_gb: 16.0 },
     AnswerModel { model: "qwen2.5:14b", label: "Qwen 2.5 14B — better answers", download_gb: 9.0, min_ram_gb: 32.0 },
-    AnswerModel { model: "qwen2.5:32b", label: "Qwen 2.5 32B — best answers, slower", download_gb: 20.0, min_ram_gb: 64.0 },
+    AnswerModel {
+        model: "qwen2.5:32b",
+        label: "Qwen 2.5 32B — best answers, slower",
+        download_gb: 20.0,
+        min_ram_gb: 64.0,
+    },
 ];
 
 /// Used when the RAM is unknown: the long-standing wizard default.
@@ -33,11 +43,7 @@ pub const FALLBACK_ANSWER_MODEL: &str = "llama3.2:3b";
 pub fn recommended_answer_model(total_bytes: Option<u64>) -> &'static str {
     let Some(bytes) = total_bytes else { return FALLBACK_ANSWER_MODEL };
     let gib = bytes as f64 / GIB + 0.5;
-    ANSWER_MODELS
-        .iter()
-        .rev()
-        .find(|m| m.min_ram_gb <= gib)
-        .map_or(ANSWER_MODELS[0].model, |m| m.model)
+    ANSWER_MODELS.iter().rev().find(|m| m.min_ram_gb <= gib).map_or(ANSWER_MODELS[0].model, |m| m.model)
 }
 
 /// `machine` block of `GET /system/onboarding`.
@@ -88,9 +94,8 @@ mod imp {
     pub fn total_memory_bytes() -> Option<u64> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
         let total = super::parse_meminfo_total(&meminfo)?;
-        let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let limit =
+            std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|s| s.trim().parse::<u64>().ok());
         Some(limit.map_or(total, |l| l.min(total)))
     }
 }

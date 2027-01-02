@@ -81,7 +81,9 @@ pub async fn delete_handler(State(state): State<AppState>, Path(id): Path<i64>) 
     .map_err(|e| detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     match result {
         Ok(true) => Ok(Json(json!({"deleted": id}))),
-        Ok(false) => Err(detail(StatusCode::NOT_FOUND, "Glossary entry not found (file entries go away by unmarking the file)")),
+        Ok(false) => {
+            Err(detail(StatusCode::NOT_FOUND, "Glossary entry not found (file entries go away by unmarking the file)"))
+        }
         Err(msg) => Err(detail(StatusCode::INTERNAL_SERVER_ERROR, msg)),
     }
 }
@@ -100,7 +102,14 @@ mod tests {
         let settings = Arc::new(crate::settings::SettingsService::new(store));
         settings.set_data_dir(dir.path());
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
-        AppState { data_dir, settings, jobs: crate::jobs::JobManager::new(), csrf_token: String::new(), embedder, license: crate::license::shared_personal() }
+        AppState {
+            data_dir,
+            settings,
+            jobs: crate::jobs::JobManager::new(),
+            csrf_token: String::new(),
+            embedder,
+            license: crate::license::shared_personal(),
+        }
     }
 
     #[tokio::test]

@@ -22,21 +22,29 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> 1/5 Version single-source check"
+echo "==> 1/6 Version single-source check"
 python3 "$ROOT/scripts/sync_version.py" --check
 python3 "$ROOT/rust/scripts/sync_version.py" --check
 
-echo "==> 2/5 Rust strict check (all targets)"
+echo "==> 2/6 Rust format, strict check, and hard clippy gate"
+(cd "$ROOT/rust" && cargo fmt --check)
 (cd "$ROOT/rust" && RUSTFLAGS="-D warnings" cargo check --all-targets)
+(cd "$ROOT/rust" && cargo clippy -p anchorcore -- \
+  -D clippy::correctness \
+  -D clippy::suspicious \
+  -D clippy::perf \
+  -D clippy::complexity \
+  -A clippy::too_many_arguments \
+  -A clippy::type_complexity)
 
 if [ "$QUICK" -eq 0 ]; then
-  echo "==> 3/5 Rust tests (unit + API contract + golden eval)"
+  echo "==> 3/6 Rust tests (unit + API contract + golden eval)"
   (cd "$ROOT/rust" && ANCHOR_SECRETS_NO_KEYRING=1 cargo test -p anchorcore)
 else
-  echo "==> 3/5 Rust tests (skipped: --quick)"
+  echo "==> 3/6 Rust tests (skipped: --quick)"
 fi
 
-echo "==> 4/5 Lizard complexity gate (baseline <= 5 warnings at CCN > 15)"
+echo "==> 4/6 Lizard complexity gate (baseline <= 5 warnings at CCN > 15)"
 if command -v lizard >/dev/null 2>&1; then
   LIZARD_OUT="$(lizard -l rust -w "$ROOT/rust/crates/anchorcore/src" -C 15 || true)"
   WARN_COUNT="$(printf '%s\n' "$LIZARD_OUT" | grep -c 'warning:' || true)"
@@ -50,8 +58,10 @@ else
   echo "note: lizard not installed (pip install lizard) — skipped"
 fi
 
-echo "==> 5/5 Frontend + Website checks"
+echo "==> 5/6 Frontend checks"
 (cd "$ROOT/frontend" && npm run lint && npm test && npm run build)
+
+echo "==> 6/6 Website checks"
 (cd "$ROOT/website" && npm run typecheck && npm run lint && npm run build)
 
 echo ""

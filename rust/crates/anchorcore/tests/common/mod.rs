@@ -15,23 +15,17 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, Response, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral addr")
-        .port()
+    TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port").local_addr().expect("ephemeral addr").port()
 }
 
 /// Proven record shape (minimal `Decision:` doc — yields one decision entity
 /// under the rules classifier). Keep fixtures unique per test via `topic`.
 pub fn decision_doc(title: &str, topic: &str, owner: &str) -> String {
-    format!(
-        "# Decision: {title}\n\n**Decision:** {topic}.\n\n**Status:** Approved. Owner: {owner}.\n"
-    )
+    format!("# Decision: {title}\n\n**Decision:** {topic}.\n\n**Status:** Approved. Owner: {owner}.\n")
 }
 
 pub fn action_doc(topic: &str, owner: &str) -> String {
@@ -89,7 +83,8 @@ impl TestServer {
         let child = if relocate {
             let bin_dir = work.path().join("app");
             std::fs::create_dir_all(&bin_dir).expect("app dir");
-            let bin = bin_dir.join(std::path::Path::new(env!("CARGO_BIN_EXE_anchorcore")).file_name().expect("bin name"));
+            let bin =
+                bin_dir.join(std::path::Path::new(env!("CARGO_BIN_EXE_anchorcore")).file_name().expect("bin name"));
             std::fs::copy(env!("CARGO_BIN_EXE_anchorcore"), &bin).expect("copy binary");
             let mut cmd = Self::command(&bin, port, dir.path(), extra_env);
             cmd.current_dir(&bin_dir);
@@ -102,19 +97,13 @@ impl TestServer {
             port,
             dir,
             work,
-            client: Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("reqwest client"),
+            client: Client::builder().timeout(Duration::from_secs(30)).build().expect("reqwest client"),
             csrf: String::new(),
             ui_token: String::new(),
         };
         srv.wait_healthy().await;
         let token = srv.get_json("/csrf").await;
-        srv.csrf = token["csrf_token"]
-            .as_str()
-            .expect("csrf_token in /csrf")
-            .to_string();
+        srv.csrf = token["csrf_token"].as_str().expect("csrf_token in /csrf").to_string();
         srv.ui_token = srv.fetch_ui_token().await;
         srv
     }
@@ -185,10 +174,7 @@ impl TestServer {
         self.child = Self::spawn(self.port, self.dir.path(), extra_env);
         self.wait_healthy().await;
         let token = self.get_json("/csrf").await;
-        self.csrf = token["csrf_token"]
-            .as_str()
-            .expect("csrf_token in /csrf")
-            .to_string();
+        self.csrf = token["csrf_token"].as_str().expect("csrf_token in /csrf").to_string();
         self.ui_token = self.fetch_ui_token().await;
     }
 
@@ -234,11 +220,7 @@ impl TestServer {
     }
 
     pub async fn get(&self, path: &str) -> Response {
-        self.client
-            .get(self.url(path))
-            .send()
-            .await
-            .expect("GET request")
+        self.client.get(self.url(path)).send().await.expect("GET request")
     }
 
     pub async fn get_json(&self, path: &str) -> Value {
@@ -319,10 +301,7 @@ impl TestServer {
     }
 
     async fn mutating(&self, req: reqwest::RequestBuilder) -> Response {
-        req.header("X-CSRF-Token", &self.csrf)
-            .send()
-            .await
-            .expect("mutating request")
+        req.header("X-CSRF-Token", &self.csrf).send().await.expect("mutating request")
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Response {
@@ -357,12 +336,7 @@ impl TestServer {
 
     /// Create a folder source over freshly written files. `label` sets the
     /// source label (`internal` default). Asserts 201.
-    pub async fn mk_folder_source(
-        &self,
-        name: &str,
-        files: &[(&str, &str)],
-        label: Option<&str>,
-    ) -> Value {
+    pub async fn mk_folder_source(&self, name: &str, files: &[(&str, &str)], label: Option<&str>) -> Value {
         let root = self.work.path().join(name);
         std::fs::create_dir_all(&root).expect("corpus dir");
         for (rel, content) in files {
@@ -383,14 +357,8 @@ impl TestServer {
 
     /// POST a sync/reclassify job and poll to a terminal state. Asserts 202.
     pub async fn sync_and_wait(&self, source_id: i64, kind: &str) -> Value {
-        let resp = self
-            .post_empty(&format!("/sources/{source_id}/{kind}"))
-            .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::ACCEPTED,
-            "POST /sources/{source_id}/{kind}"
-        );
+        let resp = self.post_empty(&format!("/sources/{source_id}/{kind}")).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED, "POST /sources/{source_id}/{kind}");
         let job: Value = resp.json().await.expect("job json");
         self.wait_job(job["id"].as_i64().expect("job id")).await
     }
@@ -404,11 +372,7 @@ impl TestServer {
             if job["status"] != "running" && job["status"] != "pending" {
                 return job;
             }
-            assert!(
-                Instant::now() < deadline,
-                "job {job_id} stuck in {:?}",
-                job["status"]
-            );
+            assert!(Instant::now() < deadline, "job {job_id} stuck in {:?}", job["status"]);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }

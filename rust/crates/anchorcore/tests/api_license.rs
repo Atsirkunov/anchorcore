@@ -11,7 +11,7 @@ use base64::Engine as _;
 use common::TestServer;
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const AUTH_SECRET: &str = "test-team-license-auth-secret-0123456789";
 
@@ -252,13 +252,7 @@ async fn team_unlicensed_boots_gates_and_activates_via_ui() {
     assert_eq!(audit_count, 1);
 
     // API immediately unlocked without restarting!
-    let sources = srv
-        .client
-        .get(srv.url("/sources"))
-        .bearer_auth(&admin_tok)
-        .send()
-        .await
-        .expect("get sources");
+    let sources = srv.client.get(srv.url("/sources")).bearer_auth(&admin_tok).send().await.expect("get sources");
     assert_eq!(sources.status(), StatusCode::OK);
 
     // Persisted `{data_dir}/license.json` survives server restart!
@@ -282,13 +276,8 @@ async fn team_unlicensed_boots_gates_and_activates_via_ui() {
     assert_eq!(lic_after["license_required"], false);
     assert_eq!(lic_after["license"]["status"], "ok");
     assert_eq!(lic_after["license"]["org"], "Acme Team");
-    let sources_after = srv
-        .client
-        .get(srv.url("/sources"))
-        .bearer_auth(&admin_tok)
-        .send()
-        .await
-        .expect("sources after restart");
+    let sources_after =
+        srv.client.get(srv.url("/sources")).bearer_auth(&admin_tok).send().await.expect("sources after restart");
     assert_eq!(sources_after.status(), StatusCode::OK);
 }
 

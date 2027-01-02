@@ -151,10 +151,21 @@ export function StatusSection({ onConfigure, focusJobs }: { onConfigure?: () => 
             {ollamaMsg && <div style={{ fontSize: 14, color: theme.textMuted, marginTop: 6 }}>{ollamaMsg}</div>}
           </div>
           <div style={styles.card}>
-            <div style={styles.cardTitle}>Answer model</div>
+            <div style={styles.cardTitle}>Answers</div>
             <div style={{ fontSize: 14 }}>
-              {status.answer.provider} · {status.answer.model}
-              {status.answer_ready === false && <div style={{ color: theme.amber }}>not working: answers show matching passages only</div>}
+              {status.llm_mode === "agent" ? (
+                <>agent mode · your AI agent writes answers</>
+              ) : (
+                <>
+                  {status.answer.provider === "ollama"
+                    ? "local Ollama"
+                    : status.answer.provider === "configured"
+                      ? `cloud (${status.answer.base_url})`
+                      : `cloud (${status.answer.base_url}, API key missing)`}{" "}
+                  · {status.answer.model}
+                  {status.answer_ready === false && <div style={{ color: theme.amber }}>not working: answers show matching passages only</div>}
+                </>
+              )}
             </div>
           </div>
           {status.pending_embeddings > 0 && (

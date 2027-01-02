@@ -287,6 +287,24 @@ export function SourceEditForm({
     branch: config.branch ?? "",
     base_url: config.base_url ?? "",
   });
+  const [editNotion, setEditNotion] = useState({
+    token: config.token ?? "",
+    root_ids: config.root_ids ?? "",
+  });
+  const [editConfluence, setEditConfluence] = useState({
+    base_url: config.base_url ?? "",
+    email: config.email ?? "",
+    token: config.token ?? "",
+    spaces: config.spaces ?? "",
+    cql: config.cql ?? "",
+  });
+  const [editSlack, setEditSlack] = useState({
+    export_path: config.export_path ?? "",
+    token: config.token ?? "",
+    channels: config.channels ?? "",
+    workspace_url: config.workspace_url ?? "",
+    include_private: config.include_private ?? "false",
+  });
   const [editRest, setEditRest] = useState<Record<string, string>>({ ...REST_DEFAULTS, ...config });
   const [error, setError] = useState<string | null>(null);
 
@@ -308,6 +326,12 @@ export function SourceEditForm({
         payload.config = stripPlaceholders({ ...editMiro }) as Record<string, string>;
       } else if (source.connector === "github") {
         payload.config = stripPlaceholders({ ...editGithub }) as Record<string, string>;
+      } else if (source.connector === "notion") {
+        payload.config = stripPlaceholders({ ...editNotion }) as Record<string, string>;
+      } else if (source.connector === "confluence") {
+        payload.config = stripPlaceholders({ ...editConfluence }) as Record<string, string>;
+      } else if (source.connector === "slack") {
+        payload.config = stripPlaceholders({ ...editSlack }) as Record<string, string>;
       } else if (source.connector === "rest") {
         payload.config = stripPlaceholders({ ...editRest }) as Record<string, string>;
       } else {
@@ -421,6 +445,48 @@ export function SourceEditForm({
           <input style={commonStyles.input} placeholder="Include: issues,prs,docs,discussions" value={editGithub.include} onChange={(e) => setEditGithub({ ...editGithub, include: e.target.value })} />
           <input style={commonStyles.input} placeholder="Docs paths (optional)" value={editGithub.docs_paths} onChange={(e) => setEditGithub({ ...editGithub, docs_paths: e.target.value })} />
           <input style={commonStyles.input} placeholder="GitHub Enterprise API URL (optional)" value={editGithub.base_url} onChange={(e) => setEditGithub({ ...editGithub, base_url: e.target.value })} />
+        </>
+      ) : source.connector === "notion" ? (
+        <>
+          <input
+            style={commonStyles.input}
+            type="password"
+            placeholder={editNotion.token === "***set***" ? "•••••••• (stored; type to replace)" : "Notion integration token"}
+            value={editNotion.token}
+            onChange={(e) => setEditNotion({ ...editNotion, token: e.target.value })}
+          />
+          <input style={commonStyles.input} placeholder="Root page / database IDs (optional)" value={editNotion.root_ids} onChange={(e) => setEditNotion({ ...editNotion, root_ids: e.target.value })} />
+        </>
+      ) : source.connector === "confluence" ? (
+        <>
+          <input style={commonStyles.input} placeholder="Confluence URL" value={editConfluence.base_url} onChange={(e) => setEditConfluence({ ...editConfluence, base_url: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Atlassian email (blank for Server/DC PAT)" value={editConfluence.email} onChange={(e) => setEditConfluence({ ...editConfluence, email: e.target.value })} />
+          <input
+            style={commonStyles.input}
+            type="password"
+            placeholder={editConfluence.token === "***set***" ? "•••••••• (stored; type to replace)" : "API token or PAT"}
+            value={editConfluence.token}
+            onChange={(e) => setEditConfluence({ ...editConfluence, token: e.target.value })}
+          />
+          <input style={commonStyles.input} placeholder="Space keys, e.g. ENG, OPS (optional)" value={editConfluence.spaces} onChange={(e) => setEditConfluence({ ...editConfluence, spaces: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Custom CQL filter (optional)" value={editConfluence.cql} onChange={(e) => setEditConfluence({ ...editConfluence, cql: e.target.value })} />
+        </>
+      ) : source.connector === "slack" ? (
+        <>
+          <input style={commonStyles.input} placeholder="Local Slack export .zip or folder path" value={editSlack.export_path} onChange={(e) => setEditSlack({ ...editSlack, export_path: e.target.value })} />
+          <input
+            style={commonStyles.input}
+            type="password"
+            placeholder={editSlack.token === "***set***" ? "•••••••• (stored; type to replace)" : "Slack Bot token (xoxb-…)"}
+            value={editSlack.token}
+            onChange={(e) => setEditSlack({ ...editSlack, token: e.target.value })}
+          />
+          <input style={commonStyles.input} placeholder="Channel names or IDs (optional)" value={editSlack.channels} onChange={(e) => setEditSlack({ ...editSlack, channels: e.target.value })} />
+          <input style={commonStyles.input} placeholder="Workspace URL (optional)" value={editSlack.workspace_url} onChange={(e) => setEditSlack({ ...editSlack, workspace_url: e.target.value })} />
+          <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+            <input type="checkbox" checked={editSlack.include_private === "true"} onChange={(e) => setEditSlack({ ...editSlack, include_private: e.target.checked ? "true" : "false" })} />
+            Include private channels / DMs
+          </label>
         </>
       ) : source.connector === "miro" ? (
         <>

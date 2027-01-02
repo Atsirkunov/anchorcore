@@ -3,15 +3,8 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const SECRET_SOURCE_FIELDS: &[&str] = &[
-    "token",
-    "api_key",
-    "password",
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "client_id",
-];
+pub const SECRET_SOURCE_FIELDS: &[&str] =
+    &["token", "api_key", "password", "client_secret", "access_token", "refresh_token", "client_id"];
 // `access_token` is the Drive connector's `token` alias (gdrive.rs), and
 // `refresh_token`/`client_id`/`client_secret` back R43.14 OAuth refresh: without
 // them here they would stay plaintext in the DB config and unmasked in
@@ -46,14 +39,9 @@ fn create_new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// R51.16: write `data` to a new `0o600` temp file in the target directory and
 /// rename it into place so the file is never world-readable or partially written.
 pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("secret path has no parent: {}", path.display()))?;
+    let parent = path.parent().ok_or_else(|| format!("secret path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| format!("create secret dir: {e}"))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "secret".to_string());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "secret".to_string());
     let tmp = path.with_file_name(format!(".{name}.tmp.{:08x}", rand::random::<u32>()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = create_new_private_file(&tmp)?;
@@ -75,10 +63,7 @@ pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), Strin
 /// R43.22: per-data-dir keyring service name so two data directories on the
 /// same machine never collide in the OS keychain.
 fn keyring_service_for(fallback_path: &Path) -> String {
-    let dir = fallback_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(fallback_path);
+    let dir = fallback_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(fallback_path);
     let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string_lossy().as_bytes());
@@ -95,12 +80,7 @@ impl SecretStore {
     fn with_keyring(fallback_path: PathBuf, use_keyring: bool) -> Self {
         let service = keyring_service_for(&fallback_path);
         let fernet = Self::load_fernet(&fallback_path);
-        Self {
-            fallback_path,
-            service,
-            use_keyring,
-            fernet,
-        }
+        Self { fallback_path, service, use_keyring, fernet }
     }
 
     /// Hermetic constructor for tests: never touches the OS keychain, so a
@@ -155,11 +135,7 @@ impl SecretStore {
         let mut hasher = Sha256::new();
         hasher.update(key.as_bytes());
         let digest = hex::encode(hasher.finalize());
-        let name = format!(
-            "{}.{}",
-            self.fallback_path.file_name().unwrap().to_string_lossy(),
-            &digest
-        );
+        let name = format!("{}.{}", self.fallback_path.file_name().unwrap().to_string_lossy(), digest);
         self.fallback_path.with_file_name(name)
     }
 

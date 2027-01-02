@@ -13,6 +13,7 @@ export const SETTINGS_SECTIONS = [
   "answers",
   "search",
   "sharing",
+  "team",
   "glossary",
   "backup",
   "updates",

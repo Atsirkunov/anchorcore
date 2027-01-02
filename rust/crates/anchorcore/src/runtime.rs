@@ -25,12 +25,7 @@ pub struct RuntimeInfo {
 impl RuntimeInfo {
     /// This process, listening on `host:port`.
     pub fn current(host: &str, port: u16) -> Self {
-        Self {
-            port,
-            host: host.to_string(),
-            pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-        }
+        Self { port, host: host.to_string(), pid: std::process::id(), version: env!("CARGO_PKG_VERSION").to_string() }
     }
 
     /// Loopback URL a local client should dial. Wildcard binds (`0.0.0.0`,

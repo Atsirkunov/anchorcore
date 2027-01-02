@@ -16,11 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::health::AppState;
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn claude_desktop_path() -> Option<PathBuf> {
@@ -32,7 +28,9 @@ fn claude_desktop_path() -> Option<PathBuf> {
     }
     let home = home_dir()?;
     if cfg!(target_os = "macos") {
-        return Some(home.join("Library").join("Application Support").join("Claude").join("claude_desktop_config.json"));
+        return Some(
+            home.join("Library").join("Application Support").join("Claude").join("claude_desktop_config.json"),
+        );
     }
     Some(home.join(".config").join("Claude").join("claude_desktop_config.json"))
 }
@@ -155,9 +153,9 @@ fn read_json(path: &Path) -> Result<Option<Value>, String> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| format!("{} is not valid JSON ({e}) — open it and add the snippet from the card manually", path.display()))
+    serde_json::from_str(&text).map(Some).map_err(|e| {
+        format!("{} is not valid JSON ({e}) — open it and add the snippet from the card manually", path.display())
+    })
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -199,14 +197,16 @@ fn set_mcp_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<Path
     let mut doc = read_json(path)?.unwrap_or_else(|| json!({}));
     let obj = doc.as_object_mut().ok_or_else(|| format!("{}: top level is not a JSON object", path.display()))?;
     let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
-    let servers = servers.as_object_mut().ok_or_else(|| format!("{}: mcpServers is not a JSON object", path.display()))?;
+    let servers =
+        servers.as_object_mut().ok_or_else(|| format!("{}: mcpServers is not a JSON object", path.display()))?;
     servers.insert("anchorcore".to_string(), server_entry(exe, args));
     write_json_with_backup(path, &doc)
 }
 
 fn remove_mcp_server(path: &Path) -> Result<bool, String> {
     let Some(mut doc) = read_json(path)? else { return Ok(false) };
-    let removed = doc.get_mut("mcpServers").and_then(|s| s.as_object_mut()).and_then(|s| s.remove("anchorcore")).is_some();
+    let removed =
+        doc.get_mut("mcpServers").and_then(|s| s.as_object_mut()).and_then(|s| s.remove("anchorcore")).is_some();
     if removed {
         write_json_with_backup(path, &doc)?;
     }
@@ -215,10 +215,7 @@ fn remove_mcp_server(path: &Path) -> Result<bool, String> {
 
 fn json_server_connected(path: &Path, exe: &str) -> bool {
     let Ok(Some(doc)) = read_json(path) else { return false };
-    doc.get("mcpServers")
-        .and_then(|s| s.get("anchorcore"))
-        .and_then(|v| v.get("command"))
-        .and_then(|c| c.as_str())
+    doc.get("mcpServers").and_then(|s| s.get("anchorcore")).and_then(|v| v.get("command")).and_then(|c| c.as_str())
         == Some(exe)
 }
 
@@ -244,10 +241,7 @@ fn remove_vscode_server(path: &Path) -> Result<bool, String> {
 
 fn vscode_server_connected(path: &Path, exe: &str) -> bool {
     let Ok(Some(doc)) = read_json(path) else { return false };
-    doc.get("servers")
-        .and_then(|s| s.get("anchorcore"))
-        .and_then(|v| v.get("command"))
-        .and_then(|c| c.as_str())
+    doc.get("servers").and_then(|s| s.get("anchorcore")).and_then(|v| v.get("command")).and_then(|c| c.as_str())
         == Some(exe)
 }
 
@@ -257,20 +251,16 @@ fn set_zed_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<Path
     let mut doc = read_json(path)?.unwrap_or_else(|| json!({}));
     let obj = doc.as_object_mut().ok_or_else(|| format!("{}: top level is not a JSON object", path.display()))?;
     let servers = obj.entry("context_servers").or_insert_with(|| json!({}));
-    let servers = servers
-        .as_object_mut()
-        .ok_or_else(|| format!("{}: context_servers is not a JSON object", path.display()))?;
+    let servers =
+        servers.as_object_mut().ok_or_else(|| format!("{}: context_servers is not a JSON object", path.display()))?;
     servers.insert("anchorcore".to_string(), json!({"command": {"path": exe, "args": args}}));
     write_json_with_backup(path, &doc)
 }
 
 fn remove_zed_server(path: &Path) -> Result<bool, String> {
     let Some(mut doc) = read_json(path)? else { return Ok(false) };
-    let removed = doc
-        .get_mut("context_servers")
-        .and_then(|s| s.as_object_mut())
-        .and_then(|s| s.remove("anchorcore"))
-        .is_some();
+    let removed =
+        doc.get_mut("context_servers").and_then(|s| s.as_object_mut()).and_then(|s| s.remove("anchorcore")).is_some();
     if removed {
         write_json_with_backup(path, &doc)?;
     }
@@ -293,7 +283,8 @@ fn set_opencode_server(path: &Path, exe: &str, args: &[String]) -> Result<Option
     let mcp = obj.entry("mcp").or_insert_with(|| json!({}));
     let mcp = mcp.as_object_mut().ok_or_else(|| format!("{}: mcp is not a JSON object", path.display()))?;
     let servers = mcp.entry("servers").or_insert_with(|| json!({}));
-    let servers = servers.as_object_mut().ok_or_else(|| format!("{}: mcp.servers is not a JSON object", path.display()))?;
+    let servers =
+        servers.as_object_mut().ok_or_else(|| format!("{}: mcp.servers is not a JSON object", path.display()))?;
     let command: Vec<&str> = std::iter::once(exe).chain(args.iter().map(String::as_str)).collect();
     servers.insert("anchorcore".to_string(), json!({"type": "local", "command": command}));
     write_json_with_backup(path, &doc)
@@ -327,7 +318,10 @@ fn opencode_server_connected(path: &Path, exe: &str) -> bool {
 
 fn jsonc_guard(path: &Path) -> Result<(), String> {
     if path.extension().and_then(|e| e.to_str()) == Some("jsonc") {
-        return Err(format!("{} has comments (JSONC) — open it and add/remove the snippet from the card manually", path.display()));
+        return Err(format!(
+            "{} has comments (JSONC) — open it and add/remove the snippet from the card manually",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -349,14 +343,21 @@ fn set_codex_server(path: &Path, exe: &str, args: &[String]) -> Result<Option<Pa
         String::new()
     };
     if existing.contains("[mcp_servers.anchorcore]") {
-        return Err(format!("{} already has [mcp_servers.anchorcore] — remove it first (`codex mcp remove anchorcore`)", path.display()));
+        return Err(format!(
+            "{} already has [mcp_servers.anchorcore] — remove it first (`codex mcp remove anchorcore`)",
+            path.display()
+        ));
     }
     let mut text = existing;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     let args: Vec<String> = args.iter().map(|a| format!("\"{}\"", toml_escape(a))).collect();
-    text.push_str(&format!("\n[mcp_servers.anchorcore]\ncommand = \"{}\"\nargs = [{}]\n", toml_escape(exe), args.join(", ")));
+    text.push_str(&format!(
+        "\n[mcp_servers.anchorcore]\ncommand = \"{}\"\nargs = [{}]\n",
+        toml_escape(exe),
+        args.join(", ")
+    ));
     write_text_with_backup(path, text)
 }
 
@@ -390,17 +391,8 @@ fn remove_codex_section(path: &Path) -> Result<bool, String> {
 
 // --- client plumbing ---
 
-const CLIENT_IDS: [&str; 9] = [
-    "claude-code",
-    "claude-desktop",
-    "cursor",
-    "antigravity",
-    "windsurf",
-    "vscode",
-    "zed",
-    "opencode",
-    "codex",
-];
+const CLIENT_IDS: [&str; 9] =
+    ["claude-code", "claude-desktop", "cursor", "antigravity", "windsurf", "vscode", "zed", "opencode", "codex"];
 
 fn client_spec(id: &str) -> Option<(&'static str, Option<&'static str>, Option<PathBuf>)> {
     match id {
@@ -465,7 +457,9 @@ fn file_result(path: &Path, backup: Option<PathBuf>) -> Value {
 
 fn connect_claude_code(exe: &str, args: &[String]) -> Result<Value, String> {
     if !cli_available("claude") {
-        return Err("`claude` CLI not found on PATH — install Claude Code, or copy the command line from the card".to_string());
+        return Err(
+            "`claude` CLI not found on PATH — install Claude Code, or copy the command line from the card".to_string()
+        );
     }
     run_cli("claude", &cli_add(&["mcp", "add", "-s", "user", "anchorcore", "--", exe], args))?;
     Ok(json!({"method": "cli"}))
@@ -639,11 +633,7 @@ pub async fn connect_handler(State(state): State<AppState>, Json(req): Json<Clie
 /// POST /system/mcp/disconnect — removes only the `anchorcore` entry.
 pub async fn disconnect_handler(Json(req): Json<ClientRequest>) -> Json<Value> {
     let client = req.client;
-    let result = tokio::task::spawn_blocking(move || {
-        disconnect_client(&client)
-    })
-    .await
-    .unwrap();
+    let result = tokio::task::spawn_blocking(move || disconnect_client(&client)).await.unwrap();
     Json(finish(result))
 }
 
@@ -754,7 +744,10 @@ mod tests {
         let dd = vec!["mcp".to_string(), "--data-dir".to_string(), "/d".to_string()];
         set_opencode_server(&path, "/exe/anchorcore", &dd).unwrap();
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(doc["mcp"]["servers"]["anchorcore"]["command"], json!(["/exe/anchorcore", "mcp", "--data-dir", "/d"]));
+        assert_eq!(
+            doc["mcp"]["servers"]["anchorcore"]["command"],
+            json!(["/exe/anchorcore", "mcp", "--data-dir", "/d"])
+        );
         set_opencode_server(&path, "/exe/anchorcore", &mcp()).unwrap();
         assert!(opencode_server_connected(&path, "/exe/anchorcore"));
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -825,7 +818,8 @@ mod tests {
     fn zed_context_servers_json_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = tmp_file(dir.path(), "settings.json");
-        std::fs::write(&path, r#"{"theme": "One Dark", "context_servers": {"other": {"command": {"path": "x"}}}}"#).unwrap();
+        std::fs::write(&path, r#"{"theme": "One Dark", "context_servers": {"other": {"command": {"path": "x"}}}}"#)
+            .unwrap();
         let dd = vec!["mcp".to_string(), "--data-dir".to_string(), "/d".to_string()];
         let backup = set_zed_server(&path, "/exe/anchorcore", &dd).unwrap();
         assert_eq!(backup, Some(backup_path(&path)));
@@ -839,7 +833,11 @@ mod tests {
         assert!(!zed_server_connected(&path, "/exe/anchorcore"));
         assert!(!remove_zed_server(&path).unwrap());
         // Also recognize flat `command: "/exe/anchorcore"` format in Zed settings.
-        std::fs::write(&path, r#"{"context_servers": {"anchorcore": {"command": "/exe/anchorcore", "args": ["mcp"]}}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"context_servers": {"anchorcore": {"command": "/exe/anchorcore", "args": ["mcp"]}}}"#,
+        )
+        .unwrap();
         assert!(zed_server_connected(&path, "/exe/anchorcore"));
     }
 

@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use common::{action_doc, decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const RUNBOOK: &str = "# Runbook\n\nIntro line about the billing cutover.\n\n## Rollback\n\nStep one: drain the settlement queue.\nStep two: revert the routing flag.\n";
 const SENSITIVE_WORD: &str = "moonvault";
@@ -90,7 +90,11 @@ async fn whole_file_read_gated_for_agents_open_for_ui_and_trust() {
 
     for item in [sens_item, open_item] {
         let (status, body) = status_and_body(&srv, &format!("/items/{item}")).await;
-        assert_eq!((status, body["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")), "item {item}: {body}");
+        assert_eq!(
+            (status, body["refusal"].as_str()),
+            (StatusCode::FORBIDDEN, Some("gated_provider")),
+            "item {item}: {body}"
+        );
         let (status, body) = status_and_body_ui(&srv, &format!("/items/{item}")).await;
         assert_eq!(status, StatusCode::OK, "UI reads everything: {body}");
         assert!(body["content"].as_str().unwrap_or_default().contains("drain the settlement queue"), "{body}");
@@ -211,9 +215,7 @@ async fn spanning_tag(srv: &TestServer, sens_sid: i64, open_sid: i64) -> Option<
 }
 
 fn item_source(srv: &TestServer, item_id: i64) -> Option<i64> {
-    srv.db()
-        .query_row("SELECT source_id FROM ingested_items WHERE id = ?1", [item_id], |r| r.get(0))
-        .ok()
+    srv.db().query_row("SELECT source_id FROM ingested_items WHERE id = ?1", [item_id], |r| r.get(0)).ok()
 }
 
 #[tokio::test]
@@ -231,10 +233,18 @@ async fn entity_reads_follow_the_caller_rule() {
 
     for path in [format!("/entities/{sens_eid}"), format!("/entities/{sens_eid}/context")] {
         let (status, body) = status_and_body(&srv, &path).await;
-        assert_eq!((status, body["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")), "{path}: {body}");
+        assert_eq!(
+            (status, body["refusal"].as_str()),
+            (StatusCode::FORBIDDEN, Some("gated_provider")),
+            "{path}: {body}"
+        );
     }
     let v = srv.get_ui_json(&format!("/entities/{sens_eid}")).await;
-    assert!(v["window_text"].as_str().is_some_and(|w| !w.is_empty()) || v["summary"].as_str().is_some_and(|s| !s.is_empty()), "{v}");
+    assert!(
+        v["window_text"].as_str().is_some_and(|w| !w.is_empty())
+            || v["summary"].as_str().is_some_and(|s| !s.is_empty()),
+        "{v}"
+    );
     let v = srv.get_ui_json(&format!("/entities/{sens_eid}/context")).await;
     assert!(v["full_text"].as_str().is_some_and(|t| t.contains(SENSITIVE_WORD)), "{v}");
 
@@ -254,7 +264,13 @@ async fn entity_reads_follow_the_caller_rule() {
     let trusted = TestServer::start_with_env(&[("ANCHOR_CLOUD_TRUST", "1")]).await;
     let _ = synced_pair(&trusted, "gate-entities-trusted").await;
     let all: Value = trusted.get_json("/entities").await;
-    let sens_eid = all.as_array().unwrap().iter().find(|e| e["summary"].as_str().unwrap_or_default().contains(SENSITIVE_WORD)).and_then(|e| e["id"].as_i64()).unwrap();
+    let sens_eid = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["summary"].as_str().unwrap_or_default().contains(SENSITIVE_WORD))
+        .and_then(|e| e["id"].as_i64())
+        .unwrap();
     let (status, _) = status_and_body(&trusted, &format!("/entities/{sens_eid}")).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = status_and_body(&trusted, &format!("/entities/{sens_eid}/context")).await;
@@ -281,8 +297,11 @@ async fn related_list_drops_sensitive_rows_for_agents() {
             |r| r.get(0),
         )
         .expect("open entity");
-    db.execute("INSERT INTO relationships (from_entity_id, to_entity_id) VALUES (?1, ?2)", rusqlite::params![open_eid, sens_eid])
-        .expect("relationship");
+    db.execute(
+        "INSERT INTO relationships (from_entity_id, to_entity_id) VALUES (?1, ?2)",
+        rusqlite::params![open_eid, sens_eid],
+    )
+    .expect("relationship");
     drop(db);
 
     let agent: Value = srv.get_json(&format!("/entities/{open_eid}/related")).await;
@@ -346,10 +365,7 @@ async fn ask_search_records_media_follow_the_caller_rule() {
     std::fs::write(img_dir.join("i.png"), png).expect("png");
     let job = srv.sync_and_wait(source["id"].as_i64().unwrap(), "sync").await;
     assert_eq!(job["status"], "done", "{job}");
-    let uid: String = srv
-        .db()
-        .query_row("SELECT uid FROM assets LIMIT 1", [], |r| r.get(0))
-        .expect("asset uid");
+    let uid: String = srv.db().query_row("SELECT uid FROM assets LIMIT 1", [], |r| r.get(0)).expect("asset uid");
     let (status, body) = status_and_body(&srv, &format!("/media/{uid}")).await;
     assert_eq!((status, body["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")), "{body}");
     let resp = srv.get_ui(&format!("/media/{uid}")).await;
@@ -363,19 +379,27 @@ async fn public_scopes_drop_effective_sensitive_whatever_the_provider_or_caller(
     let srv = TestServer::start_with_env(&[("ANCHOR_CLOUD_TRUST", "1")]).await;
     let marked_doc = decision_doc("Public launch", &format!("The {SENSITIVE_WORD} launch is public news"), "Pam");
     let plain_doc = decision_doc("Office move", "We move offices in June", "Omar");
-    let source = srv.mk_folder_source("pub-scope", &[("launch.md", &marked_doc), ("move.md", &plain_doc)], Some("public")).await;
+    let source =
+        srv.mk_folder_source("pub-scope", &[("launch.md", &marked_doc), ("move.md", &plain_doc)], Some("public")).await;
     let sid = source["id"].as_i64().unwrap();
     let job = srv.sync_and_wait(sid, "sync").await;
     assert_eq!(job["status"], "done", "{job}");
     let marked: i64 = srv
         .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'launch.md'", [sid], |r| r.get(0))
+        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'launch.md'", [sid], |r| {
+            r.get(0)
+        })
         .unwrap();
     let plain: i64 = srv
         .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'move.md'", [sid], |r| r.get(0))
+        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'move.md'", [sid], |r| {
+            r.get(0)
+        })
         .unwrap();
-    assert_eq!(srv.patch(&format!("/items/{marked}"), &json!({"sensitive_override": true})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.patch(&format!("/items/{marked}"), &json!({"sensitive_override": true})).await.status(),
+        StatusCode::OK
+    );
 
     // Ask + search public scopes: the marked doc never surfaces.
     let resp = srv.post("/qa/public", &json!({"question": SENSITIVE_WORD})).await;
@@ -385,7 +409,10 @@ async fn public_scopes_drop_effective_sensitive_whatever_the_provider_or_caller(
     let resp = srv.post("/qa/search", &json!({"query": SENSITIVE_WORD, "public_only": true})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.expect("public search");
-    assert!(body["hits"].as_array().unwrap().iter().all(|h| h["path"].as_str().unwrap_or_default() != "launch.md"), "{body}");
+    assert!(
+        body["hits"].as_array().unwrap().iter().all(|h| h["path"].as_str().unwrap_or_default() != "launch.md"),
+        "{body}"
+    );
     // The unmarked public doc still flows (control).
     let resp = srv.post("/qa/search", &json!({"query": "offices", "public_only": true})).await;
     let body: Value = resp.json().await.expect("control search");
@@ -426,7 +453,8 @@ async fn public_scopes_drop_effective_sensitive_whatever_the_provider_or_caller(
 }
 
 fn cited(citation: &Value, path: &str) -> bool {
-    citation["source_ref"].as_str().is_some_and(|r| r.contains(path)) || citation["path"].as_str().is_some_and(|p| p.contains(path))
+    citation["source_ref"].as_str().is_some_and(|r| r.contains(path))
+        || citation["path"].as_str().is_some_and(|p| p.contains(path))
 }
 
 /// One `tools/call` over stdio against `anchorcore mcp` pointed at `srv`.
@@ -501,7 +529,8 @@ async fn sections_media_glossary_and_entity_subroutes_follow_the_caller_rule() {
         0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
         0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
-    let img_src = srv.mk_folder_source("gate-media-list", &[("doc.md", "![secret](img/a.png)\n")], Some("sensitive")).await;
+    let img_src =
+        srv.mk_folder_source("gate-media-list", &[("doc.md", "![secret](img/a.png)\n")], Some("sensitive")).await;
     let img_dir = srv.work.path().join("gate-media-list").join("img");
     std::fs::create_dir_all(&img_dir).unwrap();
     std::fs::write(img_dir.join("a.png"), png).unwrap();
@@ -511,8 +540,14 @@ async fn sections_media_glossary_and_entity_subroutes_follow_the_caller_rule() {
     let ui_media = srv.get_ui_json("/media?attribution=all").await;
     assert!(ui_media["total"].as_i64().unwrap_or(0) >= 1, "UI sees Sensitive media: {ui_media}");
     let uid = ui_media["items"][0]["asset_id"].as_str().unwrap().to_string();
-    assert_eq!(srv.patch(&format!("/media/{uid}"), &json!({"caption": "agent edit"})).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(srv.patch_ui(&format!("/media/{uid}"), &json!({"caption": "human edit"})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.patch(&format!("/media/{uid}"), &json!({"caption": "agent edit"})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.patch_ui(&format!("/media/{uid}"), &json!({"caption": "human edit"})).await.status(),
+        StatusCode::OK
+    );
 
     // 3. GET /glossary: drops entries from Sensitive-marked files for agents.
     let gloss_src = srv
@@ -521,11 +556,19 @@ async fn sections_media_glossary_and_entity_subroutes_follow_the_caller_rule() {
     assert_eq!(srv.sync_and_wait(gloss_src["id"].as_i64().unwrap(), "sync").await["status"], "done");
     let gloss_iid: i64 = srv
         .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [gloss_src["id"].as_i64().unwrap()], |r| r.get(0))
+        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [gloss_src["id"].as_i64().unwrap()], |r| {
+            r.get(0)
+        })
         .unwrap();
-    assert_eq!(srv.patch_ui(&format!("/items/{gloss_iid}"), &json!({"is_glossary": true})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.patch_ui(&format!("/items/{gloss_iid}"), &json!({"is_glossary": true})).await.status(),
+        StatusCode::OK
+    );
     let agent_gloss = srv.get_json("/glossary").await;
-    assert!(agent_gloss.as_array().unwrap().iter().all(|e| e["term"] != "mvk"), "agent must not see Sensitive glossary: {agent_gloss}");
+    assert!(
+        agent_gloss.as_array().unwrap().iter().all(|e| e["term"] != "mvk"),
+        "agent must not see Sensitive glossary: {agent_gloss}"
+    );
     let ui_gloss = srv.get_ui_json("/glossary").await;
     assert!(ui_gloss.as_array().unwrap().iter().any(|e| e["term"] == "mvk"), "UI sees Sensitive glossary: {ui_gloss}");
 
@@ -546,14 +589,25 @@ async fn sections_media_glossary_and_entity_subroutes_follow_the_caller_rule() {
         )
         .unwrap();
     drop(db);
-    assert_eq!(srv.post(&format!("/entities/{open_eid}/conflicts"), &json!({"other_entity_id": sens_eid, "note": "secret clash"})).await.status(), StatusCode::CREATED);
+    assert_eq!(
+        srv.post(
+            &format!("/entities/{open_eid}/conflicts"),
+            &json!({"other_entity_id": sens_eid, "note": "secret clash"})
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
     let (s, b) = status_and_body(&srv, &format!("/entities/{sens_eid}/disputes")).await;
     assert_eq!((s, b["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")));
     assert_eq!(srv.get_ui(&format!("/entities/{sens_eid}/disputes")).await.status(), StatusCode::OK);
     let (s, b) = status_and_body(&srv, &format!("/entities/{sens_eid}/conflicts")).await;
     assert_eq!((s, b["refusal"].as_str()), (StatusCode::FORBIDDEN, Some("gated_provider")));
     let open_conf_agent = srv.get_json(&format!("/entities/{open_eid}/conflicts")).await;
-    assert!(open_conf_agent.as_array().unwrap().is_empty(), "Sensitive conflict counterpart drops for agents: {open_conf_agent}");
+    assert!(
+        open_conf_agent.as_array().unwrap().is_empty(),
+        "Sensitive conflict counterpart drops for agents: {open_conf_agent}"
+    );
     let open_conf_ui = srv.get_ui_json(&format!("/entities/{open_eid}/conflicts")).await;
     assert_eq!(open_conf_ui.as_array().unwrap().len(), 1, "UI sees conflict counterpart: {open_conf_ui}");
 }
@@ -569,9 +623,18 @@ async fn write_responses_honor_gate_and_restrict_verified_and_sensitive_clear() 
     let body: Value = resp.json().await.unwrap();
     assert!(body.get("text").is_none() && body.get("content").is_none(), "gated item PATCH must omit bytes: {body}");
 
-    assert_eq!(srv.patch(&format!("/items/{open_item}"), &json!({"sensitive_override": true})).await.status(), StatusCode::OK);
-    assert_eq!(srv.patch(&format!("/items/{open_item}"), &json!({"sensitive_override": Value::Null})).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(srv.patch_ui(&format!("/items/{open_item}"), &json!({"sensitive_override": Value::Null})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.patch(&format!("/items/{open_item}"), &json!({"sensitive_override": true})).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        srv.patch(&format!("/items/{open_item}"), &json!({"sensitive_override": Value::Null})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.patch_ui(&format!("/items/{open_item}"), &json!({"sensitive_override": Value::Null})).await.status(),
+        StatusCode::OK
+    );
 
     // R50.9 + R50.13: entity PATCH / dispute redacts bytes for agents, validates enums, restricts verified to UI.
     let all = srv.get_ui_json("/entities").await;
@@ -582,14 +645,33 @@ async fn write_responses_honor_gate_and_restrict_verified_and_sensitive_clear() 
         .find(|e| e["summary"].as_str().unwrap_or_default().contains(SENSITIVE_WORD))
         .and_then(|e| e["id"].as_i64())
         .unwrap();
-    assert_eq!(srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"kind": "bogus"})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"status": "bogus"})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(srv.patch(&format!("/entities/{sens_eid}"), &json!({"status": "verified"})).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"status": "verified"})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"kind": "bogus"})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"status": "bogus"})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        srv.patch(&format!("/entities/{sens_eid}"), &json!({"status": "verified"})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.patch_ui(&format!("/entities/{sens_eid}"), &json!({"status": "verified"})).await.status(),
+        StatusCode::OK
+    );
 
     let agent_patch: Value = srv.patch(&format!("/entities/{sens_eid}"), &json!({})).await.json().await.unwrap();
-    assert!(agent_patch.get("summary").is_none() && agent_patch.get("window_text").is_none(), "gated entity PATCH must omit bytes: {agent_patch}");
-    let agent_disp: Value = srv.post(&format!("/entities/{sens_eid}/dispute"), &json!({"reason": "check"})).await.json().await.unwrap();
+    assert!(
+        agent_patch.get("summary").is_none() && agent_patch.get("window_text").is_none(),
+        "gated entity PATCH must omit bytes: {agent_patch}"
+    );
+    let agent_disp: Value =
+        srv.post(&format!("/entities/{sens_eid}/dispute"), &json!({"reason": "check"})).await.json().await.unwrap();
     assert_eq!(agent_disp["status"], "disputed");
-    assert!(agent_disp.get("summary").is_none() && agent_disp.get("window_text").is_none(), "gated dispute must omit bytes: {agent_disp}");
+    assert!(
+        agent_disp.get("summary").is_none() && agent_disp.get("window_text").is_none(),
+        "gated dispute must omit bytes: {agent_disp}"
+    );
 }

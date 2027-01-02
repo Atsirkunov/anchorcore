@@ -33,16 +33,11 @@ async fn base_url_mutation_without_fresh_secret_is_blocked() {
         .expect("source");
     let sid = created["id"].as_i64().unwrap();
 
-    let omit = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"base_url": "https://evil.example"}}))
-        .await;
+    let omit = srv.put(&format!("/sources/{sid}"), &json!({"config": {"base_url": "https://evil.example"}})).await;
     assert_eq!(omit.status(), StatusCode::UNPROCESSABLE_ENTITY, "omitted secret with new base_url must 422");
 
     let mask = srv
-        .put(
-            &format!("/sources/{sid}"),
-            &json!({"config": {"base_url": "https://evil.example", "token": "***set***"}}),
-        )
+        .put(&format!("/sources/{sid}"), &json!({"config": {"base_url": "https://evil.example", "token": "***set***"}}))
         .await;
     assert_eq!(mask.status(), StatusCode::UNPROCESSABLE_ENTITY, "placeholder secret with new base_url must 422");
 
@@ -57,24 +52,16 @@ async fn base_url_mutation_without_fresh_secret_is_blocked() {
 
     // 2. Settings answer_base_url mutation: placeholder -> 422, omitted -> clears stored key.
     let set = srv
-        .put(
-            "/settings",
-            &json!({"answer_base_url": "https://api.openai.com/v1", "answer_api_key": "sk-real"}),
-        )
+        .put("/settings", &json!({"answer_base_url": "https://api.openai.com/v1", "answer_api_key": "sk-real"}))
         .await;
     assert_eq!(set.status(), StatusCode::OK);
 
     let mask_settings = srv
-        .put(
-            "/settings",
-            &json!({"answer_base_url": "https://evil.example/v1", "answer_api_key": "***set***"}),
-        )
+        .put("/settings", &json!({"answer_base_url": "https://evil.example/v1", "answer_api_key": "***set***"}))
         .await;
     assert_eq!(mask_settings.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let omit_settings = srv
-        .put("/settings", &json!({"answer_base_url": "https://evil.example/v1"}))
-        .await;
+    let omit_settings = srv.put("/settings", &json!({"answer_base_url": "https://evil.example/v1"})).await;
     assert_eq!(omit_settings.status(), StatusCode::OK);
     let snap: Value = omit_settings.json().await.expect("settings snapshot");
     assert_eq!(snap["answer_api_key"], "", "stored key must be cleared when base_url changes without fresh key");
@@ -98,16 +85,10 @@ async fn metadata_egress_is_refused_on_rest_preview_and_test_connection() {
     assert!(body["detail"].as_str().unwrap_or_default().contains("egress blocked"), "{body}");
 
     // Point ollama_base_url at metadata IP and run test-connection.
-    let set = srv
-        .put("/settings", &json!({"ollama_base_url": "http://169.254.169.254"}))
-        .await;
+    let set = srv.put("/settings", &json!({"ollama_base_url": "http://169.254.169.254"})).await;
     assert_eq!(set.status(), StatusCode::OK);
-    let probe: Value = srv
-        .post("/settings/test-connection", &json!({"provider": "ollama"}))
-        .await
-        .json()
-        .await
-        .expect("probe");
+    let probe: Value =
+        srv.post("/settings/test-connection", &json!({"provider": "ollama"})).await.json().await.expect("probe");
     assert_eq!(probe["ok"], false, "{probe}");
     assert!(probe["message"].as_str().unwrap_or_default().contains("egress blocked"), "{probe}");
 }
@@ -125,27 +106,17 @@ async fn folder_root_policy_blocks_data_and_outside_paths() {
     assert_eq!(fs_ok.status(), StatusCode::OK);
 
     // POST /sources refuses /data, allows the configured root.
-    let src_denied = srv
-        .post(
-            "/sources",
-            &json!({"connector": "folder", "name": "bad", "config": {"path": "/data"}}),
-        )
-        .await;
+    let src_denied =
+        srv.post("/sources", &json!({"connector": "folder", "name": "bad", "config": {"path": "/data"}})).await;
     assert_eq!(src_denied.status(), StatusCode::FORBIDDEN);
 
-    let src_ok = srv
-        .post(
-            "/sources",
-            &json!({"connector": "folder", "name": "good", "config": {"path": allowed_str}}),
-        )
-        .await;
+    let src_ok =
+        srv.post("/sources", &json!({"connector": "folder", "name": "good", "config": {"path": allowed_str}})).await;
     assert_eq!(src_ok.status(), StatusCode::CREATED);
     let sid = src_ok.json::<Value>().await.expect("src")["id"].as_i64().unwrap();
 
     // PUT /sources/:id also refuses moving a folder source to /data.
-    let upd_denied = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"path": "/data"}}))
-        .await;
+    let upd_denied = srv.put(&format!("/sources/{sid}"), &json!({"config": {"path": "/data"}})).await;
     assert_eq!(upd_denied.status(), StatusCode::FORBIDDEN);
 }
 
@@ -202,18 +173,14 @@ async fn r52_github_source_secrets_and_poll_settings_contract() {
     assert_eq!(entry["config"]["poll_minutes"], "10");
 
     // Invalid per-source poll_minutes -> 422.
-    let bad_poll = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"poll_minutes": "-5"}}))
-        .await;
+    let bad_poll = srv.put(&format!("/sources/{sid}"), &json!({"config": {"poll_minutes": "-5"}})).await;
     assert_eq!(bad_poll.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // Connector-level polling settings in PUT /settings validate and persist.
     let bad_setting = srv.put("/settings", &json!({"github_poll_minutes": "99999"})).await;
     assert_eq!(bad_setting.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let ok_setting = srv
-        .put("/settings", &json!({"github_poll_minutes": "0", "linear_poll_minutes": "20"}))
-        .await;
+    let ok_setting = srv.put("/settings", &json!({"github_poll_minutes": "0", "linear_poll_minutes": "20"})).await;
     assert_eq!(ok_setting.status(), StatusCode::OK);
     let snap: Value = ok_setting.json().await.expect("settings");
     assert_eq!(snap["github_poll_minutes"], "0");

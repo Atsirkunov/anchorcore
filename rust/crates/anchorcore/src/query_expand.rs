@@ -103,7 +103,9 @@ async fn call_model(settings: &SettingsService, acronyms: &[String], timeout: Du
 /// pairs that normalize (same caps as stored vocabulary).
 fn parse_expansions(raw: &str, acronyms: &[String]) -> Vec<String> {
     let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) else { return Vec::new() };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw.get(start..=end).unwrap_or("")) else {
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(raw.get(start..=end).unwrap_or(""))
+    else {
         return Vec::new();
     };
     let wanted: HashSet<String> = acronyms.iter().map(|a| a.to_lowercase()).collect();

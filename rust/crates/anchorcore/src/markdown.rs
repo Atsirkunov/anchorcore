@@ -101,11 +101,8 @@ pub fn strip_md_links(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let bang = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
-        let link = if bang || bytes[i] == b'[' {
-            parse_link_target(text, bytes, if bang { i + 1 } else { i })
-        } else {
-            None
-        };
+        let link =
+            if bang || bytes[i] == b'[' { parse_link_target(text, bytes, if bang { i + 1 } else { i }) } else { None };
         if let Some((end, label)) = link {
             out.push_str(label);
             i = end;
@@ -194,11 +191,7 @@ fn chars_len(s: &str) -> usize {
 // --- Block pass ---
 
 fn split_blocks(text: &str) -> Vec<Block> {
-    let normalized = text
-        .strip_prefix('\u{FEFF}')
-        .unwrap_or(text)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let normalized = text.strip_prefix('\u{FEFF}').unwrap_or(text).replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -265,7 +258,14 @@ fn scan_block(lines: &[&str], i: usize) -> (BlockKind, i32, usize) {
     (BlockKind::Paragraph, 0, consume_paragraph(lines, i))
 }
 
-fn make_block(kind: BlockKind, lines: &[&str], start: usize, end: usize, level: i32, fence: Option<(char, usize)>) -> Block {
+fn make_block(
+    kind: BlockKind,
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    level: i32,
+    fence: Option<(char, usize)>,
+) -> Block {
     Block {
         kind,
         level,
@@ -508,9 +508,7 @@ fn is_paragraph_break(line: &str) -> bool {
 /// "Top" skips front matter and headings (`# Title` + anchor list is the
 /// usual shape); the first real content block decides.
 fn strip_toc(mut blocks: Vec<Block>) -> Vec<Block> {
-    let first = blocks
-        .iter()
-        .position(|b| b.kind != BlockKind::FrontMatter && b.kind != BlockKind::Heading);
+    let first = blocks.iter().position(|b| b.kind != BlockKind::FrontMatter && b.kind != BlockKind::Heading);
     if let Some(idx) = first {
         if blocks[idx].kind == BlockKind::List && is_anchor_list(&blocks[idx]) {
             blocks.remove(idx);
@@ -591,7 +589,12 @@ fn build_sections(blocks: &[Block], filename: &str, total_lines: i64) -> Vec<MdS
 /// Front-matter `title`, else the first H1 (which then doesn't open a
 /// duplicate section), else the filename stem. Returns the title + the
 /// donated H1 block index, if any.
-fn root_title(fm_title: &Option<String>, blocks: &[Block], h1_idx: Option<usize>, filename: &str) -> (String, Option<usize>) {
+fn root_title(
+    fm_title: &Option<String>,
+    blocks: &[Block],
+    h1_idx: Option<usize>,
+    filename: &str,
+) -> (String, Option<usize>) {
     if let Some(t) = fm_title {
         // Same title in front matter and H1 (`title: ADR 005` + `# ADR 005`)
         // still donates — no `ADR 005 > ADR 005` duplicate section.
@@ -614,14 +617,23 @@ fn file_stem(filename: &str) -> String {
         _ => base,
     };
     let stem = stem.trim();
-    if stem.is_empty() { "Untitled document".to_string() } else { stem.to_string() }
+    if stem.is_empty() {
+        "Untitled document".to_string()
+    } else {
+        stem.to_string()
+    }
 }
 
 /// Structured doc metadata for the root node: ADR status/date plus the ADR
 /// number from the filename or title (`ADR-005`, `adr_5`, `0005-…` when the
 /// name mentions ADR). Powers "ADR 5" / "accepted ADRs" queries via the
 /// `/sections` response + the indexed front-matter chunk.
-fn root_meta(fm: &std::collections::HashMap<String, String>, filename: &str, blocks: &[Block], h1_idx: Option<usize>) -> String {
+fn root_meta(
+    fm: &std::collections::HashMap<String, String>,
+    filename: &str,
+    blocks: &[Block],
+    h1_idx: Option<usize>,
+) -> String {
     let mut map = serde_json::Map::new();
     for key in ["status", "date"] {
         if let Some(v) = fm.get(key) {
@@ -762,7 +774,14 @@ fn materialize_md(sections: &[MdSection]) -> (Vec<SectionMeta>, Vec<ChunkMeta>) 
 fn pack_section(sec: &MdSection) -> Vec<(String, i64, i64)> {
     let mut ordered: Vec<Block> = Vec::with_capacity(sec.blocks.len() + 1);
     if let Some((heading, line)) = &sec.heading {
-        ordered.push(Block { kind: BlockKind::Paragraph, level: 0, text: heading.clone(), line_start: *line, line_end: *line, fence: None });
+        ordered.push(Block {
+            kind: BlockKind::Paragraph,
+            level: 0,
+            text: heading.clone(),
+            line_start: *line,
+            line_end: *line,
+            fence: None,
+        });
     }
     ordered.extend(sec.blocks.iter().cloned());
     pack_blocks(&ordered)
@@ -930,11 +949,7 @@ fn split_words(text: &str, cap: usize) -> Vec<String> {
 }
 
 fn char_chunks(word: &str, cap: usize) -> Vec<String> {
-    word.chars()
-        .collect::<Vec<_>>()
-        .chunks(cap.max(1))
-        .map(|c| c.iter().collect())
-        .collect()
+    word.chars().collect::<Vec<_>>().chunks(cap.max(1)).map(|c| c.iter().collect()).collect()
 }
 
 /// R43.4: line-based oversize split with verbatim whitespace — whole lines
@@ -1007,11 +1022,9 @@ fn split_list(text: &str) -> Vec<String> {
     for line in text.lines() {
         if is_list_item(line) || items.is_empty() {
             items.push(line.to_string());
-        } else {
-            items.last_mut().map(|last| {
-                last.push('\n');
-                last.push_str(line);
-            });
+        } else if let Some(last) = items.last_mut() {
+            last.push('\n');
+            last.push_str(line);
         }
     }
     let mut units: Vec<String> = Vec::new();
@@ -1237,7 +1250,11 @@ mod tests {
         // Every table piece repeats the header (a heading-only first chunk
         // carries no rows and is exempt).
         for chunk in chunks.iter().filter(|c| c.content.contains("| row")) {
-            assert!(chunk.content.contains("| a | b |"), "missing header in: {}", &chunk.content[..80.min(chunk.content.len())]);
+            assert!(
+                chunk.content.contains("| a | b |"),
+                "missing header in: {}",
+                &chunk.content[..80.min(chunk.content.len())]
+            );
             assert!(chunk.content.contains("| --- | --- |"));
         }
         assert!(chunks.iter().any(|c| c.content.contains("| row")));
@@ -1252,7 +1269,11 @@ mod tests {
         let (_, chunks) = chunk_markdown(&big, "d.md");
         assert!(chunks.len() > 1);
         for chunk in chunks.iter().filter(|c| c.content.contains("x = 1")) {
-            assert!(chunk.content.starts_with("# Doc\n\n```python") || chunk.content.starts_with("```python"), "{}", &chunk.content[..60.min(chunk.content.len())]);
+            assert!(
+                chunk.content.starts_with("# Doc\n\n```python") || chunk.content.starts_with("```python"),
+                "{}",
+                &chunk.content[..60.min(chunk.content.len())]
+            );
             assert!(chunk.content.trim_end().ends_with("```"));
             assert!(chars_len(&chunk.content) <= MD_CAP + chars_len("# Doc\n\n"));
         }
@@ -1262,18 +1283,12 @@ mod tests {
     fn split_long_line_preserves_bytes() {
         // R43.4: greedy break after the last whitespace in cap; every byte
         // lands in exactly one piece (whitespace included, never collapsed).
-        assert_eq!(
-            split_long_line("aaa bbb ccc ddd eee fff", 10),
-            vec!["aaa bbb ", "ccc ddd ", "eee fff"]
-        );
+        assert_eq!(split_long_line("aaa bbb ccc ddd eee fff", 10), vec!["aaa bbb ", "ccc ddd ", "eee fff"]);
         let indented = "        deep = call(arg1, arg2)";
         let pieces = split_long_line(indented, 16);
         assert_eq!(pieces, vec!["        deep = ", "call(arg1, arg2)"]);
         assert_eq!(pieces.concat(), indented);
-        assert_eq!(
-            split_long_line("abcdefghij1234567890", 10),
-            vec!["abcdefghij", "1234567890"]
-        );
+        assert_eq!(split_long_line("abcdefghij1234567890", 10), vec!["abcdefghij", "1234567890"]);
     }
 
     #[test]
@@ -1308,9 +1323,7 @@ mod tests {
         );
         let (_, chunks) = chunk_markdown(&md, "d.md");
         assert!(chunks.len() > 1);
-        assert!(chunks
-            .iter()
-            .any(|c| c.content.contains("final_result = combine(all_values)")));
+        assert!(chunks.iter().any(|c| c.content.contains("final_result = combine(all_values)")));
     }
 
     #[test]

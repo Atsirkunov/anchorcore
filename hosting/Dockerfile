@@ -19,28 +19,39 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-# ---------- 2) Rust release binary (same build as the release zips) ----------
-FROM rust:1-slim-bookworm AS builder
+# ---------- 2) Rust toolchain + cargo-chef base (R53.5 multi-arch caching) ----------
+FROM lukemathwalker/cargo-chef:latest-rust-slim-bookworm AS chef
 RUN apt-get update \
   && apt-get install -y --no-install-recommends build-essential pkg-config \
   && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-COPY rust/ rust/
+WORKDIR /src/rust
+
+# ---------- 3) cargo-chef recipe (invalidates only on Cargo.toml / Cargo.lock) ----------
+FROM chef AS planner
+COPY rust/ .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# ---------- 4) Rust release binary (deps layer cached in GHA across code edits) ----------
+FROM chef AS builder
+COPY --from=planner /src/rust/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo chef cook --release --recipe-path recipe.json
+COPY rust/ /src/rust/
 # R23.6: skills are baked in via include_str! (system.rs, skills_setup.rs) —
 # without this the builder fails on a missing file. A newly SERVED skill
 # needs no change here (whole dir) but must be re-included in
 # Dockerfile.dockerignore (context filter); same for any new include
 # OUTSIDE rust/.
-COPY .agents/skills/ .agents/skills/
+COPY .agents/skills/ /src/.agents/skills/
 # R50.21: the sample corpus is embedded via include_dir! (sample.rs) and
 # written under /data/sample on request — same rule, include outside rust/.
-COPY sample/ sample/
-COPY --from=frontend /src/frontend/dist frontend/dist
-ARG TARGETARCH
+COPY sample/ /src/sample/
+COPY --from=frontend /src/frontend/dist /src/frontend/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=anchorcore-target-${TARGETARCH},target=/src/rust/target \
-    cargo build --release -p anchorcore --manifest-path rust/Cargo.toml \
-  && cp rust/target/release/anchorcore /usr/local/bin/anchorcore
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release -p anchorcore \
+  && cp /src/rust/target/release/anchorcore /usr/local/bin/anchorcore
 # R45.4: prefetch the built-in embedder (pinned revision, SHA-256 checked,
 # converted to f16) so the Team image embeds with no Ollama and no download
 # at runtime. Cache mount id is pinned to the revision prefix in
@@ -53,7 +64,7 @@ RUN --mount=type=cache,id=anchorcore-embed-e9b67630,target=/var/cache/anchorcore
   && mkdir -p /opt/anchorcore/models \
   && cp -a /var/cache/anchorcore-models/nomic-embed-text-v1.5 /opt/anchorcore/models/nomic-embed-text-v1.5
 
-# ---------- 3) runtime — one process, one volume ----------
+# ---------- 5) runtime — one process, one volume ----------
 FROM debian:bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl \

@@ -81,7 +81,8 @@ mod tests {
     }
     #[test]
     fn signal_high_for_rare() {
-        let corpus = vec!["alpha beta gamma".to_string(), "alpha beta delta".to_string(), "alpha beta epsilon".to_string()];
+        let corpus =
+            vec!["alpha beta gamma".to_string(), "alpha beta delta".to_string(), "alpha beta epsilon".to_string()];
         let s_common = signal("alpha beta", &corpus);
         let s_rare = signal("gamma unique", &corpus);
         assert!(s_rare > s_common);

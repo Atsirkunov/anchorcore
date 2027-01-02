@@ -45,15 +45,8 @@ fn model_installed(configured: &str, installed: &HashSet<String>) -> bool {
 }
 
 /// Full configured names that `installed` can't serve.
-pub(crate) fn missing_from_installed(
-    configured: &[String],
-    installed: &HashSet<String>,
-) -> Vec<String> {
-    configured
-        .iter()
-        .filter(|m| !model_installed(m, installed))
-        .cloned()
-        .collect()
+pub(crate) fn missing_from_installed(configured: &[String], installed: &HashSet<String>) -> Vec<String> {
+    configured.iter().filter(|m| !model_installed(m, installed)).cloned().collect()
 }
 
 // ----- readiness -----
@@ -63,9 +56,7 @@ fn is_local_base(base: &str) -> bool {
 }
 
 fn ollama_base(settings: &SettingsService) -> String {
-    settings
-        .get("ollama_base_url", None)
-        .unwrap_or_else(|| "http://localhost:11434".to_string())
+    settings.get("ollama_base_url", None).unwrap_or_else(|| "http://localhost:11434".to_string())
 }
 
 /// Base URL for a role, falling back to the shared Ollama base; None when cloud.
@@ -88,16 +79,12 @@ pub(crate) fn configured_local_models(settings: &SettingsService) -> Vec<(String
     // R45.4: the built-in engine embeds in process — Ollama needs no model.
     let builtin = crate::embedder::active_provider_for(settings) == crate::embedder::Provider::Builtin;
     if !builtin && local_base_for(settings, "embed_base_url").is_some() {
-        let m = settings
-            .get("embed_model", None)
-            .unwrap_or_else(|| "nomic-embed-text".to_string());
+        let m = settings.get("embed_model", None).unwrap_or_else(|| "nomic-embed-text".to_string());
         out.push(("embeddings".to_string(), m));
     }
     // R45.2: in agent mode the agent writes answers — no answer model needed.
     if !crate::settings::is_agent_mode(settings) && local_base_for(settings, "answer_base_url").is_some() {
-        let m = settings
-            .get("answer_model", None)
-            .unwrap_or_else(|| "llama3.2:3b".to_string());
+        let m = settings.get("answer_model", None).unwrap_or_else(|| "llama3.2:3b".to_string());
         out.push(("answers".to_string(), m));
     }
     out
@@ -158,16 +145,11 @@ pub(crate) async fn model_readiness(settings: &SettingsService) -> ModelReadines
 /// Keep the first configured name per family (embeddings + answers may share one).
 fn dedupe_families(models: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    models
-        .into_iter()
-        .filter(|m| seen.insert(normalize_model(m)))
-        .collect()
+    models.into_iter().filter(|m| seen.insert(normalize_model(m))).collect()
 }
 
 fn cloud_answer_configured(settings: &SettingsService) -> bool {
-    let base = settings
-        .get("answer_base_url", None)
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let key = settings.get("answer_api_key", None).unwrap_or_default();
     !is_local_base(&base) && !key.trim().is_empty()
 }
@@ -196,25 +178,11 @@ fn lock_pulls() -> std::sync::MutexGuard<'static, HashMap<String, PullProgress>>
     pull_map().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn set_pull(
-    model: &str,
-    status: &str,
-    completed: u64,
-    total: u64,
-    done: bool,
-    error: Option<String>,
-) {
+fn set_pull(model: &str, status: &str, completed: u64, total: u64, done: bool, error: Option<String>) {
     let mut map = lock_pulls();
     map.insert(
         model.to_string(),
-        PullProgress {
-            model: model.to_string(),
-            status: status.to_string(),
-            completed,
-            total,
-            done,
-            error,
-        },
+        PullProgress { model: model.to_string(), status: status.to_string(), completed, total, done, error },
     );
 }
 
@@ -268,9 +236,7 @@ pub(crate) fn validate_pull_models(models: &[String]) -> Result<Vec<String>, Str
         if name.contains("..") {
             return Err(format!("invalid model name: {}", name));
         }
-        let ok = name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
+        let ok = name.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
         if !ok {
             return Err(format!("invalid model name: {}", name));
         }
@@ -291,11 +257,7 @@ pub(crate) struct PullEvent {
 fn parse_pull_line(line: &[u8]) -> Option<PullEvent> {
     let v: Value = serde_json::from_slice(line).ok()?;
     Some(PullEvent {
-        status: v
-            .get("status")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string(),
+        status: v.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string(),
         completed: v.get("completed").and_then(|n| n.as_u64()).unwrap_or(0),
         total: v.get("total").and_then(|n| n.as_u64()).unwrap_or(0),
     })
@@ -317,10 +279,7 @@ pub(crate) fn feed_pull_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<PullEve
 
 /// Parse a trailing line left without `\n` at stream end, if it is valid JSON.
 pub(crate) fn flush_pull_buffer(buffer: &mut Vec<u8>) -> Option<PullEvent> {
-    if buffer
-        .iter()
-        .all(|&b| b == b'\n' || b == b'\r' || b == b' ' || b == b'\t')
-    {
+    if buffer.iter().all(|&b| b == b'\n' || b == b'\r' || b == b' ' || b == b'\t') {
         buffer.clear();
         return None;
     }
@@ -366,44 +325,23 @@ async fn drain_pull_stream(model: &str, resp: &mut reqwest::Response) -> Result<
 async fn pull_one_model(base: &str, model: &str) {
     set_pull(model, "starting", 0, 0, false, None);
     let url = format!("{}/api/pull", base.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-    {
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(3600)).build() {
         Ok(c) => c,
         Err(e) => {
             set_pull(model, "error", 0, 0, true, Some(e.to_string()));
             return;
         }
     };
-    let mut resp = match client
-        .post(&url)
-        .json(&json!({"name": model, "stream": true}))
-        .send()
-        .await
-    {
+    let mut resp = match client.post(&url).json(&json!({"name": model, "stream": true})).send().await {
         Ok(r) => r,
         Err(e) => {
-            set_pull(
-                model,
-                "error",
-                0,
-                0,
-                true,
-                Some(format!("pull request failed: {}", e)),
-            );
+            set_pull(model, "error", 0, 0, true, Some(format!("pull request failed: {}", e)));
             return;
         }
     };
     if !resp.status().is_success() {
         let detail = resp.text().await.unwrap_or_default();
-        let first = detail
-            .lines()
-            .next()
-            .unwrap_or("pull rejected")
-            .chars()
-            .take(300)
-            .collect::<String>();
+        let first = detail.lines().next().unwrap_or("pull rejected").chars().take(300).collect::<String>();
         set_pull(model, "error", 0, 0, true, Some(first));
         return;
     }
@@ -454,10 +392,7 @@ pub async fn pull_handler(
         ));
     }
     if fetch_ollama_tags(&base).await.is_none() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"detail": "Ollama is not reachable — start it first"})),
-        ));
+        return Err((StatusCode::BAD_GATEWAY, Json(json!({"detail": "Ollama is not reachable — start it first"}))));
     }
     let (to_start, already_running) = {
         let mut map = lock_pulls();
@@ -508,10 +443,7 @@ mod tests {
     #[test]
     fn missing_keeps_full_configured_names() {
         let installed = installed_families(&serde_json::json!({"models": [{"name": "llama3.2:3b"}]}));
-        let got = missing_from_installed(
-            &["llama3.2:3b".to_string(), "nomic-embed-text".to_string()],
-            &installed,
-        );
+        let got = missing_from_installed(&["llama3.2:3b".to_string(), "nomic-embed-text".to_string()], &installed);
         assert_eq!(got, vec!["nomic-embed-text".to_string()]);
     }
 
@@ -519,7 +451,9 @@ mod tests {
     /// a 7b install must not make a configured 14b read as ready.
     #[test]
     fn explicit_size_tag_needs_that_exact_tag() {
-        let installed = installed_families(&serde_json::json!({"models": [{"name": "qwen2.5:7b"}, {"name": "nomic-embed-text:v1.5"}]}));
+        let installed = installed_families(
+            &serde_json::json!({"models": [{"name": "qwen2.5:7b"}, {"name": "nomic-embed-text:v1.5"}]}),
+        );
         let got = missing_from_installed(
             &["qwen2.5:14b".to_string(), "Qwen2.5:7b".to_string(), "nomic-embed-text".to_string()],
             &installed,
@@ -536,10 +470,7 @@ mod tests {
 
     #[test]
     fn dedupe_keeps_first_name_per_family() {
-        let got = dedupe_families(vec![
-            "llama3.2:3b".to_string(),
-            "llama3.2:latest".to_string(),
-        ]);
+        let got = dedupe_families(vec!["llama3.2:3b".to_string(), "llama3.2:latest".to_string()]);
         assert_eq!(got, vec!["llama3.2:3b".to_string()]);
     }
 
@@ -551,10 +482,7 @@ mod tests {
             "nomic-embed-text".to_string(),
         ])
         .unwrap();
-        assert_eq!(
-            got,
-            vec!["llama3.2:3b".to_string(), "nomic-embed-text".to_string()]
-        );
+        assert_eq!(got, vec!["llama3.2:3b".to_string(), "nomic-embed-text".to_string()]);
     }
 
     #[test]
@@ -570,10 +498,8 @@ mod tests {
     #[test]
     fn feed_splits_lines_and_buffers_partial() {
         let mut buf = Vec::new();
-        let evs = feed_pull_chunk(
-            &mut buf,
-            b"{\"status\":\"pulling\",\"completed\":1,\"total\":9}\n{\"status\":\"pull",
-        );
+        let evs =
+            feed_pull_chunk(&mut buf, b"{\"status\":\"pulling\",\"completed\":1,\"total\":9}\n{\"status\":\"pull");
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].completed, 1);
         assert_eq!(evs[0].total, 9);
@@ -605,43 +531,21 @@ mod tests {
     #[test]
     fn merge_keeps_best_known_values() {
         let mut last = PullEvent::default();
-        merge_pull_event(
-            &mut last,
-            PullEvent {
-                status: "pulling".to_string(),
-                completed: 5,
-                total: 9,
-            },
-        );
-        merge_pull_event(
-            &mut last,
-            PullEvent {
-                status: "".to_string(),
-                completed: 0,
-                total: 0,
-            },
-        );
+        merge_pull_event(&mut last, PullEvent { status: "pulling".to_string(), completed: 5, total: 9 });
+        merge_pull_event(&mut last, PullEvent { status: "".to_string(), completed: 0, total: 0 });
         assert_eq!(last.status, "pulling");
         assert_eq!(last.completed, 5);
         assert_eq!(last.total, 9);
     }
 
     fn pull_row(model: &str, status: &str, done: bool) -> PullProgress {
-        PullProgress {
-            model: model.to_string(),
-            status: status.to_string(),
-            completed: 1,
-            total: 9,
-            done,
-            error: None,
-        }
+        PullProgress { model: model.to_string(), status: status.to_string(), completed: 1, total: 9, done, error: None }
     }
 
     #[test]
     fn claim_queues_fresh_models() {
         let mut map = HashMap::new();
-        let (start, already) =
-            claim_from_map(&mut map, &["a".to_string(), "b".to_string()]);
+        let (start, already) = claim_from_map(&mut map, &["a".to_string(), "b".to_string()]);
         assert_eq!(start, vec!["a".to_string(), "b".to_string()]);
         assert!(already.is_empty());
         assert_eq!(map["a"].status, "queued");
@@ -653,10 +557,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("live".to_string(), pull_row("live", "pulling", false));
         map.insert("old".to_string(), pull_row("old", "success", true));
-        let (start, already) = claim_from_map(
-            &mut map,
-            &["live".to_string(), "old".to_string(), "new".to_string()],
-        );
+        let (start, already) = claim_from_map(&mut map, &["live".to_string(), "old".to_string(), "new".to_string()]);
         assert_eq!(already, vec!["live".to_string()]);
         assert_eq!(start, vec!["old".to_string(), "new".to_string()]);
         assert_eq!(map["live"].status, "pulling", "in-flight entry untouched");

@@ -53,9 +53,12 @@ jobs:
           npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - name: Install Rust deps cache
         uses: Swatinem/rust-cache@v2
+      - name: Rust formatting check (R53.5 / R50.17)
+        working-directory: rust
+        run: cargo fmt --check
       - name: Build Rust binary
         working-directory: rust
         run: cargo build -p anchorcore
@@ -70,9 +73,28 @@ jobs:
           if cargo tree -p anchorcore --prefix none -e normal 2>/dev/null | grep -qiE "openssl-sys|native-tls"; then
             echo "forbidden: openssl/native-tls in dependency tree (breaks Windows release build)"; exit 1
           fi
-      - name: Clippy (unwrap_used)
+      - name: Clippy hard gate (R53.5 / R50.17)
         working-directory: rust
-        run: cargo clippy -p anchorcore -- -D clippy::unwrap_used --allow clippy::needless_return --allow clippy::manual_range_contains || echo "clippy warnings allowed for now (R11.3) — fix gradually"
+        run: >-
+          cargo clippy -p anchorcore --
+          -D clippy::correctness
+          -D clippy::suspicious
+          -D clippy::perf
+          -D clippy::complexity
+          -A clippy::too_many_arguments
+          -A clippy::type_complexity
+      - name: Lizard complexity gate (R53.5 / R50.17, baseline <= 5 at CCN > 15)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --no-cache-dir lizard
+          LIZARD_OUT="$(lizard -l rust -w rust/crates/anchorcore/src -C 15 || true)"
+          WARN_COUNT="$(printf '%s\n' "$LIZARD_OUT" | grep -c 'warning:' || true)"
+          if [ "$WARN_COUNT" -gt 5 ]; then
+            echo "FAULT: lizard reported $WARN_COUNT warnings (baseline is 5):"
+            printf '%s\n' "$LIZARD_OUT"
+            exit 1
+          fi
+          echo "ok: lizard warnings = $WARN_COUNT (baseline <= 5)"
       - name: MCP smoke — stdio handshake, 12 tools (R20.5, R51.14)
         run: |
           set -e
@@ -93,6 +115,15 @@ jobs:
         # (ANCHOR_BACKEND_URL) must return the billing documents from `search`.
         # Same script runs locally: scripts/ci_mcp_search_smoke.sh <binary>.
         run: bash scripts/ci_mcp_search_smoke.sh rust/target/debug/anchorcore "$GITHUB_WORKSPACE"
+
+  rust-audit:
+    name: Rust dependency audit (R53.5 / R43.25)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Check rust/Cargo.lock for RustSec advisories
+        run: cargo audit --file rust/Cargo.lock
 
   rust-desktop:
     # R45.4 / R51.22: the built-in embedder adds candle + tokenizers (and Metal on

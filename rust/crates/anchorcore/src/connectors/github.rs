@@ -35,16 +35,8 @@ use super::{bump_cursor, parse_dt, ConnectorError, IngestionDoc};
 
 const DEFAULT_BASE: &str = "https://api.github.com";
 const DEFAULT_INCLUDE: &str = "issues,prs,docs";
-const DEFAULT_DOCS_PATHS: &[&str] = &[
-    "README.md",
-    "CONTRIBUTING.md",
-    "ARCHITECTURE.md",
-    "CHANGELOG.md",
-    "docs/",
-    "adr/",
-    "adrs/",
-    "rfcs/",
-];
+const DEFAULT_DOCS_PATHS: &[&str] =
+    &["README.md", "CONTRIBUTING.md", "ARCHITECTURE.md", "CHANGELOG.md", "docs/", "adr/", "adrs/", "rfcs/"];
 const DOC_EXTENSIONS: &[&str] = &[".md", ".mdx", ".txt", ".rst", ".adoc", ".markdown"];
 const MAX_DOC_BYTES: u64 = 512 * 1024;
 const PER_PAGE: usize = 100;
@@ -93,11 +85,7 @@ fn cfg_str(config: &Value, key: &str, default: &str) -> String {
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
-    raw.split([',', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
+    raw.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
 fn parse_include(raw: &str) -> (bool, bool, bool, bool) {
@@ -151,12 +139,8 @@ pub(crate) fn matches_doc_path(path: &str, docs_paths: &[String]) -> bool {
 }
 
 fn retry_wait(headers: &reqwest::header::HeaderMap, attempt: u32) -> u64 {
-    let header_u64 = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-    };
+    let header_u64 =
+        |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
     let wait = header_u64("retry-after").or_else(|| {
         let reset = header_u64("x-ratelimit-reset")?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
@@ -170,10 +154,8 @@ fn is_rate_limited(status: reqwest::StatusCode, headers: &reqwest::header::Heade
         return true;
     }
     if status == reqwest::StatusCode::FORBIDDEN {
-        let zero_rem = headers
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim() == "0");
+        let zero_rem =
+            headers.get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == "0");
         return zero_rem || headers.contains_key("retry-after");
     }
     false
@@ -197,12 +179,7 @@ fn is_older_or_equal(updated_raw: &str, since: &str) -> bool {
 fn label_names(v: &Value) -> String {
     v.get("labels")
         .and_then(|l| l.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
+        .map(|arr| arr.iter().filter_map(|l| l.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>().join(", "))
         .unwrap_or_default()
 }
 
@@ -460,7 +437,11 @@ fn build_github_client(base_url: &str) -> Result<Client, ConnectorError> {
             return attempt.stop();
         }
         let same = origin_host.as_deref().is_some_and(|h| attempt.url().host_str() == Some(h));
-        if same { attempt.follow() } else { attempt.stop() }
+        if same {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
     });
     Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -473,9 +454,7 @@ fn parse_repos_and_orgs(config: &Value) -> Result<(Vec<String>, Vec<String>), Co
     let repos = split_csv(&cfg_str(config, "repos", ""));
     for r in &repos {
         if !valid_repo_slug(r) {
-            return Err(ConnectorError(format!(
-                "invalid GitHub repository '{r}' — expected 'owner/repo'"
-            )));
+            return Err(ConnectorError(format!("invalid GitHub repository '{r}' — expected 'owner/repo'")));
         }
     }
     let orgs = split_csv(&cfg_str(config, "orgs", ""));
@@ -492,8 +471,8 @@ impl GitHubConnector {
         let token = cfg_str(config, "token", "");
         let raw_base = cfg_str(config, "base_url", DEFAULT_BASE).trim_end_matches('/').to_string();
         let base_url = if raw_base.is_empty() { DEFAULT_BASE.to_string() } else { raw_base };
-        let parsed_url = reqwest::Url::parse(&base_url)
-            .map_err(|e| ConnectorError(format!("invalid github base_url: {e}")))?;
+        let parsed_url =
+            reqwest::Url::parse(&base_url).map_err(|e| ConnectorError(format!("invalid github base_url: {e}")))?;
         if !matches!(parsed_url.scheme(), "http" | "https") {
             return Err(ConnectorError("github base_url must use http or https".to_string()));
         }
@@ -588,7 +567,11 @@ impl GitHubConnector {
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(ConnectorError(format!("GitHub GraphQL {}: {}", status, crate::common::truncate(&body, 300))));
+                return Err(ConnectorError(format!(
+                    "GitHub GraphQL {}: {}",
+                    status,
+                    crate::common::truncate(&body, 300)
+                )));
             }
             let data = resp.json::<Value>().await.map_err(|e| ConnectorError(e.to_string()))?;
             super::check_graphql_errors(&data, "GitHub")?;
@@ -608,11 +591,8 @@ impl GitHubConnector {
         for org in &self.orgs {
             let url = format!("{}/orgs/{org}/repos", self.base_url);
             for page in 1..=20 {
-                let q = vec![
-                    ("type", "all".to_string()),
-                    ("per_page", PER_PAGE.to_string()),
-                    ("page", page.to_string()),
-                ];
+                let q =
+                    vec![("type", "all".to_string()), ("per_page", PER_PAGE.to_string()), ("page", page.to_string())];
                 let data = self.get_json(&url, &q).await?;
                 let arr = data.as_array().cloned().unwrap_or_default();
                 let count = arr.len();
@@ -639,10 +619,7 @@ impl GitHubConnector {
             .map_err(|e| ConnectorError(format!("github base_url rejected: {e}")))?;
         let repos = self.resolve_repos().await?;
         let mut docs = Vec::new();
-        let mut next = GitHubCursor {
-            since: cursor.since.clone(),
-            blobs: cursor.blobs.clone(),
-        };
+        let mut next = GitHubCursor { since: cursor.since.clone(), blobs: cursor.blobs.clone() };
         for repo in repos {
             if self.include_issues {
                 let items = self.fetch_issues(&repo, &cursor.since, &mut next.since).await?;
@@ -748,15 +725,12 @@ impl GitHubConnector {
                     break;
                 }
                 let num = pr.get("number").and_then(|v| v.as_i64()).unwrap_or(0);
-                let issue_comments = self
-                    .fetch_comments_list(&format!("{}/repos/{repo}/issues/{num}/comments", self.base_url))
-                    .await?;
-                let review_comments = self
-                    .fetch_comments_list(&format!("{}/repos/{repo}/pulls/{num}/comments", self.base_url))
-                    .await?;
-                let reviews = self
-                    .fetch_comments_list(&format!("{}/repos/{repo}/pulls/{num}/reviews", self.base_url))
-                    .await?;
+                let issue_comments =
+                    self.fetch_comments_list(&format!("{}/repos/{repo}/issues/{num}/comments", self.base_url)).await?;
+                let review_comments =
+                    self.fetch_comments_list(&format!("{}/repos/{repo}/pulls/{num}/comments", self.base_url)).await?;
+                let reviews =
+                    self.fetch_comments_list(&format!("{}/repos/{repo}/pulls/{num}/reviews", self.base_url)).await?;
                 if let Some(doc) = format_pr_doc(repo, &pr, &issue_comments, &review_comments, &reviews) {
                     bump_cursor(next_since, doc.updated_at);
                     docs.push(doc);
@@ -943,10 +917,7 @@ mod tests {
 
     #[test]
     fn cursor_round_trips_since_and_blob_shas() {
-        let mut c = GitHubCursor {
-            since: "2027-01-01T10:00:00+00:00".to_string(),
-            blobs: HashMap::new(),
-        };
+        let mut c = GitHubCursor { since: "2027-01-01T10:00:00+00:00".to_string(), blobs: HashMap::new() };
         c.blobs.insert("acme/api/docs/adr-01.md".to_string(), "abc123".to_string());
         let raw = c.to_source_cursor();
         let parsed = GitHubCursor::from_source_cursor(&raw);
@@ -1128,10 +1099,21 @@ mod tests {
 
         let (docs, cursor) = gh.fetch(&GitHubCursor::default()).await.unwrap();
         assert_eq!(docs.len(), 4, "expected 1 issue + 1 PR + 1 discussion + 1 ADR doc");
-        assert!(docs.iter().any(|d| d.source_ref == "https://github.com/acme/api/issues/7" && d.text.contains("Looks good.")));
-        assert!(docs.iter().any(|d| d.source_ref == "https://github.com/acme/api/pull/9" && d.text.contains("src/retrieval.rs:42") && d.text.contains("[APPROVED]")));
-        assert!(docs.iter().any(|d| d.source_ref == "https://github.com/acme/api/discussions/3" && d.text.contains("Accepted Answer")));
-        assert!(docs.iter().any(|d| d.source_ref == "https://github.com/acme/api/blob/main/docs/adr-01.md" && d.text.contains("SQLite WAL")));
+        assert!(docs
+            .iter()
+            .any(|d| d.source_ref == "https://github.com/acme/api/issues/7" && d.text.contains("Looks good.")));
+        assert!(docs.iter().any(|d| d.source_ref == "https://github.com/acme/api/pull/9"
+            && d.text.contains("src/retrieval.rs:42")
+            && d.text.contains("[APPROVED]")));
+        assert!(
+            docs.iter()
+                .any(|d| d.source_ref == "https://github.com/acme/api/discussions/3"
+                    && d.text.contains("Accepted Answer"))
+        );
+        assert!(docs
+            .iter()
+            .any(|d| d.source_ref == "https://github.com/acme/api/blob/main/docs/adr-01.md"
+                && d.text.contains("SQLite WAL")));
         assert_eq!(blob_hits.load(Ordering::SeqCst), 1);
         assert_eq!(cursor.since, "2027-01-01T11:00:00+00:00");
 

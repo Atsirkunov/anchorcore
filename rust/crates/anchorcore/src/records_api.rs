@@ -146,7 +146,9 @@ fn push_filters(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, kind
         _ => sql.push_str(" AND e.done = 0"),
     }
     if overdue {
-        sql.push_str(" AND e.due GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND substr(e.due,1,10) < date('now')");
+        sql.push_str(
+            " AND e.due GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND substr(e.due,1,10) < date('now')",
+        );
     }
 }
 
@@ -166,14 +168,14 @@ fn load_rows(conn: &Connection, kind: &str, q: &RecordQuery) -> rusqlite::Result
     sql.push_str(" ORDER BY e.id");
     let mut stmt = conn.prepare(&sql)?;
     let exclude_disputed = qa_exclude_disputed() && !q.disputed.unwrap_or(false);
-    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_from_sql)?.collect::<rusqlite::Result<Vec<Row>>>()?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), row_from_sql)?
+        .collect::<rusqlite::Result<Vec<Row>>>()?;
     Ok(rows.into_iter().filter(|r| crate::retrieval::status_ok(Some(&r.review_status), exclude_disputed)).collect())
 }
 
 fn qa_exclude_disputed() -> bool {
-    std::env::var("ANCHOR_QA_EXCLUDE_DISPUTED")
-        .map(|v| v != "0" && v.to_lowercase() != "false")
-        .unwrap_or(true)
+    std::env::var("ANCHOR_QA_EXCLUDE_DISPUTED").map(|v| v != "0" && v.to_lowercase() != "false").unwrap_or(true)
 }
 
 /// Inverse supersession: D0012 listing `supersedes: D0005` marks D0005 as
@@ -195,7 +197,11 @@ fn link_supersession(rows: &mut [Row]) {
 }
 
 fn effective_status(r: &Row) -> &str {
-    if r.superseded_by.is_empty() { &r.record_status } else { "superseded" }
+    if r.superseded_by.is_empty() {
+        &r.record_status
+    } else {
+        "superseded"
+    }
 }
 
 fn status_matches(r: &Row, wanted: Option<&str>) -> bool {
@@ -292,7 +298,10 @@ fn action_order(a: &Row, b: &Row) -> std::cmp::Ordering {
 
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && s[..4].bytes().chain(s[5..7].bytes()).chain(s[8..10].bytes()).all(|c| c.is_ascii_digit())
+    b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && s[..4].bytes().chain(s[5..7].bytes()).chain(s[8..10].bytes()).all(|c| c.is_ascii_digit())
 }
 
 pub fn list_actions(conn: &Connection, q: &RecordQuery, open: bool) -> rusqlite::Result<Listing> {
@@ -327,11 +336,19 @@ async fn serve(state: AppState, q: RecordQuery, headers: HeaderMap, list: ListFn
     Ok(Json(listing.body))
 }
 
-pub async fn decisions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+pub async fn decisions_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RecordQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     serve(state, q, headers, list_decisions).await
 }
 
-pub async fn actions_handler(State(state): State<AppState>, Query(q): Query<RecordQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+pub async fn actions_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RecordQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
     serve(state, q, headers, list_actions).await
 }
 
@@ -358,8 +375,11 @@ mod tests {
     }
 
     fn insert_record(conn: &Connection, item: i64, kind: &str, summary: &str, cols: &[(&str, &str)]) -> i64 {
-        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,?2,?3)", rusqlite::params![item, kind, summary])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO entities (item_id, kind, summary) VALUES (?1,?2,?3)",
+            rusqlite::params![item, kind, summary],
+        )
+        .unwrap();
         let id = conn.last_insert_rowid();
         for (col, val) in cols {
             conn.execute(&format!("UPDATE entities SET {col} = ?1 WHERE id = ?2"), rusqlite::params![val, id]).unwrap();
@@ -389,8 +409,20 @@ mod tests {
         let new = insert_item(&conn, team, "decisions/d12.md");
         let retro = insert_item(&conn, team, "meetings/retro.md");
         let vault = insert_item(&conn, sensitive, "vault/moonvault.md");
-        insert_record(&conn, old, "decision", "Stripe provider", &[("record_id", "D0005"), ("record_status", "accepted"), ("owner", "Maya")]);
-        insert_record(&conn, new, "decision", "Adyen provider", &[("record_id", "D0012"), ("record_status", "accepted"), ("supersedes", "D0005")]);
+        insert_record(
+            &conn,
+            old,
+            "decision",
+            "Stripe provider",
+            &[("record_id", "D0005"), ("record_status", "accepted"), ("owner", "Maya")],
+        );
+        insert_record(
+            &conn,
+            new,
+            "decision",
+            "Adyen provider",
+            &[("record_id", "D0012"), ("record_status", "accepted"), ("supersedes", "D0005")],
+        );
         insert_record(&conn, retro, "action", "draft spec", &[("owner", "Alex"), ("due", "2000-01-02")]);
         insert_record(&conn, retro, "action", "sign contract", &[("owner", "alex"), ("done", "1")]);
         insert_record(&conn, retro, "action", "close alerting gaps", &[("owner", "Mike")]);
@@ -417,7 +449,11 @@ mod tests {
         let f = fixture(false);
         let q = RecordQuery { owner: Some("ALEX".into()), ..Default::default() };
         let Json(v) = actions_handler(State(f.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
-        assert_eq!(tasks(&v), ["draft spec", "moonvault rotate keys"], "open only, owner case-insensitive, dated first");
+        assert_eq!(
+            tasks(&v),
+            ["draft spec", "moonvault rotate keys"],
+            "open only, owner case-insensitive, dated first"
+        );
         let a = &v["actions"][0];
         assert_eq!(a["due"], "2000-01-02");
         assert_eq!(a["provenance"]["path"], "meetings/retro.md");
@@ -433,14 +469,17 @@ mod tests {
     #[tokio::test]
     async fn rest_decisions_show_supersession() {
         let f = fixture(false);
-        let Json(v) = decisions_handler(State(f.state.clone()), Query(RecordQuery::default()), HeaderMap::default()).await.unwrap();
+        let Json(v) = decisions_handler(State(f.state.clone()), Query(RecordQuery::default()), HeaderMap::default())
+            .await
+            .unwrap();
         let d5 = v["decisions"].as_array().unwrap().iter().find(|d| d["record_id"] == "D0005").unwrap().clone();
         assert_eq!(d5["status"], "superseded");
         assert_eq!(d5["superseded_by"], "D0012");
         assert_eq!(d5["current"], false);
         let q = RecordQuery { status: Some("current".into()), q: Some("provider".into()), ..Default::default() };
         let Json(v) = decisions_handler(State(f.state), Query(q), HeaderMap::default()).await.unwrap();
-        let ids: Vec<&str> = v["decisions"].as_array().unwrap().iter().map(|d| d["record_id"].as_str().unwrap()).collect();
+        let ids: Vec<&str> =
+            v["decisions"].as_array().unwrap().iter().map(|d| d["record_id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["D0012"]);
         assert_eq!(v["decisions"][0]["supersedes"], json!(["D0005"]));
     }
@@ -451,14 +490,28 @@ mod tests {
         // so do decisions/actions, with the same refusal + blocked count.
         let f = fixture(true);
         let req = crate::answer::SearchRequest {
-            query: "moonvault".into(), k: Some(8), project_id: None, public_only: None, fields: None,
-            cursor: None, limit: None, include_content: None, env: None, kind: None, path_prefix: None,
-            symbol: None, mode: None,
+            query: "moonvault".into(),
+            k: Some(8),
+            project_id: None,
+            public_only: None,
+            fields: None,
+            cursor: None,
+            limit: None,
+            include_content: None,
+            env: None,
+            kind: None,
+            path_prefix: None,
+            symbol: None,
+            mode: None,
         };
         // Index the sensitive item so search has something to withhold.
-        let vault_item: i64 = f.conn.query_row("SELECT id FROM ingested_items WHERE external_id='vault/moonvault.md'", [], |r| r.get(0)).unwrap();
+        let vault_item: i64 = f
+            .conn
+            .query_row("SELECT id FROM ingested_items WHERE external_id='vault/moonvault.md'", [], |r| r.get(0))
+            .unwrap();
         f.conn.execute("INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','vault/moonvault.md','moonvault sealed text')", [vault_item]).unwrap();
-        let search = crate::answer::search(&f.state.settings, &f.state.embedder, req, &f.state.data_dir, false).await.unwrap();
+        let search =
+            crate::answer::search(&f.state.settings, &f.state.embedder, req, &f.state.data_dir, false).await.unwrap();
         assert_eq!(search.refusal.as_deref(), Some("gated_provider"));
         let q = RecordQuery { q: Some("moonvault".into()), ..Default::default() };
         let Json(d) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await.unwrap();
@@ -470,7 +523,13 @@ mod tests {
         }
         // R35.5: the UI caller lists the sensitive rows on the same fixture.
         let ui = crate::read_gate::ui_headers();
-        let Json(du) = decisions_handler(State(f.state.clone()), Query(RecordQuery { q: Some("moonvault".into()), ..Default::default() }), ui).await.unwrap();
+        let Json(du) = decisions_handler(
+            State(f.state.clone()),
+            Query(RecordQuery { q: Some("moonvault".into()), ..Default::default() }),
+            ui,
+        )
+        .await
+        .unwrap();
         assert_eq!(du["total"], 1, "{du}");
         assert!(du["refusal"].is_null(), "{du}");
         // Trusted path + explicit scope: the sensitive source is listable,
@@ -479,7 +538,8 @@ mod tests {
         let q = RecordQuery { source_ids: Some(t.sensitive.to_string()), ..Default::default() };
         let Json(v) = actions_handler(State(t.state.clone()), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(tasks(&v), ["moonvault rotate keys"]);
-        let q = RecordQuery { source_ids: Some(t.sensitive.to_string()), public_only: Some(true), ..Default::default() };
+        let q =
+            RecordQuery { source_ids: Some(t.sensitive.to_string()), public_only: Some(true), ..Default::default() };
         let Json(v) = actions_handler(State(t.state), Query(q), HeaderMap::default()).await.unwrap();
         assert_eq!(v["total"], 0, "public_only intersects like search");
     }
@@ -491,9 +551,13 @@ mod tests {
         let f = fixture(false);
         f.conn.execute("INSERT INTO projects (name) VALUES ('p1')", []).unwrap();
         let pid = f.conn.last_insert_rowid();
-        f.conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE project_sources RENAME TO project_sources_moved;").unwrap();
+        f.conn
+            .execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE project_sources RENAME TO project_sources_moved;")
+            .unwrap();
         let q = RecordQuery { project_id: Some(pid), ..Default::default() };
-        let Err((status, Json(body))) = decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await else {
+        let Err((status, Json(body))) =
+            decisions_handler(State(f.state.clone()), Query(q.clone()), HeaderMap::default()).await
+        else {
             panic!("decisions must fail")
         };
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -507,7 +571,13 @@ mod tests {
     async fn stale_rows_drop_like_search() {
         let f = fixture(false);
         f.conn.execute("UPDATE entities SET status='stale' WHERE summary='close alerting gaps'", []).unwrap();
-        let Json(v) = actions_handler(State(f.state), Query(RecordQuery { owner: Some("Mike".into()), ..Default::default() }), HeaderMap::default()).await.unwrap();
+        let Json(v) = actions_handler(
+            State(f.state),
+            Query(RecordQuery { owner: Some("Mike".into()), ..Default::default() }),
+            HeaderMap::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(v["total"], 0);
     }
 }

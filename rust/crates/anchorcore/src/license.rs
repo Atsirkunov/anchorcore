@@ -53,17 +53,18 @@ const MAX_LICENSE_BYTES: usize = 64 * 1024;
 /// Ed25519 public key(s), raw 32-byte hex. The private half lives with the
 /// seller only — it must never be committed. Rotate by appending and matching
 /// `key_id` prefixes in `make_license.py`.
-pub const PUBLIC_KEYS_HEX: &[&str] =
-    &["95c98436453fbab0184dc8f947120041d362027f155b09dc2e6df144e53aae76"];
+pub const PUBLIC_KEYS_HEX: &[&str] = &["95c98436453fbab0184dc8f947120041d362027f155b09dc2e6df144e53aae76"];
 
 pub fn is_team_edition() -> bool {
-    std::env::var("ANCHOR_EDITION")
-        .map(|v| v.trim().eq_ignore_ascii_case(TEAM_EDITION))
-        .unwrap_or(false)
+    std::env::var("ANCHOR_EDITION").map(|v| v.trim().eq_ignore_ascii_case(TEAM_EDITION)).unwrap_or(false)
 }
 
 pub fn edition_name(is_team: bool) -> &'static str {
-    if is_team { TEAM_EDITION } else { PERSONAL_EDITION }
+    if is_team {
+        TEAM_EDITION
+    } else {
+        PERSONAL_EDITION
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,10 +155,7 @@ pub struct LicenseState {
 
 impl LicenseState {
     pub fn personal() -> Self {
-        Self {
-            team: false,
-            result: LicenseResult::missing("personal edition"),
-        }
+        Self { team: false, result: LicenseResult::missing("personal edition") }
     }
 
     pub fn team_with(result: LicenseResult) -> Self {
@@ -237,11 +235,7 @@ fn py_json_string(s: &str) -> String {
                 let cp = c as u32;
                 if cp > 0xffff {
                     let v = cp - 0x10000;
-                    out.push_str(&format!(
-                        "\\u{:04x}\\u{:04x}",
-                        0xd800 + (v >> 10),
-                        0xdc00 + (v & 0x3ff)
-                    ));
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff)));
                 } else {
                     out.push_str(&format!("\\u{:04x}", cp));
                 }
@@ -262,9 +256,7 @@ fn py_canonical(payload: &Map<String, Value>) -> Result<Vec<u8>, String> {
         if i > 0 {
             out.push(',');
         }
-        let v = payload[*k]
-            .as_str()
-            .ok_or_else(|| format!("non-string payload field {k}"))?;
+        let v = payload[*k].as_str().ok_or_else(|| format!("non-string payload field {k}"))?;
         out.push_str(&py_json_string(k));
         out.push(':');
         out.push_str(&py_json_string(v));
@@ -279,9 +271,7 @@ fn decode_key(hex_str: &str) -> Option<VerifyingKey> {
 }
 
 fn any_key_verifies(canonical: &[u8], sig: &Signature, keys: &[&str]) -> bool {
-    keys.iter()
-        .filter_map(|h| decode_key(h))
-        .any(|vk| vk.verify_strict(canonical, sig).is_ok())
+    keys.iter().filter_map(|h| decode_key(h)).any(|vk| vk.verify_strict(canonical, sig).is_ok())
 }
 
 /// Debug-only test hook (`ANCHOR_TEST_LICENSE_PUBKEY`), compiled out in release
@@ -300,32 +290,20 @@ fn default_public_keys() -> Vec<String> {
 /// Parse the license document; refuses non-team editions and bad signatures.
 fn parse_doc(raw: &str) -> Result<(Map<String, Value>, Signature), String> {
     let doc: Value = serde_json::from_str(raw).map_err(|e| format!("malformed license: {e}"))?;
-    let payload = doc
-        .get("payload")
-        .and_then(|v| v.as_object())
-        .ok_or("malformed license: missing payload")?
-        .clone();
+    let payload = doc.get("payload").and_then(|v| v.as_object()).ok_or("malformed license: missing payload")?.clone();
     if payload.get("edition").and_then(|v| v.as_str()) != Some(TEAM_EDITION) {
         return Err("malformed license: not a team license".into());
     }
-    let sig_b64 = doc
-        .get("signature")
-        .and_then(|v| v.as_str())
-        .ok_or("malformed license: missing signature")?;
+    let sig_b64 = doc.get("signature").and_then(|v| v.as_str()).ok_or("malformed license: missing signature")?;
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(sig_b64)
         .map_err(|e| format!("malformed license: bad signature encoding: {e}"))?;
-    let sig = Signature::from_slice(&sig_bytes)
-        .map_err(|e| format!("malformed license: bad signature: {e}"))?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("malformed license: bad signature: {e}"))?;
     Ok((payload, sig))
 }
 
 /// Verify a license document. Pure function — no env, no I/O (except debug test pubkey when `public_keys_hex` is `None`).
-pub fn verify_license(
-    raw: Option<&str>,
-    public_keys_hex: Option<&[&str]>,
-    today: Option<NaiveDate>,
-) -> LicenseResult {
+pub fn verify_license(raw: Option<&str>, public_keys_hex: Option<&[&str]>, today: Option<NaiveDate>) -> LicenseResult {
     let day = today.unwrap_or_else(|| chrono::Utc::now().date_naive());
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return LicenseResult::missing("no license provided");
@@ -334,18 +312,10 @@ pub fn verify_license(
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    let Some(until) = payload
-        .get("maintenance_until")
-        .and_then(|v| v.as_str())
-        .and_then(parse_iso_date)
-    else {
+    let Some(until) = payload.get("maintenance_until").and_then(|v| v.as_str()).and_then(parse_iso_date) else {
         return invalid("malformed license: bad maintenance_until");
     };
-    let org = payload
-        .get("org")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let org = payload.get("org").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
     let is_trial = payload.get("trial").and_then(|v| v.as_str()) == Some("true");
     let canonical = match py_canonical(&payload) {
         Ok(c) => c,
@@ -382,18 +352,9 @@ fn build_verified_result(org: String, until: NaiveDate, is_trial: bool, day: Nai
                 format!("trial license expired {until} — activate a paid Team license to continue"),
             )
         } else {
-            (
-                LicenseStatus::Lapsed,
-                format!("maintenance expired {until} — app runs, support/updates lapsed"),
-            )
+            (LicenseStatus::Lapsed, format!("maintenance expired {until} — app runs, support/updates lapsed"))
         };
-        return LicenseResult {
-            status,
-            org: Some(org),
-            maintenance_until: Some(until.to_string()),
-            is_trial,
-            message,
-        };
+        return LicenseResult { status, org: Some(org), maintenance_until: Some(until.to_string()), is_trial, message };
     }
     let message = if is_trial {
         format!("trial license for {org} until {until}")
@@ -662,10 +623,7 @@ pub async fn put_handler(
         guard.result = active.clone();
     }
     log_license_status(&active);
-    let actor = user
-        .as_ref()
-        .map(|u| u.0.email.clone())
-        .unwrap_or_else(|| "ui".to_string());
+    let actor = user.as_ref().map(|u| u.0.email.clone()).unwrap_or_else(|| "ui".to_string());
     let msg = format!("Team license activated: {}", active.message);
     let detail = format!(
         "status={} trial={} org={} until={} by={}",
@@ -735,14 +693,8 @@ mod tests {
 
     #[test]
     fn python_string_escaping() {
-        assert_eq!(
-            py_json_string("B59 T\u{eb}st \u{1f680} SAS"),
-            r#""B59 T\u00ebst \ud83d\ude80 SAS""#
-        );
-        assert_eq!(
-            py_json_string("\"\n\t\\\u{7f}\u{e9}"),
-            r#""\"\n\t\\\u007f\u00e9""#
-        );
+        assert_eq!(py_json_string("B59 T\u{eb}st \u{1f680} SAS"), r#""B59 T\u00ebst \ud83d\ude80 SAS""#);
+        assert_eq!(py_json_string("\"\n\t\\\u{7f}\u{e9}"), r#""\"\n\t\\\u007f\u00e9""#);
         assert_eq!(py_json_string("\u{08}\u{0c}\u{0d}"), r#""\b\f\r""#);
     }
 

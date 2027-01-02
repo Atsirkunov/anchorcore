@@ -39,12 +39,11 @@ const SMOKE_CHUNKS: usize = 1_000;
 const DEFAULT_STRESS_CHUNKS: usize = 10_000;
 
 const STOPWORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with",
-    "about", "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
-    "have", "has", "had", "will", "would", "can", "could", "should", "shall", "may",
-    "might", "must", "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
-    "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then", "than",
-    "too", "very", "s", "t", "you", "your", "we", "our", "they", "their", "i", "me", "my",
+    "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with", "about", "is", "are", "was",
+    "were", "be", "been", "being", "am", "do", "does", "did", "have", "has", "had", "will", "would", "can", "could",
+    "should", "shall", "may", "might", "must", "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+    "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then", "than", "too", "very", "s", "t",
+    "you", "your", "we", "our", "they", "their", "i", "me", "my",
 ];
 
 // --- Deterministic PRNG + hash embedder ---
@@ -85,10 +84,8 @@ fn fnv1a64(s: &str) -> u64 {
 
 fn hash_embed(text: &str) -> Vec<f32> {
     let mut vec = vec![0f32; HASH_DIM];
-    for token in text
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2 && !STOPWORDS.contains(t))
+    for token in
+        text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|t| t.len() >= 2 && !STOPWORDS.contains(t))
     {
         let idx = (fnv1a64(token) % HASH_DIM as u64) as usize;
         vec[idx] += 1.0;
@@ -126,9 +123,7 @@ impl ScaleEmbedder {
                 Self::Nomic(engine)
             }
             Err(err) => {
-                eprintln!(
-                    "[scale-eval] failed to load nomic-embed-text-v1.5 ({err}); falling back to hash-256"
-                );
+                eprintln!("[scale-eval] failed to load nomic-embed-text-v1.5 ({err}); falling back to hash-256");
                 Self::Hash
             }
         }
@@ -145,10 +140,8 @@ impl ScaleEmbedder {
         match self {
             Self::Hash => texts.iter().map(|t| hash_embed(t)).collect(),
             Self::Nomic(engine) => {
-                let prefixed: Vec<String> = texts
-                    .iter()
-                    .map(|t| embedder::prefix_document_text(t, "nomic-embed-text-v1.5"))
-                    .collect();
+                let prefixed: Vec<String> =
+                    texts.iter().map(|t| embedder::prefix_document_text(t, "nomic-embed-text-v1.5")).collect();
                 engine.embed(&prefixed).expect("nomic doc embed")
             }
         }
@@ -180,9 +173,7 @@ fn locate_nomic_model_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         let home = PathBuf::from(home);
         candidates.push(model_store::model_dir(&home.join(".anchorcore").join("models")));
-        candidates.push(model_store::model_dir(
-            &home.join("Library/Application Support/AnchorCore/models"),
-        ));
+        candidates.push(model_store::model_dir(&home.join("Library/Application Support/AnchorCore/models")));
     }
     candidates.into_iter().find(|d| model_store::ready(d))
 }
@@ -243,10 +234,7 @@ fn eval_path(rel: &str) -> String {
 }
 
 fn req_str(v: &serde_json::Value, key: &str, ctx: &str) -> String {
-    v.get(key)
-        .and_then(|x| x.as_str())
-        .unwrap_or_else(|| panic!("{ctx}: missing string field '{key}'"))
-        .to_string()
+    v.get(key).and_then(|x| x.as_str()).unwrap_or_else(|| panic!("{ctx}: missing string field '{key}'")).to_string()
 }
 
 fn load_golden_manifest() -> (Vec<GoldenDoc>, Vec<GoldenPair>) {
@@ -303,8 +291,7 @@ fn load_golden_manifest() -> (Vec<GoldenDoc>, Vec<GoldenPair>) {
 }
 
 fn load_scale_queries() -> ScaleQueries {
-    let raw =
-        std::fs::read_to_string(eval_path("scale_queries.json")).expect("read scale_queries.json");
+    let raw = std::fs::read_to_string(eval_path("scale_queries.json")).expect("read scale_queries.json");
     let root: serde_json::Value = serde_json::from_str(&raw).expect("parse scale_queries.json");
     let unanswerable = root["unanswerable"]
         .as_array()
@@ -312,11 +299,7 @@ fn load_scale_queries() -> ScaleQueries {
         .iter()
         .map(|q| {
             let id = req_str(q, "id", "unanswerable");
-            UnanswerableQuery {
-                id: id.clone(),
-                category: req_str(q, "category", &id),
-                query: req_str(q, "query", &id),
-            }
+            UnanswerableQuery { id: id.clone(), category: req_str(q, "category", &id), query: req_str(q, "query", &id) }
         })
         .collect();
     let probes = &root["probes"];
@@ -357,23 +340,60 @@ struct PendingDoc {
 }
 
 const POISON_TAGS: &[&str] = &[
-    "deploy", "checkout", "billing", "pagination", "session",
-    "proration", "alert", "flags", "glossary", "escrow",
-    "dunning", "reversal",
+    "deploy",
+    "checkout",
+    "billing",
+    "pagination",
+    "session",
+    "proration",
+    "alert",
+    "flags",
+    "glossary",
+    "escrow",
+    "dunning",
+    "reversal",
 ];
 
 const SHARED_DOMAIN_TERMS: &[&str] = &[
-    "production", "deploy", "checkout", "billing", "cursor", "pagination",
-    "rate", "limits", "alert", "payments", "session", "token",
-    "proration", "flag", "flow", "policy", "schedule", "notice",
-    "settlement", "ledger", "reconciliation", "variance", "gateway",
-    "rollback", "outage", "incident", "runbook", "architecture",
-    "router", "upstream", "timeout", "retries", "merchant", "payout",
+    "production",
+    "deploy",
+    "checkout",
+    "billing",
+    "cursor",
+    "pagination",
+    "rate",
+    "limits",
+    "alert",
+    "payments",
+    "session",
+    "token",
+    "proration",
+    "flag",
+    "flow",
+    "policy",
+    "schedule",
+    "notice",
+    "settlement",
+    "ledger",
+    "reconciliation",
+    "variance",
+    "gateway",
+    "rollback",
+    "outage",
+    "incident",
+    "runbook",
+    "architecture",
+    "router",
+    "upstream",
+    "timeout",
+    "retries",
+    "merchant",
+    "payout",
 ];
 
 const DEPARTMENTS: &[&str] = &[
-    "platform", "payments", "core", "growth", "risk", "finance",
-    "ops", "infra", "data", "support", "catalog", "identity",
+    "platform", "payments", "core", "growth", "risk", "finance", "ops", "infra", "data", "support", "catalog",
+    "identity",
 ];
 
 const DOC_TYPES: &[(&str, &str)] = &[
@@ -417,9 +437,7 @@ fn build_distractor_docs(target_leaf_chunks: usize) -> Vec<PendingDoc> {
         docs.push(PendingDoc {
             external_id: format!("docs/prd/PRD-phoenix-v{v}.md"),
             title: format!("Phoenix Ledger PRD v{v}"),
-            summary: format!(
-                "Phoenix ledger PRD v{v}: merchant payout settlement cutoffs and batch queuing rules."
-            ),
+            summary: format!("Phoenix ledger PRD v{v}: merchant payout settlement cutoffs and batch queuing rules."),
             created_at: format!("2026-0{v}-15 10:00:00"),
             leaves: vec![(content.clone(), content, vec![])],
         });
@@ -430,8 +448,7 @@ fn build_distractor_docs(target_leaf_chunks: usize) -> Vec<PendingDoc> {
     docs.push(PendingDoc {
         external_id: "docs/specs/phoenix-ledger-sla.md".to_string(),
         title: "Phoenix Ledger SLA".to_string(),
-        summary: "Companion SLA for phoenix ledger merchant payout settlement cutoffs and failover."
-            .to_string(),
+        summary: "Companion SLA for phoenix ledger merchant payout settlement cutoffs and failover.".to_string(),
         created_at: "2026-06-01 10:00:00".to_string(),
         leaves: vec![(companion.to_string(), companion.to_string(), vec![])],
     });
@@ -483,12 +500,12 @@ fn build_distractor_docs(target_leaf_chunks: usize) -> Vec<PendingDoc> {
         });
         leaf_count += 1;
     }
-    let exact_router = "# Production edge router policy\nupstream_timeout_ms: 4200\nidle_keepalive_s: 60\nretry_budget_pct: 15\n";
+    let exact_router =
+        "# Production edge router policy\nupstream_timeout_ms: 4200\nidle_keepalive_s: 60\nretry_budget_pct: 15\n";
     docs.push(PendingDoc {
         external_id: "services/edge/prod/router-policy.yml".to_string(),
         title: "router-policy.yml".to_string(),
-        summary: "Edge production router-policy.yml configuring upstream timeout and retry budget."
-            .to_string(),
+        summary: "Edge production router-policy.yml configuring upstream timeout and retry budget.".to_string(),
         created_at: "2026-06-10 08:00:00".to_string(),
         leaves: vec![(exact_router.to_string(), exact_router.to_string(), vec![])],
     });
@@ -502,8 +519,7 @@ fn build_distractor_docs(target_leaf_chunks: usize) -> Vec<PendingDoc> {
     docs.push(PendingDoc {
         external_id: "org/platform/payments/ledger/settlement/reconciliation-guide.md".to_string(),
         title: "Ledger settlement reconciliation guide".to_string(),
-        summary: "How ledger reconciliation handles overnight settlement variance and suspense entries."
-            .to_string(),
+        summary: "How ledger reconciliation handles overnight settlement variance and suspense entries.".to_string(),
         created_at: "2026-04-15 12:00:00".to_string(),
         leaves: vec![(target_reconcile.to_string(), target_reconcile.to_string(), vec![])],
     });
@@ -524,9 +540,7 @@ fn build_distractor_docs(target_leaf_chunks: usize) -> Vec<PendingDoc> {
         docs.push(PendingDoc {
             external_id: format!("{root}/reconciliation-batch-{i:03}.md"),
             title: format!("Ledger reconciliation overnight settlement variance #{i:03}"),
-            summary: format!(
-                "Ledger reconciliation overnight settlement variance summary for batch {i:03}."
-            ),
+            summary: format!("Ledger reconciliation overnight settlement variance summary for batch {i:03}."),
             created_at: "2026-05-20 12:00:00".to_string(),
             leaves: vec![(content.clone(), content, vec![])],
         });
@@ -628,11 +642,7 @@ fn seed_scale_db(
         } else {
             let content = std::fs::read_to_string(eval_path(&format!("corpus/{}", doc.file)))
                 .unwrap_or_else(|_| panic!("missing corpus file {}", doc.file));
-            let leaf_embed = doc
-                .heading
-                .as_ref()
-                .map(|h| format!("{h}\n{content}"))
-                .unwrap_or_else(|| content.clone());
+            let leaf_embed = doc.heading.as_ref().map(|h| format!("{h}\n{content}")).unwrap_or_else(|| content.clone());
             golden_contents.push(content);
             golden_leaf_inputs.push(leaf_embed);
             golden_summary_inputs.push(doc.summary.clone());
@@ -657,9 +667,7 @@ fn seed_scale_db(
     let mut total_summary_chunks = 0usize;
 
     {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .expect("begin immediate");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).expect("begin immediate");
 
         tx.execute(
             "INSERT INTO sources (name, connector, config, label, enabled, last_sync_cursor, error_count, created_at) \
@@ -705,9 +713,8 @@ fn seed_scale_db(
                  VALUES (?1, ?2, ?3, ?4, 'glossary', 'active')",
             )
             .expect("prep vocab");
-        let mut ins_chunk_tag = tx
-            .prepare("INSERT OR IGNORE INTO chunk_tags (chunk_id, tag_id) VALUES (?1, ?2)")
-            .expect("prep chunk_tag");
+        let mut ins_chunk_tag =
+            tx.prepare("INSERT OR IGNORE INTO chunk_tags (chunk_id, tag_id) VALUES (?1, ?2)").expect("prep chunk_tag");
 
         // Insert golden docs first
         for (idx, doc) in golden_docs.iter().enumerate() {
@@ -715,15 +722,7 @@ fn seed_scale_db(
             let hash = format!("golden-{:016x}", fnv1a64(content));
             if doc.caption.is_some() {
                 ins_item
-                    .execute(params![
-                        source_id,
-                        doc.file,
-                        doc.title,
-                        "",
-                        hash,
-                        "image",
-                        "2026-06-01 12:00:00"
-                    ])
+                    .execute(params![source_id, doc.file, doc.title, "", hash, "image", "2026-06-01 12:00:00"])
                     .expect("insert golden image");
                 let item_id = tx.last_insert_rowid();
                 let packed = embedder::pack_single(&golden_leaf_vecs[idx]);
@@ -744,21 +743,11 @@ fn seed_scale_db(
             }
 
             ins_item
-                .execute(params![
-                    source_id,
-                    doc.file,
-                    doc.title,
-                    content,
-                    hash,
-                    "doc",
-                    "2026-06-01 12:00:00"
-                ])
+                .execute(params![source_id, doc.file, doc.title, content, hash, "doc", "2026-06-01 12:00:00"])
                 .expect("insert golden item");
             let item_id = tx.last_insert_rowid();
             for (term, expansion) in &doc.vocab {
-                ins_vocab
-                    .execute(params![term, expansion, item_id, source_id])
-                    .expect("insert vocab");
+                ins_vocab.execute(params![term, expansion, item_id, source_id]).expect("insert vocab");
             }
             ins_sec
                 .execute(params![item_id, doc.title, doc.summary, "2026-06-01 12:00:00"])
@@ -802,15 +791,7 @@ fn seed_scale_db(
             let full_text = doc.leaves.first().map(|l| l.0.as_str()).unwrap_or("");
             let hash = format!("dist-{d_idx:06}-{:016x}", fnv1a64(full_text));
             ins_item
-                .execute(params![
-                    source_id,
-                    doc.external_id,
-                    doc.title,
-                    full_text,
-                    hash,
-                    "doc",
-                    doc.created_at
-                ])
+                .execute(params![source_id, doc.external_id, doc.title, full_text, hash, "doc", doc.created_at])
                 .expect("insert distractor item");
             let item_id = tx.last_insert_rowid();
 
@@ -882,9 +863,7 @@ fn seed_scale_db(
 fn item_externals(conn: &Connection) -> HashMap<i64, String> {
     let mut map = HashMap::new();
     let mut stmt = conn.prepare("SELECT id, external_id FROM ingested_items").expect("items query");
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .expect("items rows");
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).expect("items rows");
     for row in rows.flatten() {
         map.insert(row.0, row.1);
     }
@@ -909,12 +888,7 @@ fn recall_at(ranked: &HashMap<String, usize>, expected: &[String], k: usize) -> 
 }
 
 fn reciprocal_rank(ranked: &HashMap<String, usize>, expected: &[String]) -> f64 {
-    expected
-        .iter()
-        .filter_map(|f| ranked.get(f).copied())
-        .min()
-        .map(|best| 1.0 / best as f64)
-        .unwrap_or(0.0)
+    expected.iter().filter_map(|f| ranked.get(f).copied()).min().map(|best| 1.0 / best as f64).unwrap_or(0.0)
 }
 
 fn percentile_ms(sorted_ms: &[f64], p: f64) -> f64 {
@@ -952,8 +926,7 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
     let emb = ScaleEmbedder::from_env();
     let (_dir, conn, stats) = seed_scale_db(&golden_docs, distractor_chunks, &emb);
     let item_ext = item_externals(&conn);
-    let id_to_file: HashMap<&str, &str> =
-        golden_docs.iter().map(|d| (d.id.as_str(), d.file.as_str())).collect();
+    let id_to_file: HashMap<&str, &str> = golden_docs.iter().map(|d| (d.id.as_str(), d.file.as_str())).collect();
 
     // 1. Golden pairs at k=5 and k=10
     let mut r5_sum = 0.0;
@@ -967,8 +940,7 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
     let mut missed_at_5 = Vec::new();
 
     for pair in &golden_pairs {
-        let expected_files: Vec<String> =
-            pair.expected.iter().map(|id| id_to_file[id.as_str()].to_string()).collect();
+        let expected_files: Vec<String> = pair.expected.iter().map(|id| id_to_file[id.as_str()].to_string()).collect();
         let q_emb = emb.embed_query(&pair.query);
 
         let vec_hits = retrieval::vector_search(&conn, &q_emb, None, 5, true);
@@ -976,21 +948,10 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
         let toc_hits = retrieval::toc_search(&conn, &pair.query, Some(&q_emb), None, 5, true);
 
         let t0 = Instant::now();
-        let fused_5 =
-            retrieval::orchestrate_fusion(&conn, &pair.query, Some(&q_emb), None, 5, 1.0, 365.0, 3, true);
+        let fused_5 = retrieval::orchestrate_fusion(&conn, &pair.query, Some(&q_emb), None, 5, 1.0, 365.0, 3, true);
         latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
-        let fused_10 = retrieval::orchestrate_fusion(
-            &conn,
-            &pair.query,
-            Some(&q_emb),
-            None,
-            10,
-            1.0,
-            365.0,
-            3,
-            true,
-        );
+        let fused_10 = retrieval::orchestrate_fusion(&conn, &pair.query, Some(&q_emb), None, 10, 1.0, 365.0, 3, true);
 
         let vr5 = recall_at(&best_ranks(&vec_hits, &item_ext), &expected_files, 5);
         let kr5 = recall_at(&best_ranks(&kw_hits, &item_ext), &expected_files, 5);
@@ -1033,19 +994,16 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
     for uq in &scale_queries.unanswerable {
         let q_emb = emb.embed_query(&uq.query);
         let t0 = Instant::now();
-        let hits =
-            retrieval::orchestrate_fusion(&conn, &uq.query, Some(&q_emb), None, 5, 1.0, 365.0, 3, true);
+        let hits = retrieval::orchestrate_fusion(&conn, &uq.query, Some(&q_emb), None, 5, 1.0, 365.0, 3, true);
         latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
         let abstained = hits.is_empty() || !retrieval::passes_relevance_gate(&hits);
         if abstained {
             abstained_total += 1;
         } else {
-            let top = hits[0]
-                .item_id
-                .and_then(|id| item_ext.get(&id).cloned())
-                .unwrap_or_else(|| "?".to_string());
-            false_positives.push(format!("{}(top={},kw={},cos={:?})", uq.id, top, hits[0].keyword_matched, hits[0].cosine));
+            let top = hits[0].item_id.and_then(|id| item_ext.get(&id).cloned()).unwrap_or_else(|| "?".to_string());
+            false_positives
+                .push(format!("{}(top={},kw={},cos={:?})", uq.id, top, hits[0].keyword_matched, hits[0].cosine));
         }
         if uq.category == "zero_overlap" {
             zero_total += 1;
@@ -1063,8 +1021,7 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
     let n_unans = scale_queries.unanswerable.len() as f64;
     let abstention_rate = abstained_total as f64 / n_unans;
     let false_positive_rate = 1.0 - abstention_rate;
-    let zero_overlap_abstention =
-        if zero_total > 0 { zero_abstained as f64 / zero_total as f64 } else { 1.0 };
+    let zero_overlap_abstention = if zero_total > 0 { zero_abstained as f64 / zero_total as f64 } else { 1.0 };
     let partial_overlap_abstention =
         if partial_total > 0 { partial_abstained as f64 / partial_total as f64 } else { 1.0 };
 
@@ -1081,16 +1038,11 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
         3,
         true,
     );
-    let nd_files: Vec<String> = nd_hits
-        .iter()
-        .filter_map(|h| h.item_id.and_then(|id| item_ext.get(&id).cloned()))
-        .collect();
-    let near_dup_slots_in_top5 = nd_files
-        .iter()
-        .filter(|f| f.starts_with(&scale_queries.near_dup.cluster_prefix))
-        .count();
-    let near_dup_companion_in_top5 =
-        nd_files.iter().any(|f| f == &scale_queries.near_dup.companion_file);
+    let nd_files: Vec<String> =
+        nd_hits.iter().filter_map(|h| h.item_id.and_then(|id| item_ext.get(&id).cloned())).collect();
+    let near_dup_slots_in_top5 =
+        nd_files.iter().filter(|f| f.starts_with(&scale_queries.near_dup.cluster_prefix)).count();
+    let near_dup_companion_in_top5 = nd_files.iter().any(|f| f == &scale_queries.near_dup.companion_file);
 
     // 4. R51.9a probe: filename_boost `LIMIT 25` truncation
     let fl_emb = emb.embed_query(&scale_queries.filename_limit.query);
@@ -1135,8 +1087,7 @@ fn run_scale_eval(distractor_chunks: usize) -> ScaleReport {
         .filter(|ext| ext.starts_with(&scale_queries.path_prefix.path_prefix))
         .take(5)
         .collect();
-    let path_prefix_target_survived =
-        pp_filtered.iter().any(|f| f == &scale_queries.path_prefix.target_file);
+    let path_prefix_target_survived = pp_filtered.iter().any(|f| f == &scale_queries.path_prefix.target_file);
 
     // Latency stats
     latencies_ms.sort_by(|a, b| a.total_cmp(b));

@@ -40,7 +40,7 @@ const SETTINGS: AppSettings = {
   answer_reasoning_effort: "none",
   answer_api_key: "",
   embed_api_key: "",
-  llm_mode: "local",
+  llm_mode: "model",
   embed_provider: "auto",
 };
 
@@ -78,7 +78,7 @@ describe("ModeStep BYO cloud onboarding (R51.18)", () => {
       root!.render(
         <ModeStep
           state={ONBOARDING}
-          mode="local"
+          mode="model"
           embedModel="nomic-embed-text"
           onMode={onMode}
           recheck={async () => {}}
@@ -101,7 +101,7 @@ describe("ModeStep BYO cloud onboarding (R51.18)", () => {
     });
     await flush();
 
-    expect(onMode).toHaveBeenCalledWith("local");
+    expect(onMode).toHaveBeenCalledWith("model");
     expect(container.textContent).toContain("OpenAI-compatible answer endpoint");
     expect(container.textContent).toContain("Save & test");
   });

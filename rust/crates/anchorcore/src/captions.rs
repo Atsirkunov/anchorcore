@@ -82,14 +82,17 @@ fn invalid(msg: &str) -> PatchError {
 // ----- targets -----
 
 fn section_target(conn: &Connection, id: i64) -> Result<(i64, Value), PatchError> {
-    let row: Option<(i64, String)> = conn.query_row("SELECT item_id, path FROM sections WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let row: Option<(i64, String)> = conn
+        .query_row("SELECT item_id, path FROM sections WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
     let (item, path) = row.ok_or_else(|| invalid("target section not found"))?;
     Ok((item, json!({"section": path})))
 }
 
 fn entity_target(conn: &Connection, id: i64) -> Result<(i64, Value), PatchError> {
-    let row: Option<(Option<i64>, String)> =
-        conn.query_row("SELECT item_id, COALESCE(uid,'') FROM entities WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let row: Option<(Option<i64>, String)> = conn
+        .query_row("SELECT item_id, COALESCE(uid,'') FROM entities WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
     match row {
         Some((Some(item), uid)) if !uid.is_empty() => Ok((item, json!({"entity": uid}))),
         Some(_) => Err(invalid("target entity has no document")),
@@ -109,8 +112,11 @@ fn store_target(conn: &Connection, source_id: i64, t: &TargetIn) -> Result<Strin
         (_, Some(id)) => entity_target(conn, id)?,
         _ => (t.item_id.unwrap_or_default(), json!({})),
     };
-    let row: Option<(i64, String)> =
-        conn.query_row("SELECT source_id, COALESCE(uid,'') FROM ingested_items WHERE id=?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let row: Option<(i64, String)> = conn
+        .query_row("SELECT source_id, COALESCE(uid,'') FROM ingested_items WHERE id=?1", [item_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
     let (item_source, item_uid) = row.ok_or_else(|| invalid("target item not found"))?;
     if item_source != source_id {
         return Err(invalid("target must be in the image's own source"));
@@ -123,9 +129,17 @@ fn store_target(conn: &Connection, source_id: i64, t: &TargetIn) -> Result<Strin
 /// A target that no longer resolves falls back to its item, then to the
 /// image's own item and section; `own_crumb` (a PDF image's `p. N`) names
 /// that place more precisely than the section path.
-fn resolve_target(conn: &Connection, stored: &str, own_item: i64, own_section: Option<i64>, own_crumb: Option<&str>) -> (i64, Option<i64>, String) {
+fn resolve_target(
+    conn: &Connection,
+    stored: &str,
+    own_item: i64,
+    own_section: Option<i64>,
+    own_crumb: Option<&str>,
+) -> (i64, Option<i64>, String) {
     let own = || {
-        let path = own_section.and_then(|id| conn.query_row("SELECT path FROM sections WHERE id=?1", [id], |r| r.get::<_, String>(0)).ok());
+        let path = own_section.and_then(|id| {
+            conn.query_row("SELECT path FROM sections WHERE id=?1", [id], |r| r.get::<_, String>(0)).ok()
+        });
         let crumb = own_crumb.map(str::to_string).or(path).unwrap_or_default();
         (own_item, own_section, crumb)
     };
@@ -139,9 +153,11 @@ fn resolve_target(conn: &Connection, stored: &str, own_item: i64, own_section: O
         return own();
     };
     let section = t["section"].as_str().and_then(|p| {
-        conn.query_row("SELECT id, path FROM sections WHERE item_id=?1 AND path=?2 ORDER BY level, id LIMIT 1", params![item, p], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
+        conn.query_row(
+            "SELECT id, path FROM sections WHERE item_id=?1 AND path=?2 ORDER BY level, id LIMIT 1",
+            params![item, p],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
         .ok()
     });
     match section {
@@ -185,7 +201,14 @@ pub fn materialize(conn: &Connection, asset_id: i64) -> Result<(), String> {
 
 /// Update in place (keeping the vector when content + path are unchanged),
 /// else insert.
-fn write_caption_chunk(conn: &Connection, chunk_uid: &str, (item, section): (i64, Option<i64>), path: &str, source_ref: &str, caption: &str) -> Result<(), String> {
+fn write_caption_chunk(
+    conn: &Connection,
+    chunk_uid: &str,
+    (item, section): (i64, Option<i64>),
+    path: &str,
+    source_ref: &str,
+    caption: &str,
+) -> Result<(), String> {
     let ident_tokens = crate::retrieval::ident_tokens_for_content(caption);
     let changed = conn
         .execute(
@@ -215,7 +238,8 @@ pub fn refresh_for_item(conn: &Connection, item_id: i64) -> Result<(), String> {
              OR (CASE WHEN json_valid(a.manual_target) THEN json_extract(a.manual_target, '$.item') END) = (SELECT uid FROM ingested_items WHERE id = ?1))",
         )
         .map_err(|e| e.to_string())?;
-    let ids: Vec<i64> = stmt.query_map([item_id], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(|r| r.ok()).collect();
+    let ids: Vec<i64> =
+        stmt.query_map([item_id], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(|r| r.ok()).collect();
     ids.into_iter().try_for_each(|id| materialize(conn, id))
 }
 
@@ -320,8 +344,25 @@ const LIST_FROM: &str = "FROM assets a JOIN ingested_items i ON i.id = a.item_id
 /// Output names of `LIST_COLUMNS`, in order (`stored` and
 /// `manual_target` are rewritten into `url` and `target`).
 const LIST_NAMES: &[&str] = &[
-    "asset_id", "item_id", "source_id", "source_name", "origin", "src", "path", "mime", "w", "h", "size",
-    "stored", "alt", "caption", "context", "attribution", "manual_caption", "manual_target", "updated_at",
+    "asset_id",
+    "item_id",
+    "source_id",
+    "source_name",
+    "origin",
+    "src",
+    "path",
+    "mime",
+    "w",
+    "h",
+    "size",
+    "stored",
+    "alt",
+    "caption",
+    "context",
+    "attribution",
+    "manual_caption",
+    "manual_target",
+    "updated_at",
 ];
 
 fn json_col(v: rusqlite::types::ValueRef) -> Value {
@@ -340,7 +381,8 @@ fn target_view(conn: &Connection, stored: &str, own_item: i64) -> Value {
         return Value::Null;
     }
     let (item, section, path) = resolve_target(conn, stored, own_item, None, None);
-    let title: String = conn.query_row("SELECT title FROM ingested_items WHERE id=?1", [item], |r| r.get(0)).unwrap_or_default();
+    let title: String =
+        conn.query_row("SELECT title FROM ingested_items WHERE id=?1", [item], |r| r.get(0)).unwrap_or_default();
     json!({"item_id": item, "section_id": section, "section_path": path, "item_title": title})
 }
 
@@ -376,10 +418,7 @@ fn blocked_media_reasons(conn: &Connection, attribution: &str, source_id: Option
             Ok((crate::common::gate_label(r, 0), crate::common::gate_marked(r, 1)))
         })
         .map_err(|e| e.to_string())?;
-    Ok(rows
-        .flatten()
-        .filter_map(|(label, marked)| crate::common::cloud_gate_reason(&label, marked))
-        .collect())
+    Ok(rows.flatten().filter_map(|(label, marked)| crate::common::cloud_gate_reason(&label, marked)).collect())
 }
 
 /// `GET /media`: one attribution (default `none`, `all` for every asset),

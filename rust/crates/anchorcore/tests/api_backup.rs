@@ -5,7 +5,7 @@ mod common;
 
 use common::TestServer;
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// 1×1 PNG header; the tail is padded with incompressible bytes so the
 /// exported archive (deflate) stays over 10 MB.

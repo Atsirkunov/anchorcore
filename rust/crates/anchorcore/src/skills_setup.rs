@@ -31,11 +31,7 @@ const SETUP_SKILL_MD: &str = include_str!("../../../../.agents/skills/anchorcore
 const SEARCH_SKILL_MD: &str = include_str!("../../../../.agents/skills/ask-docs/SKILL.md");
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn join_many(home: &Path, parts: &[&str]) -> PathBuf {
@@ -48,17 +44,8 @@ fn join_many(home: &Path, parts: &[&str]) -> PathBuf {
 
 // --- per-client skills-dir matrix (the allowlist) ---
 
-const CLIENT_IDS: [&str; 9] = [
-    "claude-code",
-    "claude-desktop",
-    "cursor",
-    "antigravity",
-    "windsurf",
-    "vscode",
-    "zed",
-    "opencode",
-    "codex",
-];
+const CLIENT_IDS: [&str; 9] =
+    ["claude-code", "claude-desktop", "cursor", "antigravity", "windsurf", "vscode", "zed", "opencode", "codex"];
 
 fn claude_desktop_subpath() -> Option<Vec<&'static str>> {
     if cfg!(windows) {
@@ -164,16 +151,10 @@ fn client_detected(id: &str) -> bool {
     }
     if cfg!(windows) {
         if let Some(parts) = windows_appdata_marker(id) {
-            return std::env::var("APPDATA")
-                .ok()
-                .map(|a| join_many(Path::new(&a), &parts).exists())
-                .unwrap_or(false);
+            return std::env::var("APPDATA").ok().map(|a| join_many(Path::new(&a), &parts).exists()).unwrap_or(false);
         }
     }
-    home_dir()
-        .zip(client_home_marker(id))
-        .map(|(home, parts)| join_many(&home, &parts).exists())
-        .unwrap_or(false)
+    home_dir().zip(client_home_marker(id)).map(|(home, parts)| join_many(&home, &parts).exists()).unwrap_or(false)
 }
 
 // --- skills ---
@@ -279,7 +260,10 @@ fn install_search_at(root: &Path, handle: &str) -> Result<(PathBuf, InstallOutco
     let path = root.join(handle).join("SKILL.md");
     if let Ok(existing) = std::fs::read_to_string(&path) {
         if !is_our_search_copy(&existing) {
-            return Err(format!("'{handle}' already holds a different skill ({}) — pick another handle", path.display()));
+            return Err(format!(
+                "'{handle}' already holds a different skill ({}) — pick another handle",
+                path.display()
+            ));
         }
     }
     let outcome = install_skill_file(&path, &personalize_search(handle))?;
@@ -460,7 +444,8 @@ mod tests {
     }
 
     fn repo_skill_bytes(name: &str) -> Vec<u8> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../.agents/skills/{name}/SKILL.md"));
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../.agents/skills/{name}/SKILL.md"));
         std::fs::read(&path).unwrap()
     }
 
@@ -537,11 +522,22 @@ mod tests {
         let root = home.path().join("skills");
         // An install from an older build (pre-marker, old name).
         std::fs::create_dir_all(root.join("anchorcore-search")).unwrap();
-        std::fs::write(root.join("anchorcore-search/SKILL.md"), "---\nname: anchorcore-search\ndescription: old\n---\nbody").unwrap();
+        std::fs::write(
+            root.join("anchorcore-search/SKILL.md"),
+            "---\nname: anchorcore-search\ndescription: old\n---\nbody",
+        )
+        .unwrap();
         let (path, _, retired) = install_search_at(&root, "kb").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\nname: kb\n") && text.contains("`/kb what did we decide"), "personalised name + example");
-        assert_eq!(text.replace("\nname: kb\n", "\nname: ask-docs\n").replace("`/kb ", "`/ask-docs "), SEARCH_SKILL_MD, "nothing else changes");
+        assert!(
+            text.contains("\nname: kb\n") && text.contains("`/kb what did we decide"),
+            "personalised name + example"
+        );
+        assert_eq!(
+            text.replace("\nname: kb\n", "\nname: ask-docs\n").replace("`/kb ", "`/ask-docs "),
+            SEARCH_SKILL_MD,
+            "nothing else changes"
+        );
         assert_eq!(retired, vec![root.join("anchorcore-search/SKILL.md.anchorcore.bak")]);
         assert!(!root.join("anchorcore-search/SKILL.md").exists(), "the old copy no longer loads");
         // Back to the default: the custom copy is retired in turn.
@@ -559,7 +555,10 @@ mod tests {
         std::fs::write(root.join("notes/SKILL.md"), "---\nname: notes\n---\nsomeone else's").unwrap();
         let err = install_search_at(&root, "notes").err().expect("refused");
         assert!(err.contains("different skill"), "{err}");
-        assert_eq!(std::fs::read_to_string(root.join("notes/SKILL.md")).unwrap(), "---\nname: notes\n---\nsomeone else's");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/SKILL.md")).unwrap(),
+            "---\nname: notes\n---\nsomeone else's"
+        );
     }
 
     #[test]

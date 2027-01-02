@@ -128,33 +128,18 @@ fn passphrase_from_env(env_name: &str) -> Result<Option<String>, String> {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| e.to_string())
+    reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())
 }
 
 fn auth_token_from_env() -> Option<String> {
-    std::env::var("ANCHOR_AUTH_TOKEN")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    std::env::var("ANCHOR_AUTH_TOKEN").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 async fn server_auth_enabled(client: &reqwest::Client, base: &str) -> bool {
-    let Ok(resp) = client
-        .get(format!("{base}/auth/status"))
-        .timeout(Duration::from_millis(800))
-        .send()
-        .await
-    else {
+    let Ok(resp) = client.get(format!("{base}/auth/status")).timeout(Duration::from_millis(800)).send().await else {
         return false;
     };
-    resp.json::<Value>()
-        .await
-        .ok()
-        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-        .unwrap_or(false)
+    resp.json::<Value>().await.ok().and_then(|v| v.get("enabled").and_then(Value::as_bool)).unwrap_or(false)
 }
 
 /// The running app's base URL, if one answers `/health`. `ANCHOR_BACKEND_URL`
@@ -180,11 +165,7 @@ async fn api_base(port: u16) -> Option<String> {
     let client = client().ok()?;
     let has_token = auth_token_from_env().is_some();
     for base in candidates {
-        let probe = client
-            .get(format!("{}/health", base))
-            .timeout(Duration::from_millis(800))
-            .send()
-            .await;
+        let probe = client.get(format!("{}/health", base)).timeout(Duration::from_millis(800)).send().await;
         if probe.map(|r| r.status().is_success()).unwrap_or(false) {
             if override_url.is_none() && !has_token && server_auth_enabled(&client, &base).await {
                 return None;
@@ -235,10 +216,7 @@ async fn export_via_api(base: &str, opts: &ExportOptions, out: &Option<PathBuf>)
     use std::io::Write as _;
     let client = client()?;
     let token = csrf_token(&client, base).await?;
-    let mut req = client
-        .post(format!("{}/backup/export", base))
-        .header("x-csrf-token", token)
-        .json(opts);
+    let mut req = client.post(format!("{}/backup/export", base)).header("x-csrf-token", token).json(opts);
     if let Some(bearer) = auth_token_from_env() {
         req = req.bearer_auth(bearer);
     }
@@ -291,7 +269,10 @@ async fn export_direct(data_dir: &Path, opts: &ExportOptions, out: &Option<PathB
         None => res.path.clone(),
     };
     if res.needs_secret > 0 {
-        println!("{} source credential(s) must be re-entered after import (needs_secret in the manifest).", res.needs_secret);
+        println!(
+            "{} source credential(s) must be re-entered after import (needs_secret in the manifest).",
+            res.needs_secret
+        );
     }
     Ok(path)
 }
@@ -307,7 +288,10 @@ pub async fn run_export(data_dir: &Path, port: u16, args: ExportArgs) -> i32 {
         }
     };
     if args.include_secrets && passphrase.is_none() {
-        eprintln!("error: --include-secrets needs a passphrase in ${} (never pass it as an argument)", args.passphrase_env);
+        eprintln!(
+            "error: --include-secrets needs a passphrase in ${} (never pass it as an argument)",
+            args.passphrase_env
+        );
         return 1;
     }
     let opts = ExportOptions {
@@ -405,10 +389,7 @@ async fn import_via_api(base: &str, file: &Path, opts: &ImportOptions) -> Result
     let form = reqwest::multipart::Form::new()
         .text("options", serde_json::to_string(opts).map_err(|e| e.to_string())?)
         .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-    let mut req = client
-        .post(format!("{}/backup/import", base))
-        .header("x-csrf-token", token)
-        .multipart(form);
+    let mut req = client.post(format!("{}/backup/import", base)).header("x-csrf-token", token).multipart(form);
     if let Some(bearer) = auth_token_from_env() {
         req = req.bearer_auth(bearer);
     }

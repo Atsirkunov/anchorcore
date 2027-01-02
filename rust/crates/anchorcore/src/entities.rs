@@ -102,7 +102,11 @@ fn entity_gate(row: &rusqlite::Row) -> (String, bool) {
     (crate::common::gate_label(row, 17), crate::common::gate_marked(row, 18))
 }
 
-pub async fn list_handler(State(state): State<AppState>, Query(q): Query<ListQuery>, headers: HeaderMap) -> Json<Value> {
+pub async fn list_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> Json<Value> {
     let data_dir = state.data_dir.clone();
     let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
@@ -132,9 +136,7 @@ pub async fn list_handler(State(state): State<AppState>, Query(q): Query<ListQue
             Err(_) => return (Value::Array(vec![]), Vec::new()),
         };
         let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt
-            .query_map(param_refs.as_slice(), |r| Ok((entity_json_from_row(r)?, entity_gate(r))))
-            .unwrap();
+        let rows = stmt.query_map(param_refs.as_slice(), |r| Ok((entity_json_from_row(r)?, entity_gate(r)))).unwrap();
         // R35.5: the list carries window text, so a gated caller loses the
         // Sensitive rows (not the whole list) — one audit event per request.
         let open = gate.open();
@@ -200,7 +202,9 @@ fn validate_patch(
             if !VALID_KINDS.contains(&k.as_str()) {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({"detail": format!("invalid entity kind {raw:?}; expected one of {}", VALID_KINDS.join(", "))})),
+                    Json(
+                        serde_json::json!({"detail": format!("invalid entity kind {raw:?}; expected one of {}", VALID_KINDS.join(", "))}),
+                    ),
                 ));
             }
             Some(k)
@@ -213,13 +217,17 @@ fn validate_patch(
             if !VALID_STATUSES.contains(&s.as_str()) {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({"detail": format!("invalid entity status {raw:?}; expected one of {}", VALID_STATUSES.join(", "))})),
+                    Json(
+                        serde_json::json!({"detail": format!("invalid entity status {raw:?}; expected one of {}", VALID_STATUSES.join(", "))}),
+                    ),
                 ));
             }
             if s == "verified" && !ui_caller {
                 return Err((
                     StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({"detail": "Only a person at the AnchorCore app UI can mark an entity verified"})),
+                    Json(
+                        serde_json::json!({"detail": "Only a person at the AnchorCore app UI can mark an entity verified"}),
+                    ),
                 ));
             }
             Some(s)
@@ -636,7 +644,11 @@ fn expand_context(full_text: &str, window_text: &str, window_index: Option<i64>)
 
 /// R35.5: the expanded context is the item's full bytes — one byte gate
 /// (a missing item reads as internal, as before).
-fn gate_context_item(conn: &rusqlite::Connection, item_id: i64, gate: &crate::read_gate::Gate) -> Result<(), crate::read_gate::ReadRefusal> {
+fn gate_context_item(
+    conn: &rusqlite::Connection,
+    item_id: i64,
+    gate: &crate::read_gate::Gate,
+) -> Result<(), crate::read_gate::ReadRefusal> {
     if let Some((label, marked)) = crate::read_gate::item_sensitivity(conn, item_id) {
         gate.check_bytes(&label, marked)?;
     }
@@ -652,15 +664,21 @@ pub async fn context_handler(
     let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
-        let mut stmt = conn.prepare("SELECT id, item_id, source_ref, window_text, window_index, summary FROM entities WHERE id = ?1").unwrap();
-        let row: Result<(i64,i64,String,String,Option<i64>,String), _> = stmt.query_row([entity_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)));
+        let mut stmt = conn
+            .prepare("SELECT id, item_id, source_ref, window_text, window_index, summary FROM entities WHERE id = ?1")
+            .unwrap();
+        let row: Result<(i64, i64, String, String, Option<i64>, String), _> =
+            stmt.query_row([entity_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)));
         let (eid, item_id, source_ref, window_text, window_index, summary) = match row {
             Ok(v) => v,
             Err(_) => return Err(crate::read_gate::ReadRefusal::NotFound("Entity not found")),
         };
         gate_context_item(&conn, item_id, &gate)?;
         // item
-        let item_row: Result<(String, String, i64), _> = conn.query_row("SELECT title, text, source_id FROM ingested_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        let item_row: Result<(String, String, i64), _> =
+            conn.query_row("SELECT title, text, source_id FROM ingested_items WHERE id = ?1", [item_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            });
         let (item_title, full_text, source_id) = match item_row {
             Ok(v) => v,
             Err(_) => {
@@ -677,7 +695,8 @@ pub async fn context_handler(
                 }))
             }
         };
-        let source_name: Option<String> = conn.query_row("SELECT name FROM sources WHERE id = ?1", [source_id], |r| r.get(0)).ok();
+        let source_name: Option<String> =
+            conn.query_row("SELECT name FROM sources WHERE id = ?1", [source_id], |r| r.get(0)).ok();
         let (before, after) = expand_context(&full_text, &window_text, window_index);
         Ok(serde_json::json!({
             "entity_id": eid,
@@ -690,7 +709,9 @@ pub async fn context_handler(
             "highlight": summary,
             "item_title": item_title
         }))
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     match result {
         Ok(v) => Ok(Json(v)),
         Err(r) => Err(crate::read_gate::into_api_error(&state.data_dir, r).await),
@@ -717,8 +738,13 @@ mod tests {
         // One sensitive source with one entity carrying window text.
         conn.execute("INSERT INTO sources (connector, name, label) VALUES ('folder','sen','sensitive')", []).unwrap();
         let sid: i64 = conn.query_row("SELECT id FROM sources WHERE name='sen'", [], |r| r.get(0)).unwrap();
-        conn.execute("INSERT INTO ingested_items (source_id, content_hash, title, text) VALUES (?1,'h','t','moonvault sealed')", [sid]).unwrap();
-        let item: i64 = conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0)).unwrap();
+        conn.execute(
+            "INSERT INTO ingested_items (source_id, content_hash, title, text) VALUES (?1,'h','t','moonvault sealed')",
+            [sid],
+        )
+        .unwrap();
+        let item: i64 =
+            conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0)).unwrap();
         conn.execute("INSERT INTO entities (item_id, kind, summary, window_text) VALUES (?1,'decision','moonvault','moonvault sealed text')", [item]).unwrap();
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
         AppState {
@@ -744,25 +770,42 @@ mod tests {
         let eid = sensitive_eid(&state);
         let db_path = crate::db::resolve_db_path(&state.data_dir);
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("UPDATE ingested_items SET doc_type='code' WHERE id=(SELECT item_id FROM entities WHERE id=?1)", [eid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET doc_type='code' WHERE id=(SELECT item_id FROM entities WHERE id=?1)",
+            [eid],
+        )
+        .unwrap();
         drop(conn);
-        let Json(v) = get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
+        let Json(v) =
+            get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
         assert_eq!(v.get("doc_type").and_then(|d| d.as_str()), Some("code"));
         assert_eq!(v.get("item_sensitive").and_then(|b| b.as_bool()), Some(true), "sensitive label reads effective");
         // Relabel to internal: the effective state flips instantly (never copied).
         let conn2 = crate::db::init_db(&db_path).unwrap();
         conn2.execute("UPDATE sources SET label='internal' WHERE name='sen'", []).unwrap();
         drop(conn2);
-        let Json(v2) = get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
+        let Json(v2) =
+            get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
         assert_eq!(v2.get("item_sensitive").and_then(|b| b.as_bool()), Some(false));
         // The override escalates whatever the label; clearing restores inherit.
         let conn3 = crate::db::init_db(&db_path).unwrap();
-        conn3.execute("UPDATE ingested_items SET sensitive_override=1 WHERE id=(SELECT item_id FROM entities WHERE id=?1)", [eid]).unwrap();
+        conn3
+            .execute(
+                "UPDATE ingested_items SET sensitive_override=1 WHERE id=(SELECT item_id FROM entities WHERE id=?1)",
+                [eid],
+            )
+            .unwrap();
         drop(conn3);
-        let Json(v3) = get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
+        let Json(v3) =
+            get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
         assert_eq!(v3.get("item_sensitive").and_then(|b| b.as_bool()), Some(true));
         let conn4 = crate::db::init_db(&db_path).unwrap();
-        conn4.execute("UPDATE ingested_items SET sensitive_override=NULL WHERE id=(SELECT item_id FROM entities WHERE id=?1)", [eid]).unwrap();
+        conn4
+            .execute(
+                "UPDATE ingested_items SET sensitive_override=NULL WHERE id=(SELECT item_id FROM entities WHERE id=?1)",
+                [eid],
+            )
+            .unwrap();
         drop(conn4);
         let Json(v4) = get_handler(State(state), Path(eid), HeaderMap::default()).await.expect("get must succeed");
         assert_eq!(v4.get("item_sensitive").and_then(|b| b.as_bool()), Some(false));
@@ -775,12 +818,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = gate_state(&dir, false);
         let eid = sensitive_eid(&state);
-        let Json(v) = get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
+        let Json(v) =
+            get_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.expect("get must succeed");
         assert!(v.get("item_id").and_then(|i| i.as_i64()).is_some(), "item link always present");
         assert_eq!(v.get("chunk_id"), Some(&Value::Null), "chunk link null until stored");
         let db_path = crate::db::resolve_db_path(&state.data_dir);
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("INSERT INTO chunks (entity_id, kind, source_ref, content) VALUES (?1,'entity','ref','moonvault')", [eid]).unwrap();
+        conn.execute(
+            "INSERT INTO chunks (entity_id, kind, source_ref, content) VALUES (?1,'entity','ref','moonvault')",
+            [eid],
+        )
+        .unwrap();
         let cid = conn.last_insert_rowid();
         drop(conn);
         let Json(v2) = get_handler(State(state), Path(eid), HeaderMap::default()).await.expect("get must succeed");
@@ -795,20 +843,25 @@ mod tests {
         let db_path = crate::db::resolve_db_path(&state.data_dir);
         let conn = crate::db::init_db(&db_path).unwrap();
         let item: i64 = conn.query_row("SELECT item_id FROM entities WHERE id=?1", [a], |r| r.get(0)).unwrap();
-        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','code choice')", [item]).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','code choice')", [item])
+            .unwrap();
         let b = conn.last_insert_rowid();
         drop(conn);
         // flag a→b
-        let payload = ConflictPayload { other_entity_id: Some(b), note: Some("code uses sessions, doc says JWT".to_string()) };
-        let (status, Json(v)) = conflict_create_handler(State(state.clone()), Path(a), Json(payload)).await.expect("flag must succeed");
+        let payload =
+            ConflictPayload { other_entity_id: Some(b), note: Some("code uses sessions, doc says JWT".to_string()) };
+        let (status, Json(v)) =
+            conflict_create_handler(State(state.clone()), Path(a), Json(payload)).await.expect("flag must succeed");
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(v.get("kind").and_then(|k| k.as_str()), Some("conflicts_with"));
         // visible from both directions with the note
-        let Json(list_a) = conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default()).await.expect("list a");
+        let Json(list_a) =
+            conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default()).await.expect("list a");
         assert_eq!(list_a.as_array().map(|l| l.len()), Some(1));
         assert_eq!(list_a[0].get("other_entity_id").and_then(|i| i.as_i64()), Some(b));
         assert_eq!(list_a[0].get("note").and_then(|n| n.as_str()), Some("code uses sessions, doc says JWT"));
-        let Json(list_b) = conflicts_list_handler(State(state.clone()), Path(b), HeaderMap::default()).await.expect("list b");
+        let Json(list_b) =
+            conflicts_list_handler(State(state.clone()), Path(b), HeaderMap::default()).await.expect("list b");
         assert_eq!(list_b[0].get("other_entity_id").and_then(|i| i.as_i64()), Some(a));
         // duplicate in either direction → 409
         let dup = ConflictPayload { other_entity_id: Some(a), note: None };
@@ -819,7 +872,9 @@ mod tests {
         // unflag from the other side works (direction-insensitive)
         let Json(del) = conflict_delete_handler(State(state.clone()), Path((b, a))).await.expect("unflag must succeed");
         assert_eq!(del.get("deleted").and_then(|d| d.as_bool()), Some(true));
-        let Json(list_empty) = conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default()).await.expect("list after unflag");
+        let Json(list_empty) = conflicts_list_handler(State(state.clone()), Path(a), HeaderMap::default())
+            .await
+            .expect("list after unflag");
         assert_eq!(list_empty.as_array().map(|l| l.len()), Some(0));
     }
 
@@ -873,12 +928,19 @@ mod tests {
             Ok(_) => panic!("agent context must be refused"),
         }
         let Json(_) = get_handler(State(state.clone()), Path(eid), ui_headers()).await.expect("UI get must succeed");
-        let Json(ctx) = context_handler(State(state.clone()), Path(eid), ui_headers()).await.expect("UI context must succeed");
+        let Json(ctx) =
+            context_handler(State(state.clone()), Path(eid), ui_headers()).await.expect("UI context must succeed");
         assert!(ctx.get("full_text").and_then(|t| t.as_str()).is_some_and(|t| t.contains("moonvault")), "{ctx}");
         // Lists drop the row for agents, keep it for the UI.
-        let Json(agent) = list_handler(State(state.clone()), Query(ListQuery { kind: None, status: None, limit: None }), HeaderMap::default()).await;
+        let Json(agent) = list_handler(
+            State(state.clone()),
+            Query(ListQuery { kind: None, status: None, limit: None }),
+            HeaderMap::default(),
+        )
+        .await;
         assert!(agent.as_array().unwrap().iter().all(|e| e["id"] != eid), "{agent}");
-        let Json(ui) = list_handler(State(state), Query(ListQuery { kind: None, status: None, limit: None }), ui_headers()).await;
+        let Json(ui) =
+            list_handler(State(state), Query(ListQuery { kind: None, status: None, limit: None }), ui_headers()).await;
         assert!(ui.as_array().unwrap().iter().any(|e| e["id"] == eid), "{ui}");
     }
 
@@ -889,28 +951,50 @@ mod tests {
         let eid = sensitive_eid(&state);
         // R50.13: bad kind / bad status → 422.
         let bad_kind = UpdatePayload { kind: Some("bogus".into()), status: None, owner: None };
-        assert_eq!(patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_kind)).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_kind)).await.unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         let bad_status = UpdatePayload { kind: None, status: Some("approved_magic".into()), owner: None };
-        assert_eq!(patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_status)).await.unwrap_err().0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(bad_status)).await.unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         // R50.13: non-UI verified → 403; UI verified → 200 with full fields.
         let ver = UpdatePayload { kind: None, status: Some("verified".into()), owner: None };
-        assert_eq!(patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(ver)).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(ver)).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
         let ver_ui = UpdatePayload { kind: None, status: Some("verified".into()), owner: None };
         let Json(v_ui) = patch_handler(State(state.clone()), Path(eid), ui_headers(), Json(ver_ui)).await.unwrap();
         assert_eq!(v_ui["status"], "verified");
         assert!(v_ui["window_text"].as_str().is_some_and(|w| w.contains("moonvault")));
         // R50.9: gated PATCH {} and POST /dispute return metadata only (no text bytes).
         let noop = UpdatePayload { kind: None, status: None, owner: None };
-        let Json(v_agent) = patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(noop)).await.unwrap();
-        assert!(v_agent.get("window_text").is_none() && v_agent.get("summary").is_none() && v_agent.get("reasoning").is_none(), "{v_agent}");
+        let Json(v_agent) =
+            patch_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(noop)).await.unwrap();
+        assert!(
+            v_agent.get("window_text").is_none()
+                && v_agent.get("summary").is_none()
+                && v_agent.get("reasoning").is_none(),
+            "{v_agent}"
+        );
         let disp = DisputePayload { reason: Some("check".into()), user: Some("bot".into()) };
-        let Json(v_disp) = dispute_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(disp)).await.unwrap();
+        let Json(v_disp) =
+            dispute_handler(State(state.clone()), Path(eid), HeaderMap::default(), Json(disp)).await.unwrap();
         assert_eq!(v_disp["status"], "disputed");
         assert!(v_disp.get("window_text").is_none() && v_disp.get("summary").is_none(), "{v_disp}");
         // R51.1: disputes + conflicts on Sensitive entity refuse 403 for agents, open for UI.
-        assert_eq!(disputes_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            disputes_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
         assert!(disputes_handler(State(state.clone()), Path(eid), ui_headers()).await.is_ok());
-        assert_eq!(conflicts_list_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            conflicts_list_handler(State(state.clone()), Path(eid), HeaderMap::default()).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
         assert!(conflicts_list_handler(State(state), Path(eid), ui_headers()).await.is_ok());
     }
 }

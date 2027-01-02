@@ -61,7 +61,9 @@ pub struct MiroConnector {
 
 fn config_list(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Some(Value::Array(a)) => {
+            a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        }
         Some(Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         _ => Vec::new(),
     }
@@ -70,7 +72,13 @@ fn config_list(v: Option<&Value>) -> Vec<String> {
 /// Path-segment encoding: Miro board ids carry `=` and other non-path-safe bytes.
 fn encode_segment(s: &str) -> String {
     s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
         .collect()
 }
 
@@ -88,7 +96,8 @@ fn plain(html: &str) -> String {
 
 /// Seconds to wait before retrying a 429.
 fn retry_wait(headers: &reqwest::header::HeaderMap, attempt: u32) -> u64 {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+    let header =
+        |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
     let wait = header("retry-after").or_else(|| {
         let reset = header("x-ratelimit-reset")?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
@@ -106,7 +115,13 @@ impl MiroConnector {
             .unwrap_or("")
             .trim()
             .to_string();
-        let base_url = config.get("base_url").and_then(|v| v.as_str()).unwrap_or(DEFAULT_BASE).trim().trim_end_matches('/').to_string();
+        let base_url = config
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(DEFAULT_BASE)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         let boards = config_list(config.get("boards"));
         let team_id = config.get("team_id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if token.is_empty() {
@@ -123,7 +138,13 @@ impl MiroConnector {
     async fn get_json(&self, path: &str) -> Result<Option<Value>, ConnectorError> {
         let url = format!("{}{}", self.base_url, path);
         for attempt in 0..=MAX_RETRIES {
-            let resp = self.client.get(&url).bearer_auth(&self.token).send().await.map_err(|e| ConnectorError(format!("miro request failed: {e}")))?;
+            let resp = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.token)
+                .send()
+                .await
+                .map_err(|e| ConnectorError(format!("miro request failed: {e}")))?;
             let status = resp.status();
             if status.as_u16() == 429 && attempt < MAX_RETRIES {
                 let wait = retry_wait(resp.headers(), attempt);
@@ -136,7 +157,10 @@ impl MiroConnector {
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(ConnectorError(format!("miro GET {path} failed ({status}): {}", crate::common::truncate(&body, 300))));
+                return Err(ConnectorError(format!(
+                    "miro GET {path} failed ({status}): {}",
+                    crate::common::truncate(&body, 300)
+                )));
             }
             return resp.json::<Value>().await.map(Some).map_err(|e| ConnectorError(format!("miro json: {e}")));
         }
@@ -186,7 +210,8 @@ impl MiroConnector {
     async fn team_boards(&self) -> Result<Vec<Value>, ConnectorError> {
         let mut out = Vec::new();
         for _ in 0..MAX_PAGES {
-            let path = format!("/v2/boards?team_id={}&limit={PAGE_LIMIT}&offset={}", encode_segment(&self.team_id), out.len());
+            let path =
+                format!("/v2/boards?team_id={}&limit={PAGE_LIMIT}&offset={}", encode_segment(&self.team_id), out.len());
             let Some(page) = self.get_json(&path).await? else { break };
             let data = page.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
             let total = page.get("total").and_then(|t| t.as_u64()).unwrap_or(0) as usize;
@@ -241,7 +266,13 @@ pub fn board_diagram(name: &str, description: &str, items: &[Value], connectors:
     let mut d = Diagram { title: name.to_string(), ..Default::default() };
     if !description.trim().is_empty() {
         // The board description reads before anything drawn on it.
-        d.nodes.push(Node { id: "description".into(), text: plain(description), x: f64::MIN, y: f64::MIN, ..Default::default() });
+        d.nodes.push(Node {
+            id: "description".into(),
+            text: plain(description),
+            x: f64::MIN,
+            y: f64::MIN,
+            ..Default::default()
+        });
     }
     for item in items {
         let id = str_at(item, "/id").to_string();
@@ -371,7 +402,12 @@ pub(crate) mod tests {
                     let (st, body) = route(&target, &b.lock().unwrap());
                     (st, String::new(), body)
                 };
-                let reason = match status { 200 => "OK", 401 => "Unauthorized", 404 => "Not Found", _ => "Too Many Requests" };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    _ => "Too Many Requests",
+                };
                 let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
             }
@@ -384,14 +420,21 @@ pub(crate) mod tests {
     }
 
     fn fresh_docs(out: Vec<BoardFetch>) -> Vec<IngestionDoc> {
-        out.into_iter().filter_map(|b| match b { BoardFetch::Fresh { doc, .. } => Some(doc), _ => None }).collect()
+        out.into_iter()
+            .filter_map(|b| match b {
+                BoardFetch::Fresh { doc, .. } => Some(doc),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
     fn config_requires_token_and_scope() {
         assert!(MiroConnector::new(&json!({"boards": "b1"})).is_err());
         assert!(MiroConnector::new(&json!({"token": "t"})).is_err());
-        assert!(MiroConnector::new(&json!({"token": "t", "boards": ["b1", " ", "b2"]})).unwrap().boards == vec!["b1", "b2"]);
+        assert!(
+            MiroConnector::new(&json!({"token": "t", "boards": ["b1", " ", "b2"]})).unwrap().boards == vec!["b1", "b2"]
+        );
         assert!(MiroConnector::new(&json!({"token": "t", "team_id": "42"})).is_ok());
         assert_eq!(encode_segment("uXjV=a/b"), "uXjV%3Da%2Fb");
     }
@@ -403,14 +446,26 @@ pub(crate) mod tests {
         let docs = fresh_docs(mc.fetch(&HashMap::new()).await.expect("fetch"));
         assert_eq!(docs.len(), 1);
         let doc = &docs[0];
-        assert_eq!((doc.external_id.as_str(), doc.title.as_str(), doc.author.as_str()), ("miro:b1", "Research plan", "Ana"));
+        assert_eq!(
+            (doc.external_id.as_str(), doc.title.as_str(), doc.author.as_str()),
+            ("miro:b1", "Research plan", "Ana")
+        );
         assert_eq!(doc.source_ref, "https://miro.com/app/board/b1/");
         assert_eq!(
             doc.text,
             "# Research plan\n\n- Q3 research\n- Owner: product\n\n## Discovery\n\n- Interview users\n- Write brief — one page\n\n- Interview users → Write brief — one page: then\n"
         );
         assert_eq!(mock.hits_for("cursor=page-2"), 1, "second items page fetched");
-        assert_eq!(mock.hits.lock().unwrap().iter().filter(|h| h.starts_with("/v2/boards/b1") && !h.contains("items") && !h.contains("connectors")).count(), 3, "two 429s then success");
+        assert_eq!(
+            mock.hits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|h| h.starts_with("/v2/boards/b1") && !h.contains("items") && !h.contains("connectors"))
+                .count(),
+            3,
+            "two 429s then success"
+        );
         let (sections, _) = crate::markdown::chunk_markdown(&doc.text, "board.md");
         assert!(sections.iter().any(|s| s.path.ends_with("Discovery")), "frames chunk as sections");
     }
@@ -460,7 +515,8 @@ pub(crate) mod tests {
             let _ = s.write_all(resp.as_bytes()).await;
         });
 
-        let mc = MiroConnector::new(&json!({"token": "tok", "boards": "b1", "base_url": format!("http://{addr}")})).unwrap();
+        let mc =
+            MiroConnector::new(&json!({"token": "tok", "boards": "b1", "base_url": format!("http://{addr}")})).unwrap();
         let err = mc.fetch(&HashMap::new()).await.unwrap_err().0;
         task.abort();
 

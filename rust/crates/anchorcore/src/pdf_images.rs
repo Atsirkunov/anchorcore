@@ -69,7 +69,14 @@ fn xobject_ref(doc: &Document, resources: &[&Dictionary], name: &[u8]) -> Option
     })
 }
 
-fn collect_drawn(doc: &Document, content: &[u8], resources: &[&Dictionary], depth: usize, found: &mut Vec<ObjectId>, seen: &mut HashSet<ObjectId>) {
+fn collect_drawn(
+    doc: &Document,
+    content: &[u8],
+    resources: &[&Dictionary],
+    depth: usize,
+    found: &mut Vec<ObjectId>,
+    seen: &mut HashSet<ObjectId>,
+) {
     let Ok(ops) = Content::decode(content) else { return };
     for op in ops.operations.iter().filter(|o| o.operator == "Do") {
         let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else { continue };
@@ -89,9 +96,17 @@ fn collect_drawn(doc: &Document, content: &[u8], resources: &[&Dictionary], dept
 
 /// A Form XObject draws with its own resources (falling back to the
 /// caller's, as viewers do for resource-less forms).
-fn descend_form(doc: &Document, form: &Stream, parent: &[&Dictionary], depth: usize, found: &mut Vec<ObjectId>, seen: &mut HashSet<ObjectId>) {
+fn descend_form(
+    doc: &Document,
+    form: &Stream,
+    parent: &[&Dictionary],
+    depth: usize,
+    found: &mut Vec<ObjectId>,
+    seen: &mut HashSet<ObjectId>,
+) {
     let Ok(content) = form.decompressed_content() else { return };
-    let own = form.dict.get(b"Resources").ok().and_then(|r| doc.dereference(r).ok()).and_then(|(_, r)| r.as_dict().ok());
+    let own =
+        form.dict.get(b"Resources").ok().and_then(|r| doc.dereference(r).ok()).and_then(|(_, r)| r.as_dict().ok());
     match own {
         Some(res) => collect_drawn(doc, &content, &[res], depth + 1, found, seen),
         None => collect_drawn(doc, &content, parent, depth + 1, found, seen),
@@ -187,7 +202,10 @@ fn encode_png(doc: &Document, stream: &Stream, w: u32, h: u32) -> Option<Vec<u8>
     let ch = channels(doc, stream.dict.get(b"ColorSpace").ok()?)?;
     let pixels = samples(stream, w, h, ch)?;
     let (color, data) = match soft_mask(doc, stream, w, h) {
-        Some(alpha) => (if ch == 1 { png::ColorType::GrayscaleAlpha } else { png::ColorType::Rgba }, interleave(&pixels, &alpha, ch)),
+        Some(alpha) => (
+            if ch == 1 { png::ColorType::GrayscaleAlpha } else { png::ColorType::Rgba },
+            interleave(&pixels, &alpha, ch),
+        ),
         None => (if ch == 1 { png::ColorType::Grayscale } else { png::ColorType::Rgb }, pixels),
     };
     let mut out = Vec::new();
@@ -222,14 +240,23 @@ pub(crate) mod tests {
         let pages_id = doc.new_object_id();
         let rgb: Vec<u8> = (0..40 * 40).flat_map(|i| [(i % 256) as u8, 80, 160]).collect();
         let alpha = vec![200u8; 40 * 40];
-        let mut mask = Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 40, "Height" => 40, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8}, alpha);
+        let mut mask = Stream::new(
+            dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 40, "Height" => 40, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8},
+            alpha,
+        );
         mask.compress().unwrap();
         let mask = doc.add_object(mask);
-        let mut img = Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 40, "Height" => 40, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "SMask" => mask}, rgb);
+        let mut img = Stream::new(
+            dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 40, "Height" => 40, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "SMask" => mask},
+            rgb,
+        );
         img.compress().unwrap();
         let flate = doc.add_object(img);
         // SOI, APP0, SOF0 640×480, EOI: enough for `assets::sniff`.
-        let jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80, 0xFF, 0xD9];
+        let jpg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80, 0xFF,
+            0xD9,
+        ];
         let jpeg = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 640, "Height" => 480, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode"}, jpg));
         let cmyk = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 40, "Height" => 40, "ColorSpace" => "DeviceCMYK", "BitsPerComponent" => 8}, vec![0u8; 40 * 40 * 4]));
         let form = doc.add_object(Stream::new(
@@ -239,13 +266,19 @@ pub(crate) mod tests {
         let font = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
         let shared = doc.add_object(dictionary! {"XObject" => dictionary! {"Fm" => form, "Jp" => jpeg, "Ck" => cmyk}, "Font" => dictionary! {"F1" => font}});
         let mut kids = Vec::new();
-        for body in ["BT /F1 12 Tf 10 60 Td (Page one words) Tj ET /Fm Do", "q 64 0 0 48 0 0 cm /Jp Do Q /Jp Do", "0 0 m 10 10 l S", "/Ck Do"] {
+        for body in [
+            "BT /F1 12 Tf 10 60 Td (Page one words) Tj ET /Fm Do",
+            "q 64 0 0 48 0 0 cm /Jp Do Q /Jp Do",
+            "0 0 m 10 10 l S",
+            "/Ck Do",
+        ] {
             let content = doc.add_object(Stream::new(dictionary! {}, body.as_bytes().to_vec()));
             let page = doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content, "Resources" => shared, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()]});
             kids.push(page.into());
         }
         let count = kids.len() as i64;
-        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => count}));
+        doc.objects
+            .insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => count}));
         let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
         doc.trailer.set("Root", catalog);
         let mut out = Vec::new();
@@ -259,7 +292,10 @@ pub(crate) mod tests {
         let pages_id = doc.new_object_id();
         let mut kids: Vec<Object> = Vec::new();
         for i in 0..n {
-            let jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80, i as u8, 0xFF, 0xD9];
+            let jpg = vec![
+                0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80,
+                i as u8, 0xFF, 0xD9,
+            ];
             let img = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 640, "Height" => 480, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode"}, jpg));
             let content = doc.add_object(Stream::new(dictionary! {}, b"q 640 0 0 480 0 0 cm /I Do Q".to_vec()));
             let res = dictionary! {"XObject" => dictionary! {"I" => img}};
@@ -267,7 +303,8 @@ pub(crate) mod tests {
             kids.push(page.into());
         }
         let count = kids.len() as i64;
-        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => count}));
+        doc.objects
+            .insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => count}));
         let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
         doc.trailer.set("Root", catalog);
         let mut out = Vec::new();
@@ -279,7 +316,11 @@ pub(crate) mod tests {
     fn pages_list_only_the_images_they_draw() {
         let doc = Document::load_mem(&fixture()).unwrap();
         let pages = page_images(&doc);
-        assert_eq!(pages.keys().copied().collect::<Vec<_>>(), vec![1, 2, 4], "page 3 draws nothing; shared resources don't count");
+        assert_eq!(
+            pages.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4],
+            "page 3 draws nothing; shared resources don't count"
+        );
         assert_eq!(pages[&2].len(), 1, "a JPEG drawn twice on one page is one image");
         let flate = decode(&doc, &part_for(pages[&1][0]), u64::MAX).unwrap();
         assert_eq!((flate.mime, flate.w, flate.h), ("image/png", 40, 40));

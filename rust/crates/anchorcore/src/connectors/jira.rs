@@ -30,7 +30,8 @@ impl JiraConnector {
     }
 
     fn jql(&self, since: &str) -> String {
-        let parts: Vec<String> = self.project.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<String> =
+            self.project.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         let base = if parts.len() > 1 {
             let quoted = parts.iter().map(|p| format!("\"{}\"", p)).collect::<Vec<_>>().join(",");
             format!("project in ({})", quoted)
@@ -39,7 +40,11 @@ impl JiraConnector {
         } else {
             format!("project = \"{}\"", self.project)
         };
-        if since.is_empty() { format!("{} ORDER BY updated ASC", base) } else { format!("{} AND updated > \"{}\" ORDER BY updated ASC", base, since) }
+        if since.is_empty() {
+            format!("{} ORDER BY updated ASC", base)
+        } else {
+            format!("{} AND updated > \"{}\" ORDER BY updated ASC", base, since)
+        }
     }
 
     pub async fn fetch(&self, since_cursor: &str) -> Result<(Vec<IngestionDoc>, String), ConnectorError> {
@@ -56,11 +61,16 @@ impl JiraConnector {
                 ("maxResults", "50".to_string()),
                 ("fields", "summary,description,comment,updated,creator,assignee,status".to_string()),
             ];
-            if let Some(t) = &next_page_token { params.push(("nextPageToken", t.clone())); }
-            let resp = client.get(format!("{}/rest/api/3/search/jql", self.base_url))
+            if let Some(t) = &next_page_token {
+                params.push(("nextPageToken", t.clone()));
+            }
+            let resp = client
+                .get(format!("{}/rest/api/3/search/jql", self.base_url))
                 .header("Authorization", self.auth_header())
                 .query(&params)
-                .send().await.map_err(|e| ConnectorError(e.to_string()))?;
+                .send()
+                .await
+                .map_err(|e| ConnectorError(e.to_string()))?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -88,12 +98,7 @@ fn adf_text(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         return s.to_string();
     }
-    adf_node_text(value)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    adf_node_text(value).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 fn adf_node_text(node: &Value) -> String {
@@ -138,7 +143,8 @@ fn parse_issue(issue: &Value, docs: &mut Vec<IngestionDoc>, next_cursor: &mut St
     let key = issue.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let summary = fields.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let status = fields.get("status").and_then(|v| v.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let assignee = fields.get("assignee").and_then(|v| v.get("displayName")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let assignee =
+        fields.get("assignee").and_then(|v| v.get("displayName")).and_then(|v| v.as_str()).unwrap_or("").to_string();
     // R43.5: description is ADF JSON on API v3 (already in the fetched
     // payload — `fields=...description,comment...` in `fetch`).
     let desc = fields.get("description").map(adf_text).unwrap_or_default();
@@ -172,7 +178,11 @@ impl JiraConnector {
     /// form's project picker (`POST /sources/jira/projects`). Pages through
     /// `project/search`; falls back to the legacy bare `project` list when the
     /// search API is missing (404/410) or returns nothing.
-    pub async fn list_projects(base_url: &str, email: &str, token: &str) -> Result<Vec<(String, String)>, ConnectorError> {
+    pub async fn list_projects(
+        base_url: &str,
+        email: &str,
+        token: &str,
+    ) -> Result<Vec<(String, String)>, ConnectorError> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let base = base_url.trim().trim_end_matches('/');
         let auth = format!("Basic {}", STANDARD.encode(format!("{}:{}", email, token).as_bytes()));
@@ -185,7 +195,8 @@ impl JiraConnector {
                 params.push(("nextPageToken", t.clone()));
             }
             let req = client.get(format!("{}/rest/api/3/project/search", base)).query(&params);
-            let resp = req.header("Authorization", auth.clone()).send().await.map_err(|e| ConnectorError(e.to_string()))?;
+            let resp =
+                req.header("Authorization", auth.clone()).send().await.map_err(|e| ConnectorError(e.to_string()))?;
             if matches!(resp.status().as_u16(), 404 | 410) {
                 break;
             }
@@ -340,7 +351,11 @@ pub(crate) mod tests {
             if target.contains("nextPageToken=p2") {
                 return (200, json!({"isLast": true, "values": [{"key": "OPS", "name": "Operations"}]}).to_string());
             }
-            return (200, json!({"isLast": false, "nextPageToken": "p2", "values": [{"key": "PROJ", "name": "Project"}]}).to_string());
+            return (
+                200,
+                json!({"isLast": false, "nextPageToken": "p2", "values": [{"key": "PROJ", "name": "Project"}]})
+                    .to_string(),
+            );
         }
         if target.starts_with("/rest/api/3/project") {
             return (200, json!([{"key": "OLD", "name": "Legacy"}]).to_string());
@@ -365,8 +380,16 @@ pub(crate) mod tests {
                 let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 h.lock().unwrap().push(target.clone());
                 let authed = head.lines().any(|l| l.eq_ignore_ascii_case(&auth));
-                let (status, body) = if authed { jira_route(&target, search) } else { (401, "{\"errorMessages\":[\"bad creds\"]}".to_string()) };
-                let reason = match status { 200 => "OK", 401 => "Unauthorized", _ => "Not Found" };
+                let (status, body) = if authed {
+                    jira_route(&target, search)
+                } else {
+                    (401, "{\"errorMessages\":[\"bad creds\"]}".to_string())
+                };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Not Found",
+                };
                 let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
             }
@@ -378,7 +401,10 @@ pub(crate) mod tests {
     async fn list_projects_pages_search_api() {
         let mock = spawn_mock(true).await;
         let got = JiraConnector::list_projects(&format!("{}/", mock.base), "a@b.c", "tok").await.unwrap();
-        assert_eq!(got, vec![("PROJ".to_string(), "Project".to_string()), ("OPS".to_string(), "Operations".to_string())]);
+        assert_eq!(
+            got,
+            vec![("PROJ".to_string(), "Project".to_string()), ("OPS".to_string(), "Operations".to_string())]
+        );
         assert_eq!(mock.hits.lock().unwrap().len(), 2, "two search pages, no legacy call");
     }
 
@@ -419,7 +445,8 @@ pub(crate) mod tests {
         });
 
         let base = format!("http://{addr}");
-        let jc = JiraConnector::new(&json!({"base_url": base, "email": "a@b.c", "token": "tok", "project": "PROJ"})).unwrap();
+        let jc = JiraConnector::new(&json!({"base_url": base, "email": "a@b.c", "token": "tok", "project": "PROJ"}))
+            .unwrap();
         let fetch_err = jc.fetch("").await.unwrap_err().0;
         let proj_err = JiraConnector::list_projects(&base, "a@b.c", "tok").await.unwrap_err().0;
         task.abort();

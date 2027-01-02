@@ -58,7 +58,12 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(jobs: Arc<JobManager>, data_dir: String, settings: Arc<crate::settings::SettingsService>, embedder: Arc<crate::embedder::Embedder>) -> Arc<Self> {
+    pub fn new(
+        jobs: Arc<JobManager>,
+        data_dir: String,
+        settings: Arc<crate::settings::SettingsService>,
+        embedder: Arc<crate::embedder::Embedder>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             jobs,
             handles: Mutex::new(HashMap::new()),
@@ -100,9 +105,7 @@ impl Scheduler {
     /// Resolve the default poll interval (minutes) for a connector from Settings.
     /// Returns 0 for unknown connectors or when explicitly disabled (`0`).
     pub fn poll_minutes_for_connector(&self, connector: &str, settings: &crate::settings::SettingsService) -> i64 {
-        let Some((_, key, default)) = crate::settings::POLL_SETTING_KEYS
-            .iter()
-            .find(|(c, _, _)| *c == connector)
+        let Some((_, key, default)) = crate::settings::POLL_SETTING_KEYS.iter().find(|(c, _, _)| *c == connector)
         else {
             return 0;
         };
@@ -132,12 +135,10 @@ impl Scheduler {
     }
 
     fn desired_schedules(&self, conn: &rusqlite::Connection) -> Option<HashMap<i64, (String, i64)>> {
-        let mut stmt = conn.prepare("SELECT id, connector, COALESCE(config, '{}') FROM sources WHERE enabled = 1").ok()?;
-        let rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .ok()?
-            .filter_map(Result::ok)
-            .collect();
+        let mut stmt =
+            conn.prepare("SELECT id, connector, COALESCE(config, '{}') FROM sources WHERE enabled = 1").ok()?;
+        let rows: Vec<(i64, String, String)> =
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?.filter_map(Result::ok).collect();
         let mut desired = HashMap::new();
         for (id, connector, config_json) in rows {
             let minutes = self.effective_poll_minutes(&connector, &config_json);
@@ -194,7 +195,11 @@ impl Scheduler {
                 return None;
             }
             let minutes = self.effective_poll_minutes(&connector, &cfg);
-            if minutes > 0 { Some((connector, minutes)) } else { None }
+            if minutes > 0 {
+                Some((connector, minutes))
+            } else {
+                None
+            }
         });
         let unchanged = {
             let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,10 +243,7 @@ impl Scheduler {
     }
 
     pub fn poll_intervals_minutes(&self, settings: &crate::settings::SettingsService) -> (i64, i64) {
-        (
-            self.poll_minutes_for_connector("jira", settings),
-            self.poll_minutes_for_connector("folder", settings),
-        )
+        (self.poll_minutes_for_connector("jira", settings), self.poll_minutes_for_connector("folder", settings))
     }
 
     /// Spawn a periodic job creator for one source (used by reload). R11.1: actually creates sync jobs AND runs Pipeline (was stranded running).
@@ -357,7 +359,9 @@ impl Scheduler {
         let mut embedded = 0usize;
         let mut failed = false;
         if !self.embedder.cloud_trusted() {
-            tracing::info!("embedding backfill: provider untrusted — label-gated and override-marked chunks stay pending");
+            tracing::info!(
+                "embedding backfill: provider untrusted — label-gated and override-marked chunks stay pending"
+            );
         }
         let mut cursor = 0i64;
         loop {
@@ -408,7 +412,11 @@ impl Scheduler {
              LEFT JOIN sources s ON s.id = i.source_id "
         };
         // R35.4: an override-marked item stays pending like a sensitive label.
-        let label = if trusted { String::new() } else { format!(" AND NOT {}", crate::common::effective_sensitive_sql("i", "s.label")) };
+        let label = if trusted {
+            String::new()
+        } else {
+            format!(" AND NOT {}", crate::common::effective_sensitive_sql("i", "s.label"))
+        };
         format!(
             "SELECT c.id, c.content, c.path FROM chunks c {gate}\
              WHERE c.id > ?1 AND {need}{label} ORDER BY c.id LIMIT ?2"
@@ -418,13 +426,20 @@ impl Scheduler {
     /// One batch of chunks needing a vector, after `last_id` (see
     /// `backfill_select_sql`). Stale fingerprints are re-derived per batch
     /// from the configured family, so a model switch mid-pass is honored.
-    fn select_backfill_batch(conn: &rusqlite::Connection, trusted: bool, family: &str, last_id: i64) -> Result<Vec<(i64, String, String)>, String> {
+    fn select_backfill_batch(
+        conn: &rusqlite::Connection,
+        trusted: bool,
+        family: &str,
+        last_id: i64,
+    ) -> Result<Vec<(i64, String, String)>, String> {
         let (_, stale) = crate::embed_fp::partition_stored_fingerprints(conn, family);
         let mut params: Vec<rusqlite::types::Value> = vec![last_id.into(), (BACKFILL_BATCH as i64).into()];
         params.extend(stale.iter().cloned().map(rusqlite::types::Value::Text));
         let mut stmt = conn.prepare(&Self::backfill_select_sql(trusted, stale.len())).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
             .map_err(|e| e.to_string())?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -448,12 +463,14 @@ impl Scheduler {
         // Same breadcrumb-prefixed input as the gated paths — one vector space.
         // R43.6: plus the nomic-gated document prefix, matching `embed_gated`,
         // so backfilled rows land in the same space as ingest-time rows.
-        let texts: Vec<String> = batch.iter().map(|(_, c, p)| self.embedder.prefix_document(&crate::markdown::embed_input(p, c))).collect();
+        let texts: Vec<String> =
+            batch.iter().map(|(_, c, p)| self.embedder.prefix_document(&crate::markdown::embed_input(p, c))).collect();
         let vectors = self.embedder.embed(texts).await?;
         if vectors.len() != batch.len() {
             return Err(format!("embedder returned {} vectors for {} chunks", vectors.len(), batch.len()));
         }
-        let updates: Vec<(i64, Vec<u8>)> = batch.iter().map(|(id, _, _)| *id).zip(vectors).map(|(id, v)| (id, pack_single(&v))).collect();
+        let updates: Vec<(i64, Vec<u8>)> =
+            batch.iter().map(|(id, _, _)| *id).zip(vectors).map(|(id, v)| (id, pack_single(&v))).collect();
         let embedded = updates.len();
         let embedder = self.embedder.clone();
         run_db(&data_dir, move |conn| embedder.write_embeddings(conn, &updates)).await?;
@@ -480,10 +497,13 @@ fn record_backfill_event(data_dir: &str, pending: i64, err: &str) {
     let detail: String = err.chars().take(500).collect();
     let msg = format!("embedding backfill failed; {} chunks still pending", pending);
     let conn = crate::common::open_data_db(data_dir);
-    crate::common::best_effort("record_backfill_event", conn.execute(
-        "INSERT INTO system_events (component, level, message, detail) VALUES ('embedder','warning',?1,?2)",
-        rusqlite::params![msg, detail],
-    ));
+    crate::common::best_effort(
+        "record_backfill_event",
+        conn.execute(
+            "INSERT INTO system_events (component, level, message, detail) VALUES ('embedder','warning',?1,?2)",
+            rusqlite::params![msg, detail],
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -509,7 +529,11 @@ mod tests {
         conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, author, stale) VALUES (?1,'a.md','a','text','h','',0)", [sid]).unwrap();
         let iid = conn.last_insert_rowid();
         for c in contents {
-            conn.execute("INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','r',?2)", rusqlite::params![iid, c]).unwrap();
+            conn.execute(
+                "INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','r',?2)",
+                rusqlite::params![iid, c],
+            )
+            .unwrap();
         }
         (conn, sid)
     }
@@ -533,9 +557,8 @@ mod tests {
                     .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
                     .and_then(|v| v.get("input").and_then(|i| i.as_array()).map(|a| a.len()))
                     .unwrap_or(0);
-                let data: Vec<serde_json::Value> = (0..count)
-                    .map(|i| serde_json::json!({"index": i, "embedding": [0.5f32, 0.25f32]}))
-                    .collect();
+                let data: Vec<serde_json::Value> =
+                    (0..count).map(|i| serde_json::json!({"index": i, "embedding": [0.5f32, 0.25f32]})).collect();
                 let body = serde_json::json!({"data": data}).to_string();
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 let _ = sock.write_all(head.as_bytes()).await;
@@ -551,9 +574,17 @@ mod tests {
     fn seed_mixed_labels(dir: &tempfile::TempDir) -> (rusqlite::Connection, i64, i64) {
         let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy().to_string());
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('ord','folder','{}','internal')", []).unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config, label) VALUES ('ord','folder','{}','internal')",
+            [],
+        )
+        .unwrap();
         let ord = conn.last_insert_rowid();
-        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('sen','folder','{}','sensitive')", []).unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config, label) VALUES ('sen','folder','{}','sensitive')",
+            [],
+        )
+        .unwrap();
         let sen = conn.last_insert_rowid();
         for (sid, ext) in [(ord, "o.md"), (sen, "s.md")] {
             conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,?2,'t','x','h')", rusqlite::params![sid, ext]).unwrap();
@@ -566,7 +597,8 @@ mod tests {
     fn seed_single_label(dir: &tempfile::TempDir, label: &str) -> rusqlite::Connection {
         let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy().to_string());
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('s','folder','{}',?1)", [label]).unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('s','folder','{}',?1)", [label])
+            .unwrap();
         let sid = conn.last_insert_rowid();
         conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'a.md','t','x','h')", [sid]).unwrap();
         let iid = conn.last_insert_rowid();
@@ -574,7 +606,11 @@ mod tests {
         conn
     }
 
-    fn backfill_sched(dir: &tempfile::TempDir, conn: &rusqlite::Connection, embed_base_url: &str) -> (std::sync::Arc<Scheduler>, std::sync::Arc<crate::embedder::Embedder>) {
+    fn backfill_sched(
+        dir: &tempfile::TempDir,
+        conn: &rusqlite::Connection,
+        embed_base_url: &str,
+    ) -> (std::sync::Arc<Scheduler>, std::sync::Arc<crate::embedder::Embedder>) {
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
         svc.set_data_dir(dir.path());
@@ -631,8 +667,20 @@ mod tests {
                 .map(|(id, _, _)| id)
                 .collect::<Vec<_>>()
         };
-        let ord_chunk: i64 = conn.query_row("SELECT c.id FROM chunks c JOIN ingested_items i ON i.id=c.item_id WHERE i.source_id=?1", [ord], |r| r.get(0)).unwrap();
-        let sen_chunk: i64 = conn.query_row("SELECT c.id FROM chunks c JOIN ingested_items i ON i.id=c.item_id WHERE i.source_id=?1", [sen], |r| r.get(0)).unwrap();
+        let ord_chunk: i64 = conn
+            .query_row(
+                "SELECT c.id FROM chunks c JOIN ingested_items i ON i.id=c.item_id WHERE i.source_id=?1",
+                [ord],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sen_chunk: i64 = conn
+            .query_row(
+                "SELECT c.id FROM chunks c JOIN ingested_items i ON i.id=c.item_id WHERE i.source_id=?1",
+                [sen],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(run(false), vec![ord_chunk]);
         assert_eq!(run(true), vec![ord_chunk, sen_chunk]);
         // R35.4: an override-marked item on the ordinary source stays pending too.
@@ -653,7 +701,8 @@ mod tests {
         assert!(!embedder.cloud_trusted());
         let (embedded, failed) = sched.backfill_once().await;
         assert_eq!((embedded, failed), (0, false));
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 1, "sensitive chunk must stay NULL");
     }
 
@@ -709,7 +758,8 @@ mod tests {
         assert!(!failed);
         assert_eq!(embedded, 2, "both NULL chunks incl. the low-signal one must embed");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the mock embedder must have served the request");
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 0, "pending_embeddings must drain");
     }
 
@@ -720,7 +770,7 @@ mod tests {
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = std::sync::Arc::new(crate::settings::SettingsService::new(store));
         svc.set_data_dir(dir.path()); // pin the temp DB: cached_get must not fall back to a real local Ollama
-        // closed port: errors instantly, no Ollama needed
+                                      // closed port: errors instantly, no Ollama needed
         svc.set("embed_base_url", "http://127.0.0.1:9", &conn).unwrap();
         let embedder = std::sync::Arc::new(crate::embedder::Embedder::new(svc.clone()));
         let sched = Scheduler::new(JobManager::new(), dir.path().to_string_lossy().to_string(), svc, embedder);
@@ -728,10 +778,15 @@ mod tests {
         assert_eq!(embedded, 0);
         assert!(failed, "a dead embedder must report failure so the caller retries");
         let msg: String = conn
-            .query_row("SELECT message FROM system_events WHERE component='embedder' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT message FROM system_events WHERE component='embedder' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(msg.contains("backfill failed"), "event: {}", msg);
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 1, "a failed backfill must leave the chunk pending");
     }
 
@@ -748,7 +803,8 @@ mod tests {
         let sched = Scheduler::new(JobManager::new(), dir.path().to_string_lossy().to_string(), svc, embedder);
         // Success returns immediately (no 60 s sleeps), draining the queue.
         sched.backfill_with_retry().await;
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 0);
     }
 
@@ -759,18 +815,39 @@ mod tests {
         // and leaves an in-family vector alone.
         let dir = tempdir().unwrap();
         let (conn, _sid) = seed_one_item_with_chunks(&dir, &["old model chunk", "current model chunk"]);
-        let ids: Vec<i64> = conn.prepare("SELECT id FROM chunks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
         let blob = pack_single(&[1.0, 0.0]);
-        conn.execute("UPDATE chunks SET embedding=?1, embed_fp='ollama:mxbai-embed-large:2' WHERE id=?2", rusqlite::params![blob, ids[0]]).unwrap();
+        conn.execute(
+            "UPDATE chunks SET embedding=?1, embed_fp='ollama:mxbai-embed-large:2' WHERE id=?2",
+            rusqlite::params![blob, ids[0]],
+        )
+        .unwrap();
         // builtin nomic shares the Ollama nomic family: not stale.
-        conn.execute("UPDATE chunks SET embedding=?1, embed_fp='builtin:nomic-embed-text-v1.5:2' WHERE id=?2", rusqlite::params![blob, ids[1]]).unwrap();
+        conn.execute(
+            "UPDATE chunks SET embedding=?1, embed_fp='builtin:nomic-embed-text-v1.5:2' WHERE id=?2",
+            rusqlite::params![blob, ids[1]],
+        )
+        .unwrap();
         let (port, _hits) = mock_embed_server().await;
         let (sched, _embedder) = backfill_sched(&dir, &conn, &format!("http://127.0.0.1:{}", port));
         assert_eq!(pending_embedding_count(&dir.path().to_string_lossy(), "nomic-embed-text-v1.5"), 1);
         let (embedded, failed) = sched.backfill_once().await;
-        let detail: String = conn.query_row("SELECT COALESCE(MAX(detail),'') FROM system_events", [], |r| r.get(0)).unwrap();
+        let detail: String =
+            conn.query_row("SELECT COALESCE(MAX(detail),'') FROM system_events", [], |r| r.get(0)).unwrap();
         assert_eq!((embedded, failed), (1, false), "{detail}");
-        let fps: Vec<String> = conn.prepare("SELECT embed_fp FROM chunks ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        let fps: Vec<String> = conn
+            .prepare("SELECT embed_fp FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
         assert_eq!(fps, vec!["ollama:nomic-embed-text:2".to_string(), "builtin:nomic-embed-text-v1.5:2".to_string()]);
         let vec0: Vec<u8> = conn.query_row("SELECT embedding FROM chunks WHERE id=?1", [ids[0]], |r| r.get(0)).unwrap();
         assert_eq!(vec0, crate::embedder::pack_normalized(&[0.5, 0.25]), "stale vector must be replaced by the mock's");
@@ -797,14 +874,19 @@ mod tests {
         // records a system event and fires `family_changed`.
         let dir = tempdir().unwrap();
         let (conn, _sid) = seed_one_item_with_chunks(&dir, &["x"]);
-        conn.execute("INSERT INTO embed_state (id, active_fp) VALUES (1, 'ollama:mxbai-embed-large:1024')", []).unwrap();
+        conn.execute("INSERT INTO embed_state (id, active_fp) VALUES (1, 'ollama:mxbai-embed-large:1024')", [])
+            .unwrap();
         let (port, _hits) = mock_embed_server().await;
         let (_sched, embedder) = backfill_sched(&dir, &conn, &format!("http://127.0.0.1:{}", port));
         let q = embedder.embed_query("billing").await;
         assert_eq!(q, Some(vec![0.5, 0.25]));
         assert_eq!(crate::embed_fp::active_fingerprint(&conn).as_deref(), Some("ollama:nomic-embed-text:2"));
         let msg: String = conn
-            .query_row("SELECT message FROM system_events WHERE component='embedder' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT message FROM system_events WHERE component='embedder' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(msg.contains("embedding model changed"), "event: {}", msg);
         tokio::time::timeout(Duration::from_secs(1), embedder.family_changed.notified())
@@ -845,12 +927,15 @@ mod tests {
             ("m", "miro"),
             ("r", "rest"),
             ("gh", "github"),
+            ("n", "notion"),
+            ("c", "confluence"),
+            ("s", "slack"),
         ] {
             conn.execute("INSERT INTO sources (name, connector, enabled) VALUES (?1, ?2, 1)", [name, kind]).unwrap();
         }
         sched.reload_sources(&conn);
         let active = sched.active_schedules();
-        assert_eq!(active.len(), 7, "all 7 connectors must be scheduled: {active:?}");
+        assert_eq!(active.len(), 10, "all 10 connectors must be scheduled: {active:?}");
         let by_conn: HashMap<String, i64> = active.iter().map(|s| (s.connector.clone(), s.poll_minutes)).collect();
         assert_eq!(by_conn["folder"], 60);
         assert_eq!(by_conn["jira"], 15);
@@ -859,15 +944,19 @@ mod tests {
         assert_eq!(by_conn["miro"], 60);
         assert_eq!(by_conn["rest"], 60);
         assert_eq!(by_conn["github"], 15);
+        assert_eq!(by_conn["notion"], 30);
+        assert_eq!(by_conn["confluence"], 30);
+        assert_eq!(by_conn["slack"], 15);
 
         // Disable linear via Settings (0) and bump gdrive to 10m; untouched connectors keep their task generation.
-        let gen_jira_before = sched.handles.lock().unwrap().values().find(|a| a.connector == "jira").unwrap().generation;
+        let gen_jira_before =
+            sched.handles.lock().unwrap().values().find(|a| a.connector == "jira").unwrap().generation;
         svc.set("linear_poll_minutes", "0", &conn).unwrap();
         svc.set("gdrive_poll_minutes", "10", &conn).unwrap();
         sched.reload_sources(&conn);
 
         let active2 = sched.active_schedules();
-        assert_eq!(active2.len(), 6);
+        assert_eq!(active2.len(), 9);
         assert!(!active2.iter().any(|s| s.connector == "linear"), "linear must stop when set to 0");
         assert_eq!(active2.iter().find(|s| s.connector == "gdrive").unwrap().poll_minutes, 10);
         let gen_jira_after = sched.handles.lock().unwrap().values().find(|a| a.connector == "jira").unwrap().generation;
@@ -885,7 +974,8 @@ mod tests {
         let embedder = std::sync::Arc::new(crate::embedder::Embedder::new(svc.clone()));
         let sched = Scheduler::new(JobManager::new(), dir.path().to_string_lossy().to_string(), svc.clone(), embedder);
 
-        conn.execute("INSERT INTO sources (name, connector, config, enabled) VALUES ('a', 'linear', '{}', 1)", []).unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config, enabled) VALUES ('a', 'linear', '{}', 1)", [])
+            .unwrap();
         let id_a = conn.last_insert_rowid();
         conn.execute("INSERT INTO sources (name, connector, config, enabled) VALUES ('b', 'linear', '{\"poll_minutes\":\"5\"}', 1)", []).unwrap();
         let id_b = conn.last_insert_rowid();
@@ -894,15 +984,22 @@ mod tests {
         sched.reload_source(&conn, id_b);
         let gen_a = sched.handles.lock().unwrap().get(&id_a).unwrap().generation;
         let gen_b = sched.handles.lock().unwrap().get(&id_b).unwrap().generation;
-        assert_eq!(sched.active_schedules(), vec![
-            SourceSchedule { source_id: id_a, connector: "linear".into(), poll_minutes: 15 },
-            SourceSchedule { source_id: id_b, connector: "linear".into(), poll_minutes: 5 },
-        ]);
+        assert_eq!(
+            sched.active_schedules(),
+            vec![
+                SourceSchedule { source_id: id_a, connector: "linear".into(), poll_minutes: 15 },
+                SourceSchedule { source_id: id_b, connector: "linear".into(), poll_minutes: 5 },
+            ]
+        );
 
         // Disable source B via per-source override `poll_minutes = "0"` — A's task stays untouched.
         conn.execute("UPDATE sources SET config = '{\"poll_minutes\":\"0\"}' WHERE id = ?1", [id_b]).unwrap();
         sched.reload_source(&conn, id_b);
-        assert_eq!(sched.handles.lock().unwrap().get(&id_a).unwrap().generation, gen_a, "sibling A must stay untouched");
+        assert_eq!(
+            sched.handles.lock().unwrap().get(&id_a).unwrap().generation,
+            gen_a,
+            "sibling A must stay untouched"
+        );
         assert!(!sched.handles.lock().unwrap().contains_key(&id_b), "source B override 0 must disable polling");
 
         // Re-enable source B at 25m, then remove it.

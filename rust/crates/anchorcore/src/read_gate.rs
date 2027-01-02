@@ -57,9 +57,8 @@ pub fn ui_headers() -> HeaderMap {
 }
 
 pub fn caller_is_ui(headers: &HeaderMap) -> bool {
-    let client_ok = headers
-        .get(UI_CLIENT_HEADER)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(UI_CLIENT_VALUE.as_bytes()));
+    let client_ok =
+        headers.get(UI_CLIENT_HEADER).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(UI_CLIENT_VALUE.as_bytes()));
     let token_ok = headers
         .get(UI_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -84,10 +83,7 @@ pub struct Gate {
 
 impl Gate {
     pub fn from_request(headers: &HeaderMap, settings: &crate::settings::SettingsService) -> Self {
-        Self {
-            ui_caller: caller_is_ui(headers),
-            agents_allowed: crate::answer::agents_allowed(settings),
-        }
+        Self { ui_caller: caller_is_ui(headers), agents_allowed: crate::answer::agents_allowed(settings) }
     }
 
     /// The response path is open: the person at the UI always sees
@@ -111,7 +107,12 @@ impl Gate {
 /// `public_only` scope: anything outside a public source — or an
 /// effective-Sensitive item on one — reads as not found, whatever the caller
 /// or provider (the UI's own public preview shows this same view).
-pub fn check_public(label: &str, sensitive_override: bool, public_only: bool, not_found: &'static str) -> Result<(), ReadRefusal> {
+pub fn check_public(
+    label: &str,
+    sensitive_override: bool,
+    public_only: bool,
+    not_found: &'static str,
+) -> Result<(), ReadRefusal> {
     if public_only && (label != "public" || crate::common::effective_sensitive(label, sensitive_override)) {
         return Err(ReadRefusal::NotFound(not_found));
     }
@@ -186,7 +187,9 @@ mod tests {
         // Agent + untrusted: effective-Sensitive refuses, the rest flows.
         let closed = gate(false, false);
         assert!(matches!(closed.check_bytes("sensitive", false), Err(ReadRefusal::Gated(_))));
-        assert!(matches!(closed.check_bytes("internal", true), Err(ReadRefusal::Gated(l)) if l == crate::common::ITEM_SENSITIVE_MARK));
+        assert!(
+            matches!(closed.check_bytes("internal", true), Err(ReadRefusal::Gated(l)) if l == crate::common::ITEM_SENSITIVE_MARK)
+        );
         assert!(closed.check_bytes("internal", false).is_ok());
         assert!(closed.check_bytes("public", false).is_ok());
         // The UI is never gated; the "AI agents" switch opens the agent path (R35.6).

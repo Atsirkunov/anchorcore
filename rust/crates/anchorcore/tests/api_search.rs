@@ -7,18 +7,26 @@
 
 mod common;
 
-use common::{TestServer, action_doc, decision_doc};
+use common::{action_doc, decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn search_returns_ranked_hits() {
     let srv = TestServer::start().await;
     let alpha = srv
-        .mk_folder_source("alpha", &[("doc.md", "# Alpha\nDecision: the alpha team owns the ACME movement rules.\n")], None)
+        .mk_folder_source(
+            "alpha",
+            &[("doc.md", "# Alpha\nDecision: the alpha team owns the ACME movement rules.\n")],
+            None,
+        )
         .await;
     let beta = srv
-        .mk_folder_source("beta", &[("doc.md", "# Beta\nDecision: the beta team ships the DRB transport spec.\n")], None)
+        .mk_folder_source(
+            "beta",
+            &[("doc.md", "# Beta\nDecision: the beta team ships the DRB transport spec.\n")],
+            None,
+        )
         .await;
     srv.sync_and_wait(alpha["id"].as_i64().unwrap(), "sync").await;
     srv.sync_and_wait(beta["id"].as_i64().unwrap(), "sync").await;
@@ -50,16 +58,10 @@ async fn search_scopes_to_project() {
         .await;
     srv.sync_and_wait(a["id"].as_i64().unwrap(), "sync").await;
     srv.sync_and_wait(b["id"].as_i64().unwrap(), "sync").await;
-    let project: Value = srv
-        .post("/projects", &json!({"name": "velo", "source_ids": [a["id"]]}))
-        .await
-        .json()
-        .await
-        .expect("project");
+    let project: Value =
+        srv.post("/projects", &json!({"name": "velo", "source_ids": [a["id"]]})).await.json().await.expect("project");
 
-    let resp = srv
-        .post("/qa/search", &json!({"query": "budget", "k": 10, "project_id": project["id"]}))
-        .await;
+    let resp = srv.post("/qa/search", &json!({"query": "budget", "k": 10, "project_id": project["id"]})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.expect("search");
     let hits = body["hits"].as_array().unwrap();
@@ -75,15 +77,14 @@ async fn search_content_opt_in() {
     let source = srv.mk_folder_source("probe", &[("doc.md", &doc)], None).await;
     srv.sync_and_wait(source["id"].as_i64().unwrap(), "sync").await;
 
-    let compact: Value = srv
-        .post("/qa/search", &json!({"query": "HORIZON rollout"}))
-        .await
-        .json()
-        .await
-        .expect("search");
+    let compact: Value =
+        srv.post("/qa/search", &json!({"query": "HORIZON rollout"})).await.json().await.expect("search");
     let hits = compact["hits"].as_array().unwrap();
     assert!(!hits.is_empty(), "{compact}");
-    assert!(hits.iter().all(|h| h["content"].as_str().unwrap_or_default().is_empty()), "content must be opt-in: {hits:?}");
+    assert!(
+        hits.iter().all(|h| h["content"].as_str().unwrap_or_default().is_empty()),
+        "content must be opt-in: {hits:?}"
+    );
 
     let full: Value = srv
         .post("/qa/search", &json!({"query": "HORIZON rollout", "include_content": true}))
@@ -140,9 +141,11 @@ async fn decisions_and_actions_listings() {
 
     let decisions: Value = srv.get("/decisions").await.json().await.expect("decisions");
     assert!(
-        decisions["decisions"].as_array().unwrap().iter().any(|r| {
-            r["summary"].as_str().unwrap_or_default().contains("billing provider")
-        }),
+        decisions["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| { r["summary"].as_str().unwrap_or_default().contains("billing provider") }),
         "{decisions}"
     );
     let actions: Value = srv.get("/actions").await.json().await.expect("actions");
@@ -158,11 +161,7 @@ async fn decisions_and_actions_listings() {
 #[tokio::test]
 async fn entity_window_context_and_reclassify_skip() {
     let srv = TestServer::start().await;
-    let doc = decision_doc(
-        "Preliminary advice",
-        "The issuing bank must send a preliminary advice message",
-        "Ruth",
-    );
+    let doc = decision_doc("Preliminary advice", "The issuing bank must send a preliminary advice message", "Ruth");
     let source = srv.mk_folder_source("b26", &[("rules.md", &doc)], None).await;
     let sid = source["id"].as_i64().unwrap();
     let job = srv.sync_and_wait(sid, "sync").await;
@@ -171,7 +170,10 @@ async fn entity_window_context_and_reclassify_skip() {
     let entities: Value = srv.get("/entities").await.json().await.expect("entities");
     let list = entities.as_array().unwrap();
     assert!(!list.is_empty(), "expected entities");
-    assert!(list.iter().all(|e| !e["window_text"].as_str().unwrap_or_default().is_empty()), "window_text must be set: {list:?}");
+    assert!(
+        list.iter().all(|e| !e["window_text"].as_str().unwrap_or_default().is_empty()),
+        "window_text must be set: {list:?}"
+    );
 
     let hashes: String = srv
         .db()
@@ -200,12 +202,8 @@ async fn update_name_and_enabled() {
     assert_eq!(updated["name"], "new-name", "{updated}");
     assert_eq!(updated["enabled"], false, "{updated}");
 
-    let partial: Value = srv
-        .put(&format!("/sources/{sid}"), &json!({"name": "renamed-again"}))
-        .await
-        .json()
-        .await
-        .expect("partial");
+    let partial: Value =
+        srv.put(&format!("/sources/{sid}"), &json!({"name": "renamed-again"})).await.json().await.expect("partial");
     assert_eq!(partial["name"], "renamed-again", "{partial}");
     assert_eq!(partial["enabled"], false, "{partial}");
 
@@ -213,10 +211,7 @@ async fn update_name_and_enabled() {
         srv.put(&format!("/sources/{sid}"), &json!({"name": "  "})).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    assert_eq!(
-        srv.put("/sources/999999", &json!({"name": "x"})).await.status(),
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(srv.put("/sources/999999", &json!({"name": "x"})).await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -225,28 +220,16 @@ async fn update_folder_config_and_resync() {
     let doc = decision_doc("Keep fresh", "We decided to keep this source fresh", "Rex");
     let source = srv.mk_folder_source("folder-edit", &[("d.md", &doc)], None).await;
     let sid = source["id"].as_i64().unwrap();
-    let config: Value = srv
-        .get(&format!("/sources/{sid}/config"))
-        .await
-        .json()
-        .await
-        .expect("config");
+    let config: Value = srv.get(&format!("/sources/{sid}/config")).await.json().await.expect("config");
     assert!(config["path"].as_str().unwrap_or_default().contains("folder-edit"), "{config}");
 
     let other = srv.work.path().join("other");
     std::fs::create_dir_all(&other).expect("other dir");
     let b = decision_doc("Point here", "We decided to point here now", "Uma");
     std::fs::write(other.join("b.md"), &b).expect("file");
-    let resp = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"path": other.to_string_lossy()}}))
-        .await;
+    let resp = srv.put(&format!("/sources/{sid}"), &json!({"config": {"path": other.to_string_lossy()}})).await;
     assert_eq!(resp.status(), StatusCode::OK, "PUT config");
-    let config2: Value = srv
-        .get(&format!("/sources/{sid}/config"))
-        .await
-        .json()
-        .await
-        .expect("config");
+    let config2: Value = srv.get(&format!("/sources/{sid}/config")).await.json().await.expect("config");
     assert_eq!(config2["path"].as_str().unwrap(), other.to_string_lossy(), "{config2}");
 
     let job = srv.sync_and_wait(sid, "sync").await;
@@ -281,9 +264,8 @@ async fn secret_placeholder_semantics() {
     assert_eq!(source_config(&srv, sid).await["token"], "***set***");
 
     // The masked placeholder keeps the stored value when base_url is unchanged.
-    let keep = srv
-        .put(&format!("/sources/{sid}"), &json!({"config": {"email": "updated@x.com", "token": "***set***"}}))
-        .await;
+    let keep =
+        srv.put(&format!("/sources/{sid}"), &json!({"config": {"email": "updated@x.com", "token": "***set***"}})).await;
     assert_eq!(keep.status(), StatusCode::OK, "PUT placeholder");
     let kept = source_config(&srv, sid).await;
     assert_eq!(kept["token"], "***set***", "{kept}");
@@ -337,7 +319,11 @@ async fn diagram_files_index_as_flow_text() {
     let source = srv
         .mk_folder_source(
             "flows",
-            &[("fulfilment.drawio", drawio), ("roadmap.excalidraw.json", scene), ("icon.svg", "<svg><path d=\"M0 0\"/></svg>")],
+            &[
+                ("fulfilment.drawio", drawio),
+                ("roadmap.excalidraw.json", scene),
+                ("icon.svg", "<svg><path d=\"M0 0\"/></svg>"),
+            ],
             None,
         )
         .await;
@@ -345,8 +331,16 @@ async fn diagram_files_index_as_flow_text() {
     assert_eq!(job["status"], "done", "{job}");
 
     let cases = [
-        ("what happens after the warehouse picks the parcel", "fulfilment.drawio", "Warehouse picks parcel → Courier collects parcel: before noon"),
-        ("what follows the quarterly roadmap review", "roadmap.excalidraw.json", "Quarterly roadmap review → Publish roadmap"),
+        (
+            "what happens after the warehouse picks the parcel",
+            "fulfilment.drawio",
+            "Warehouse picks parcel → Courier collects parcel: before noon",
+        ),
+        (
+            "what follows the quarterly roadmap review",
+            "roadmap.excalidraw.json",
+            "Quarterly roadmap review → Publish roadmap",
+        ),
     ];
     for (query, file, edge) in cases {
         let resp = srv.post("/qa/search", &json!({"query": query, "include_content": true})).await;

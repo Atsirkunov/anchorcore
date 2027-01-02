@@ -138,10 +138,7 @@ pub fn parse_record(text: &str) -> ParsedRecord {
     let fields = body_fields(&lines);
     let decisions = parse_decisions(&lines, &front);
     let actions = parse_actions(&lines);
-    let attendees = fields
-        .get("attendees")
-        .map(|v| split_names(v))
-        .unwrap_or_default();
+    let attendees = fields.get("attendees").map(|v| split_names(v)).unwrap_or_default();
     ParsedRecord { decisions, actions, attendees }
 }
 
@@ -210,7 +207,9 @@ fn heading(line: &str) -> Option<(usize, &str)> {
 
 fn field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?:\*\*([A-Za-z ]+):\*\*|\*\*([A-Za-z ]+)\*\*:|([A-Z][a-z]+):)\s*(.*)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:\*\*([A-Za-z ]+):\*\*|\*\*([A-Za-z ]+)\*\*:|([A-Z][a-z]+):)\s*(.*)$").unwrap()
+    })
 }
 
 /// `**Key:** value` / `Key: value` fields (first occurrence wins); a value
@@ -294,11 +293,7 @@ fn split_decision_sections<'a>(lines: &[Line<'a>], front: &HashMap<String, Strin
         }
     }
     if cur_heading.is_some() || !cur_lines.is_empty() {
-        sections.push(DecisionSection {
-            heading: cur_heading,
-            lines: cur_lines,
-            use_front: sections.is_empty(),
-        });
+        sections.push(DecisionSection { heading: cur_heading, lines: cur_lines, use_front: sections.is_empty() });
     }
     sections
 }
@@ -391,11 +386,8 @@ fn parse_decision_block(
         return None;
     }
     let raw_title = pick_title(explicit_heading, heading_title, &fields, front, multi_block)?;
-    let record_id = front
-        .get("id")
-        .cloned()
-        .or_else(|| find_id(&raw_title))
-        .or_else(|| heading_title.and_then(find_id));
+    let record_id =
+        front.get("id").cloned().or_else(|| find_id(&raw_title)).or_else(|| heading_title.and_then(find_id));
     Some(DecisionRecord {
         title: strip_id_suffix(&raw_title),
         record_id,
@@ -836,8 +828,14 @@ mod tests {
             ("Keep SQLite for personal edition", Some("sasha_dev"))
         );
         assert_eq!(r.actions.len(), 3);
-        assert_eq!((r.actions[0].owner.as_deref(), r.actions[0].task.as_str()), (Some("@team-infra"), "provision staging DB"));
-        assert_eq!((r.actions[1].owner.as_deref(), r.actions[1].task.as_str()), (Some("alice"), "draft migration checklist"));
+        assert_eq!(
+            (r.actions[0].owner.as_deref(), r.actions[0].task.as_str()),
+            (Some("@team-infra"), "provision staging DB")
+        );
+        assert_eq!(
+            (r.actions[1].owner.as_deref(), r.actions[1].task.as_str()),
+            (Some("alice"), "draft migration checklist")
+        );
         // Plain lowercase word before colon in a bullet is NOT an owner.
         assert_eq!((r.actions[2].owner.as_deref(), r.actions[2].task.as_str()), (None, "fix: broken lint rule"));
     }

@@ -37,8 +37,16 @@ pub struct ModelFile {
 }
 
 pub const FILES: [ModelFile; 3] = [
-    ModelFile { name: "config.json", bytes: 2_538, sha256: "9ab00bd92cee80a569f708140b7b6c1661a65891ff3765b1519e181ba2f2c92b" },
-    ModelFile { name: "tokenizer.json", bytes: 711_396, sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66" },
+    ModelFile {
+        name: "config.json",
+        bytes: 2_538,
+        sha256: "9ab00bd92cee80a569f708140b7b6c1661a65891ff3765b1519e181ba2f2c92b",
+    },
+    ModelFile {
+        name: "tokenizer.json",
+        bytes: 711_396,
+        sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    },
     ModelFile {
         name: WEIGHTS_F32,
         bytes: 546_938_168,
@@ -148,9 +156,7 @@ fn verified(path: &Path, file: &ModelFile) -> bool {
 /// R51.11: offload the 547 MB SHA-256 read/hash to a blocking worker thread.
 async fn verified_async(path: PathBuf, file: &ModelFile) -> bool {
     let (bytes, sha) = (file.bytes, file.sha256.to_string());
-    tokio::task::spawn_blocking(move || verified_fields(&path, bytes, &sha))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || verified_fields(&path, bytes, &sha)).await.unwrap_or(false)
 }
 
 /// Download `file` into `dir`, resuming a `.part` left by an earlier run.
@@ -211,7 +217,11 @@ async fn fetch_files(dir: &Path, allow_network: bool) -> Result<(), String> {
             continue;
         }
         if !allow_network {
-            return Err(format!("{} is missing or does not match the pinned checksum ({})", path.display(), file.sha256));
+            return Err(format!(
+                "{} is missing or does not match the pinned checksum ({})",
+                path.display(),
+                file.sha256
+            ));
         }
         download(dir, file, done).await?;
         done += file.bytes;
@@ -229,7 +239,11 @@ fn convert_to_f16(dir: &Path) -> Result<(), String> {
     let tensors = candle_core::safetensors::load(&src, &candle_core::Device::Cpu).map_err(|e| e.to_string())?;
     let mut half = std::collections::HashMap::with_capacity(tensors.len());
     for (name, t) in tensors {
-        let t = if t.dtype() == candle_core::DType::F32 { t.to_dtype(candle_core::DType::F16).map_err(|e| e.to_string())? } else { t };
+        let t = if t.dtype() == candle_core::DType::F32 {
+            t.to_dtype(candle_core::DType::F16).map_err(|e| e.to_string())?
+        } else {
+            t
+        };
         half.insert(name, t);
     }
     let tmp = dir.join(format!("{WEIGHTS_F16}.tmp"));
@@ -317,7 +331,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f");
         std::fs::write(&p, b"abc").unwrap();
-        let good = ModelFile { name: "f", bytes: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
+        let good = ModelFile {
+            name: "f",
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
         assert!(verified(&p, &good));
         let wrong_size = ModelFile { name: "f", bytes: 4, sha256: good.sha256 };
         assert!(!verified(&p, &wrong_size));

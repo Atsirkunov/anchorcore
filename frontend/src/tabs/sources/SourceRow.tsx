@@ -102,6 +102,17 @@ export function SourceRow({
       ].filter(Boolean);
       return parts.length ? `GitHub: ${parts.join(" · ")}` : "GitHub source";
     }
+    if (source.connector === "notion") {
+      return config.root_ids ? `Notion: ${config.root_ids.slice(0, 32)}` : "Notion workspace";
+    }
+    if (source.connector === "confluence") {
+      const parts = [config.base_url, config.spaces].filter(Boolean);
+      return parts.length ? `Confluence: ${parts.join(" · ")}` : "Confluence source";
+    }
+    if (source.connector === "slack") {
+      const mode = config.export_path ? `export: ${config.export_path}` : config.channels ? `#${config.channels}` : "live workspace";
+      return `Slack: ${mode.slice(0, 48)}`;
+    }
     if (source.connector === "rest") return config.base_url ? (config.base_url + (config.list_path ?? "")).slice(0, 48) : "REST source";
     if (source.connector === "jira") {
       const parts = [config.base_url, config.project].filter(Boolean);

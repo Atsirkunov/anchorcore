@@ -15,9 +15,7 @@ const CONCURRENCY_DEFAULT: usize = 2;
 const CONCURRENCY_MAX: usize = 8;
 
 pub(crate) fn embed_concurrency(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(CONCURRENCY_DEFAULT)
-        .clamp(1, CONCURRENCY_MAX)
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(CONCURRENCY_DEFAULT).clamp(1, CONCURRENCY_MAX)
 }
 
 /// R30.2: one pooled client for every embed call (was one per call); the
@@ -101,7 +99,7 @@ pub fn pack_normalized(vector: &[f32]) -> Vec<u8> {
 /// Returns the input bytes unchanged if already unit-length, empty, zero-norm,
 /// or not a multiple of 4 bytes.
 pub fn normalize_f32_le_blob(blob: &[u8]) -> Vec<u8> {
-    if blob.is_empty() || blob.len() % 4 != 0 {
+    if blob.is_empty() || !blob.len().is_multiple_of(4) {
         return blob.to_vec();
     }
     let mut norm_sq = 0.0f32;
@@ -233,10 +231,15 @@ pub(crate) async fn refresh_ollama_serving(settings: &SettingsService) {
     if !auto || !ready || cloud_endpoint(settings) || ollama_serving_cached().is_some() {
         return;
     }
-    let base = settings.get("embed_base_url", None).or_else(|| settings.get("ollama_base_url", None)).unwrap_or_else(|| "http://localhost:11434".to_string());
+    let base = settings
+        .get("embed_base_url", None)
+        .or_else(|| settings.get("ollama_base_url", None))
+        .unwrap_or_else(|| "http://localhost:11434".to_string());
     let model = settings.get("embed_model", None).unwrap_or_else(|| "nomic-embed-text".to_string());
     let serving = match crate::ollama::fetch_ollama_tags(&base).await {
-        Some(tags) => crate::ollama::missing_from_installed(&[model], &crate::ollama::installed_families(&tags)).is_empty(),
+        Some(tags) => {
+            crate::ollama::missing_from_installed(&[model], &crate::ollama::installed_families(&tags)).is_empty()
+        }
         None => false,
     };
     *OLLAMA_SERVING.lock().unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), serving));
@@ -491,7 +494,8 @@ impl Embedder {
         }
         // R43.6: nomic-gated `search_document: ` prefix (no-op for non-nomic).
         let model = self.embed_model_name();
-        let to_embed: Vec<String> = embeddable_idx.iter().map(|&i| prefix_document_text(&embed_texts[i], &model)).collect();
+        let to_embed: Vec<String> =
+            embeddable_idx.iter().map(|&i| prefix_document_text(&embed_texts[i], &model)).collect();
         let vectors = self.embed(to_embed).await?;
         // R43.6: count-checked placement — a short provider response errors
         // instead of misaligning vectors onto wrong chunks (middle drop) or
@@ -508,9 +512,7 @@ impl Embedder {
         if updates.is_empty() {
             return Ok(());
         }
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         {
             let mut stmt = tx
                 .prepare_cached("UPDATE chunks SET embedding = ?1, embed_fp = ?2 WHERE id = ?3")
@@ -747,7 +749,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::init_db(&dir.path().join("t.db")).unwrap();
         assert_eq!(active_fingerprint(&conn), None);
-        assert!(record_active_fingerprint(&conn, "ollama:nomic-embed-text:768").unwrap(), "first record = re-embed check");
+        assert!(
+            record_active_fingerprint(&conn, "ollama:nomic-embed-text:768").unwrap(),
+            "first record = re-embed check"
+        );
         assert!(!record_active_fingerprint(&conn, "ollama:nomic-embed-text:768").unwrap());
         // provider switch inside the nomic family: no re-embed, no event
         assert!(!record_active_fingerprint(&conn, "builtin:nomic-embed-text-v1.5:768").unwrap());
@@ -814,7 +819,8 @@ mod tests {
         let mut conn = crate::db::init_db(&dir.path().join("we.db")).unwrap();
         conn.execute("INSERT INTO sources (name, connector) VALUES ('s','folder')", []).unwrap();
         let sid = conn.last_insert_rowid();
-        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid]).unwrap();
+        conn.execute("INSERT INTO ingested_items (source_id, external_id, content_hash) VALUES (?1,'a.md','h')", [sid])
+            .unwrap();
         let iid = conn.last_insert_rowid();
         conn.execute("INSERT INTO chunks (item_id, content) VALUES (?1,'c1')", [iid]).unwrap();
         let c1 = conn.last_insert_rowid();
@@ -827,9 +833,7 @@ mod tests {
         let embedder = Embedder::new(svc);
 
         // Empty blob on the second chunk must fail and roll back the first chunk's write.
-        let err = embedder
-            .write_embeddings(&mut conn, &[(c1, pack_single(&[1.0, 0.0])), (c2, vec![])])
-            .unwrap_err();
+        let err = embedder.write_embeddings(&mut conn, &[(c1, pack_single(&[1.0, 0.0])), (c2, vec![])]).unwrap_err();
         assert!(err.contains("empty embedding"), "{err}");
         let (e1, fp1): (Option<Vec<u8>>, Option<String>) = conn
             .query_row("SELECT embedding, embed_fp FROM chunks WHERE id=?1", [c1], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -865,7 +869,9 @@ mod tests {
             assert_eq!(blob, expected);
             assert_eq!(fp, embedder.fingerprint(2));
             let (cv_blob, cv_fp): (Vec<u8>, String) = conn
-                .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id=?1", [cid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row("SELECT embedding, embed_fp FROM chunk_vectors WHERE chunk_id=?1", [cid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .unwrap();
             assert_eq!(cv_blob, expected);
             assert_eq!(cv_fp, embedder.fingerprint(2));
@@ -883,10 +889,7 @@ mod tests {
         let embedder = Embedder::new(svc);
 
         assert!(embedder.record_query_fingerprint("ollama:nomic-embed-text:768".to_string()).await);
-        assert_eq!(
-            crate::embed_fp::active_fingerprint(&conn).as_deref(),
-            Some("ollama:nomic-embed-text:768")
-        );
+        assert_eq!(crate::embed_fp::active_fingerprint(&conn).as_deref(), Some("ollama:nomic-embed-text:768"));
         // Remove the DB row out-of-band: a repeat call with the same fp hits the in-memory cache.
         conn.execute("DELETE FROM embed_state", []).unwrap();
         assert!(embedder.record_query_fingerprint("ollama:nomic-embed-text:768".to_string()).await);
@@ -894,9 +897,6 @@ mod tests {
 
         // Changing the fingerprint bypasses the cache, writes the DB, and updates the cache.
         assert!(embedder.record_query_fingerprint("ollama:mxbai-embed-large:1024".to_string()).await);
-        assert_eq!(
-            crate::embed_fp::active_fingerprint(&conn).as_deref(),
-            Some("ollama:mxbai-embed-large:1024")
-        );
+        assert_eq!(crate::embed_fp::active_fingerprint(&conn).as_deref(), Some("ollama:mxbai-embed-large:1024"));
     }
 }

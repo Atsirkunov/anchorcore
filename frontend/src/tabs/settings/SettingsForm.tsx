@@ -24,6 +24,9 @@ const POLL_CONNECTORS: { key: keyof AppSettings; label: string; placeholder: str
   { key: "miro_poll_minutes", label: "Miro", placeholder: "60" },
   { key: "rest_poll_minutes", label: "Generic REST API", placeholder: "60" },
   { key: "github_poll_minutes", label: "GitHub", placeholder: "15" },
+  { key: "notion_poll_minutes", label: "Notion", placeholder: "30" },
+  { key: "confluence_poll_minutes", label: "Confluence", placeholder: "30" },
+  { key: "slack_poll_minutes", label: "Slack", placeholder: "15" },
 ];
 
 /** The sections of Settings that edit `app_settings` through one form (R49.9
@@ -309,16 +312,28 @@ export function SettingsForm({ section }: { section: FormSection }) {
           <div style={styles.sectionTitle}>Who writes the answers?</div>
           <select
             style={styles.input}
-            value={form?.llm_mode === "agent" ? "agent" : "local"}
+            value={form?.llm_mode === "agent" ? "agent" : "model"}
             onChange={(e) => form && setForm({ ...form, llm_mode: e.target.value as LlmMode })}
           >
             <option value="agent">My AI agent (MCP or the ask-docs skill)</option>
-            <option value="local">A local model on this computer (or my own OpenAI-compatible API)</option>
+            <option value="model">An answer model (local Ollama or OpenAI-compatible API)</option>
           </select>
-          <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 4, lineHeight: 1.5 }}>
-            Your AI agent: AnchorCore runs no answer model. A question returns the best-matching passages with
-            their sources, and your agent writes the answer. A local model: the answer model below writes it.
-            You can switch any time; nothing is re-read.
+          <div style={{ fontSize: 13, color: theme.textMuted, marginTop: 6, lineHeight: 1.5 }}>
+            {form.llm_mode === "agent" ? (
+              <>
+                Effective mode: <b>Agent</b> — AnchorCore runs no server answer model and returns ranked, cited passages for your agent to compose.
+              </>
+            ) : (
+              <>
+                Effective provider:{" "}
+                <b>
+                  {answerProvider === "local"
+                    ? `Local Ollama (${form.answer_model || "unset"})`
+                    : `Cloud (${form.answer_base_url || "unset"} · ${form.answer_model || "unset"})`}
+                </b>
+                . Switch any time; nothing is re-indexed.
+              </>
+            )}
           </div>
         </div>
 
@@ -327,7 +342,7 @@ export function SettingsForm({ section }: { section: FormSection }) {
           <div style={styles.sectionTitle}>Agent mode active</div>
           <div style={{ fontSize: 14, color: theme.textDim, lineHeight: 1.5 }}>
             In Agent mode, your connected AI agent writes the answers from cited passages — no server answer model is called.
-            Switch “Who writes the answers?” above to a local model (or your own OpenAI-compatible API) to configure a server model here.
+            Switch “Who writes the answers?” above to an answer model (local Ollama or OpenAI-compatible API) to configure one here.
           </div>
         </div>
         ) : (

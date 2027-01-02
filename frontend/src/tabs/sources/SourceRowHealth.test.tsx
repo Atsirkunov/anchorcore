@@ -156,4 +156,21 @@ describe("SourceRow configSummary (R51.6)", () => {
     expect(withRepos.textContent).toContain("GitHub: acme/api,acme/docs · org: acme");
     expect(withRepos.textContent).not.toContain("Jira source");
   });
+
+  it("formats notion, confluence, and slack sources (R52.2b + R52.2c)", async () => {
+    vi.spyOn(api, "listItems").mockResolvedValue({ items: [], total: 8 });
+    const nRow = await renderRow(mkSource({ connector: "notion", name: "Wiki" }), [], {});
+    expect(nRow.textContent).toContain("Notion workspace");
+
+    const cRow = await renderRow(mkSource({ connector: "confluence", name: "Runbooks" }), [], {
+      base_url: "https://acme.atlassian.net/wiki",
+      spaces: "OPS,ENG",
+    });
+    expect(cRow.textContent).toContain("Confluence: https://acme.atlassian.net/wiki · OPS,ENG");
+
+    const sRow = await renderRow(mkSource({ connector: "slack", name: "Slack Deploys" }), [], {
+      channels: "deploys,arch",
+    });
+    expect(sRow.textContent).toContain("Slack: #deploys,arch");
+  });
 });

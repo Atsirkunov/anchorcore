@@ -6,9 +6,9 @@
 
 mod common;
 
-use common::{TestServer, decision_doc};
+use common::{decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn project_crud() {
@@ -21,9 +21,7 @@ async fn project_crud() {
     let fetched: Value = srv.get(&format!("/projects/{pid}")).await.json().await.expect("get");
     assert_eq!(fetched["name"], "payments");
 
-    let patched = srv
-        .patch(&format!("/projects/{pid}"), &json!({"name": "payments-core", "is_default": true}))
-        .await;
+    let patched = srv.patch(&format!("/projects/{pid}"), &json!({"name": "payments-core", "is_default": true})).await;
     assert_eq!(patched.status(), StatusCode::OK);
     let patched_body: Value = patched.json().await.expect("patch");
     assert_eq!(patched_body["name"], "payments-core");
@@ -55,12 +53,7 @@ async fn default_project_is_singleton() {
     srv.patch(&format!("/projects/{}", a["id"].as_i64().unwrap()), &json!({"is_default": true})).await;
     srv.patch(&format!("/projects/{}", b["id"].as_i64().unwrap()), &json!({"is_default": true})).await;
     let projects: Value = srv.get("/projects").await.json().await.expect("list");
-    let defaults: Vec<&Value> = projects
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["is_default"] == true)
-        .collect();
+    let defaults: Vec<&Value> = projects.as_array().unwrap().iter().filter(|p| p["is_default"] == true).collect();
     assert_eq!(defaults.len(), 1);
     assert_eq!(defaults[0]["id"], b["id"]);
 }
@@ -103,17 +96,9 @@ async fn project_scopes_qa_results() {
             .join(" ")
     };
 
-    let unscoped: Value = srv
-        .post("/qa", &json!({"question": "ACME movement rules"}))
-        .await
-        .json()
-        .await
-        .expect("qa");
+    let unscoped: Value = srv.post("/qa", &json!({"question": "ACME movement rules"})).await.json().await.expect("qa");
     let all = refs(&unscoped);
-    let spanned = ["alpha/doc.md", "beta/doc.md", "gamma/doc.md"]
-        .iter()
-        .filter(|f| all.contains(*f))
-        .count();
+    let spanned = ["alpha/doc.md", "beta/doc.md", "gamma/doc.md"].iter().filter(|f| all.contains(*f)).count();
     assert!(spanned >= 2, "unscoped query must span sources: {all}");
 
     let scoped1: Value = srv
@@ -150,12 +135,7 @@ async fn project_sources_relationship() {
         .json()
         .await
         .expect("project");
-    let mut got: Vec<i64> = p["source_ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_i64())
-        .collect();
+    let mut got: Vec<i64> = p["source_ids"].as_array().unwrap().iter().filter_map(|v| v.as_i64()).collect();
     got.sort_unstable();
     assert_eq!(got, vec![a["id"].as_i64().unwrap(), b["id"].as_i64().unwrap()]);
 
@@ -229,10 +209,7 @@ async fn settings_clear_restores_env() {
     srv.put("/settings", &json!({"answer_model": "temp-model"})).await;
     let resp = srv.put("/settings", &json!({"answer_model": null})).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_ne!(
-        resp.json::<Value>().await.expect("cleared")["answer_model"],
-        "temp-model"
-    );
+    assert_ne!(resp.json::<Value>().await.expect("cleared")["answer_model"], "temp-model");
 }
 
 #[tokio::test]

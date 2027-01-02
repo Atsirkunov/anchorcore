@@ -60,10 +60,8 @@ pub fn is_local_ollama(base: &str, ollama_base: Option<&str>) -> bool {
     if !crate::common::provider_is_local(base) {
         return false;
     }
-    let default_port = reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| u.port_or_known_default())
-        .is_some_and(|p| p == OLLAMA_PORT);
+    let default_port =
+        reqwest::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).is_some_and(|p| p == OLLAMA_PORT);
     default_port || ollama_base.is_some_and(|o| url_root(o) == url_root(base))
 }
 
@@ -191,11 +189,7 @@ fn parse_ndjson_line(line: &str) -> (Option<String>, bool) {
     let Ok(body) = serde_json::from_str::<Value>(trimmed) else {
         return (None, false);
     };
-    let text = body
-        .pointer("/message/content")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let text = body.pointer("/message/content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
     let done = body.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
     (text, done)
 }
@@ -212,11 +206,8 @@ fn parse_sse_line(line: &str) -> (Option<String>, bool) {
     let Ok(body) = serde_json::from_str::<Value>(data) else {
         return (None, false);
     };
-    let text = body
-        .pointer("/choices/0/delta/content")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let text =
+        body.pointer("/choices/0/delta/content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
     (text, false)
 }
 
@@ -292,7 +283,11 @@ pub async fn chat_stream(spec: &ChatSpec<'_>, tx: tokio::sync::mpsc::Sender<Stri
         let tail = String::from_utf8_lossy(&buf);
         let _ = emit_stream_line(&tail, native, &mut full, &tx).await;
     }
-    if full.is_empty() { Err(ChatError::Empty) } else { Ok(full) }
+    if full.is_empty() {
+        Err(ChatError::Empty)
+    } else {
+        Ok(full)
+    }
 }
 
 /// Settings "test answer model" ping: same request shape (and the same
@@ -350,7 +345,8 @@ mod tests {
 
     #[test]
     fn cloud_and_other_local_servers_keep_openai_shape() {
-        for base in ["https://api.openai.com/v1", "http://localhost:1234/v1", "http://localhost.evil.example:11434/v1"] {
+        for base in ["https://api.openai.com/v1", "http://localhost:1234/v1", "http://localhost.evil.example:11434/v1"]
+        {
             let req = build_request(&spec(base, Some("http://localhost:11434")));
             assert!(!req.native, "{base}");
             assert_eq!(req.url, format!("{}/chat/completions", base.trim_end_matches('/')));
@@ -394,7 +390,9 @@ mod tests {
                 let mut buf = vec![0u8; 16384];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                seen.push(text.lines().next().unwrap_or("").to_string() + " " + text.split("\r\n\r\n").nth(1).unwrap_or(""));
+                seen.push(
+                    text.lines().next().unwrap_or("").to_string() + " " + text.split("\r\n\r\n").nth(1).unwrap_or(""),
+                );
                 let head = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 let _ = sock.write_all(head.as_bytes()).await;
                 let _ = sock.write_all(body.as_bytes()).await;
@@ -428,9 +426,12 @@ mod tests {
     #[tokio::test]
     async fn stream_ollama_ndjson_emits_deltas_in_order() {
         let ndjson = concat!(
-            r#"{"message":{"role":"assistant","content":"Hello "},"done":false}"#, "\n",
-            r#"{"message":{"role":"assistant","content":"world [S1]"},"done":false}"#, "\n",
-            r#"{"message":{"role":"assistant","content":""},"done":true}"#, "\n",
+            r#"{"message":{"role":"assistant","content":"Hello "},"done":false}"#,
+            "\n",
+            r#"{"message":{"role":"assistant","content":"world [S1]"},"done":false}"#,
+            "\n",
+            r#"{"message":{"role":"assistant","content":""},"done":true}"#,
+            "\n",
         );
         let (port, handle) = mock(vec![(200, ndjson)]).await;
         let base = format!("http://127.0.0.1:{port}/v1");
@@ -451,9 +452,15 @@ mod tests {
     #[tokio::test]
     async fn stream_openai_sse_emits_deltas_and_stops_at_done() {
         let sse = concat!(
-            "data: ", r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, "\n\n",
-            "data: ", r#"{"choices":[{"delta":{"content":"First "}}]}"#, "\n\n",
-            "data: ", r#"{"choices":[{"delta":{"content":"second"}}]}"#, "\n\n",
+            "data: ",
+            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+            "\n\n",
+            "data: ",
+            r#"{"choices":[{"delta":{"content":"First "}}]}"#,
+            "\n\n",
+            "data: ",
+            r#"{"choices":[{"delta":{"content":"second"}}]}"#,
+            "\n\n",
             "data: [DONE]\n\n",
         );
         let (port, handle) = mock(vec![(200, sse)]).await;
@@ -473,10 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_native_404_falls_back_to_openai_sse() {
-        let sse = concat!(
-            "data: ", r#"{"choices":[{"delta":{"content":"fallback"}}]}"#, "\n\n",
-            "data: [DONE]\n\n",
-        );
+        let sse = concat!("data: ", r#"{"choices":[{"delta":{"content":"fallback"}}]}"#, "\n\n", "data: [DONE]\n\n",);
         let (port, handle) = mock(vec![(404, "{}"), (200, sse)]).await;
         let base = format!("http://127.0.0.1:{port}/v1");
         let ollama = format!("http://127.0.0.1:{port}");

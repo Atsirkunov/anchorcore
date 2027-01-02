@@ -13,8 +13,8 @@ const opt = (model: string, min_ram_gb: number, recommended = false): AnswerMode
 const catalog = [opt("llama3.2:1b", 0), opt("llama3.2:3b", 8), opt("qwen2.5:7b", 16, true), opt("qwen2.5:14b", 32)];
 
 describe("wizard steps", () => {
-  it("local mode picks a model and offers an agent at the end", () => {
-    expect(stepsFor("local")).toEqual(["setup", "answers", "source", "ask", "agent"]);
+  it("model mode picks a model and offers an agent at the end", () => {
+    expect(stepsFor("model")).toEqual(["setup", "answers", "source", "ask", "agent"]);
   });
   it("agent mode connects the agent instead of a model", () => {
     expect(stepsFor("agent")).toEqual(["setup", "agent", "source", "ask"]);

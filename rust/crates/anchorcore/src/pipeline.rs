@@ -6,7 +6,19 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::classifier::Classifier;
-use crate::connectors::{folder::{FolderConnector, FolderListing, ListedFile}, gdrive::GDriveConnector, github::{GitHubConnector, GitHubCursor}, jira::JiraConnector, linear::LinearConnector, miro::MiroConnector, rest::RestConnector, IngestionDoc};
+use crate::connectors::{
+    confluence::{ConfluenceConnector, ConfluenceCursor},
+    folder::{FolderConnector, FolderListing, ListedFile},
+    gdrive::GDriveConnector,
+    github::{GitHubConnector, GitHubCursor},
+    jira::JiraConnector,
+    linear::LinearConnector,
+    miro::MiroConnector,
+    notion::{NotionConnector, NotionCursor},
+    rest::RestConnector,
+    slack::{SlackConnector, SlackCursor},
+    IngestionDoc,
+};
 use crate::embedder::Embedder;
 use crate::secrets::SecretStore;
 use crate::settings::SettingsService;
@@ -43,7 +55,8 @@ fn resolve_config(data_dir: &str, source_id: i64, mut config: serde_json::Value)
         // linear uses api_key which is already in SECRET_SOURCE_FIELDS, but also handle "token" alias
         let api_key_missing = matches!(obj.get("api_key").and_then(|v| v.as_str()), None | Some("***set***"));
         if api_key_missing {
-            if let Some(real) = store.get(&format!("source:{}:api_key", source_id))
+            if let Some(real) = store
+                .get(&format!("source:{}:api_key", source_id))
                 .or_else(|| store.get(&format!("source:{}:token", source_id)))
             {
                 obj.insert("api_key".to_string(), serde_json::Value::String(real.clone()));
@@ -59,12 +72,24 @@ fn window_hash(text: &str) -> String {
 
 fn record_sync_error(conn: &Connection, source_id: i64, err: &str) {
     let redacted = err.chars().take(1000).collect::<String>();
-    crate::common::best_effort("record_sync_error", conn.execute("UPDATE sources SET last_error = ?1, error_count = COALESCE(error_count,0)+1 WHERE id = ?2", rusqlite::params![redacted, source_id]));
+    crate::common::best_effort(
+        "record_sync_error",
+        conn.execute(
+            "UPDATE sources SET last_error = ?1, error_count = COALESCE(error_count,0)+1 WHERE id = ?2",
+            rusqlite::params![redacted, source_id],
+        ),
+    );
     let msg = format!("sync failed for source {}", source_id);
     crate::common::best_effort("record_sync_error", conn.execute("INSERT INTO system_events (component, level, source_id, message, detail) VALUES ('pipeline','error',?1,?2,?3)", rusqlite::params![source_id, msg, redacted]));
 }
 fn record_sync_success(conn: &Connection, source_id: i64) {
-    crate::common::best_effort("record_sync_success", conn.execute("UPDATE sources SET last_error = NULL, error_count = 0, last_synced_at = datetime('now') WHERE id = ?1", [source_id]));
+    crate::common::best_effort(
+        "record_sync_success",
+        conn.execute(
+            "UPDATE sources SET last_error = NULL, error_count = 0, last_synced_at = datetime('now') WHERE id = ?1",
+            [source_id],
+        ),
+    );
 }
 
 /// Catcher visibility: a PDF whose repair pass strictly improved the text
@@ -87,7 +112,8 @@ async fn record_unreadable_listing(data_dir: &str, source_id: i64, unreadable: &
     if unreadable.is_empty() {
         return;
     }
-    let shown: Vec<&str> = unreadable.iter().take(5).map(|s| if s.is_empty() { "(root)" } else { s.as_str() }).collect();
+    let shown: Vec<&str> =
+        unreadable.iter().take(5).map(|s| if s.is_empty() { "(root)" } else { s.as_str() }).collect();
     let detail = format!("{} unreadable: {}", unreadable.len(), shown.join(", "));
     tracing::warn!("folder source {}: {}", source_id, detail);
     let _ = run_db(data_dir, move |conn| {
@@ -118,7 +144,8 @@ where
 async fn job_status(data_dir: &str, job_id: i64) -> Result<String, String> {
     run_db(data_dir, move |conn| {
         conn.query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |r| r.get(0)).map_err(|e| e.to_string())
-    }).await
+    })
+    .await
 }
 
 async fn job_cancelled(data_dir: &str, job_id: i64) -> Result<bool, String> {
@@ -159,7 +186,9 @@ async fn wait_cancelled(data_dir: &str, job_id: i64) {
         if crate::jobs::cancel_requested(data_dir, job_id) {
             return;
         }
-        if tick % CANCEL_DB_EVERY == 0 && matches!(job_status(data_dir, job_id).await.as_deref(), Ok("cancelled")) {
+        if tick.is_multiple_of(CANCEL_DB_EVERY)
+            && matches!(job_status(data_dir, job_id).await.as_deref(), Ok("cancelled"))
+        {
             return;
         }
     }
@@ -170,7 +199,11 @@ async fn wait_cancelled(data_dir: &str, job_id: i64) {
 /// blocking thread finishes, but no further batch starts) and the job gets
 /// `Err("job cancelled")`. Provider timeouts still bound a hung call for
 /// jobs nobody cancels (`embed_timeout`).
-async fn until_cancelled<T>(data_dir: &str, job_id: i64, call: impl std::future::Future<Output = T>) -> Result<T, String> {
+async fn until_cancelled<T>(
+    data_dir: &str,
+    job_id: i64,
+    call: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
     tokio::select! {
         out = call => Ok(out),
         _ = wait_cancelled(data_dir, job_id) => Err("job cancelled".to_string()),
@@ -182,7 +215,9 @@ async fn until_cancelled<T>(data_dir: &str, job_id: i64, call: impl std::future:
 /// reads straight off the log timestamps.
 fn log_cancel_landed(conn: &Connection, job_id: i64) {
     let row: Option<(String, i64, i64)> = conn
-        .query_row("SELECT kind, processed, total FROM jobs WHERE id=?1", [job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT kind, processed, total FROM jobs WHERE id=?1", [job_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .ok();
     if let Some((kind, processed, total)) = row {
         tracing::info!("job {} ({}) stopped: cancelled, {}/{} docs kept", job_id, kind, processed, total);
@@ -191,7 +226,12 @@ fn log_cancel_landed(conn: &Connection, job_id: i64) {
 
 /// Returns `(docs, skipped)` — `skipped` are files present at the source but
 /// unreadable (folder connector), kept out of purge (B57 safety).
-async fn fetch_docs(connector_type: &str, config: &serde_json::Value, source_id: i64, data_dir: &str) -> Result<(Vec<IngestionDoc>, Vec<String>), String> {
+async fn fetch_docs(
+    connector_type: &str,
+    config: &serde_json::Value,
+    source_id: i64,
+    data_dir: &str,
+) -> Result<(Vec<IngestionDoc>, Vec<String>), String> {
     // R10.2: Jira/GDrive/Linear must not silently succeed with 0 items
     let (docs, skipped) = match connector_type {
         "folder" => {
@@ -200,9 +240,7 @@ async fn fetch_docs(connector_type: &str, config: &serde_json::Value, source_id:
             (docs, skipped)
         }
         "gdrive" => {
-            let gc = GDriveConnector::new(config)
-                .map_err(|e| e.to_string())?
-                .with_data_dir(data_dir, source_id);
+            let gc = GDriveConnector::new(config).map_err(|e| e.to_string())?.with_data_dir(data_dir, source_id);
             let (docs, skipped, _cursor) = gc.fetch_with_skipped("").await.map_err(|e| e.to_string())?;
             (docs, skipped)
         }
@@ -210,20 +248,43 @@ async fn fetch_docs(connector_type: &str, config: &serde_json::Value, source_id:
             let mc = MiroConnector::new(config).map_err(|e| e.to_string())?;
             (fetch_miro(&mc, data_dir, source_id).await?, Vec::new())
         }
-        "github" => {
-            let gh = GitHubConnector::new(config).map_err(|e| e.to_string())?;
-            (fetch_github(&gh, data_dir, source_id).await?, Vec::new())
+        "github" | "notion" | "confluence" | "slack" => {
+            (fetch_incremental_docs(connector_type, config, data_dir, source_id).await?, Vec::new())
         }
         _ => (fetch_api_docs(connector_type, config, source_id).await?, Vec::new()),
     };
     Ok((docs, skipped))
 }
 
+/// R52.2: cursor-tracked incremental connectors (GitHub, Notion, Confluence, Slack).
+async fn fetch_incremental_docs(
+    connector_type: &str,
+    config: &serde_json::Value,
+    data_dir: &str,
+    source_id: i64,
+) -> Result<Vec<IngestionDoc>, String> {
+    match connector_type {
+        "github" => fetch_github(&GitHubConnector::new(config).map_err(|e| e.to_string())?, data_dir, source_id).await,
+        "notion" => fetch_notion(&NotionConnector::new(config).map_err(|e| e.to_string())?, data_dir, source_id).await,
+        "confluence" => {
+            fetch_confluence(&ConfluenceConnector::new(config).map_err(|e| e.to_string())?, data_dir, source_id).await
+        }
+        "slack" => fetch_slack(&SlackConnector::new(config).map_err(|e| e.to_string())?, data_dir, source_id).await,
+        _ => Err(format!("unknown incremental connector '{}'", connector_type)),
+    }
+}
+
 /// Full-fetch API connectors with no skipped set (Jira, Linear, REST).
-async fn fetch_api_docs(connector_type: &str, config: &serde_json::Value, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
+async fn fetch_api_docs(
+    connector_type: &str,
+    config: &serde_json::Value,
+    source_id: i64,
+) -> Result<Vec<IngestionDoc>, String> {
     let docs = match connector_type {
         "jira" => JiraConnector::new(config).map_err(|e| e.to_string())?.fetch("").await.map_err(|e| e.to_string())?.0,
-        "linear" => LinearConnector::new(config).map_err(|e| e.to_string())?.fetch("").await.map_err(|e| e.to_string())?.0,
+        "linear" => {
+            LinearConnector::new(config).map_err(|e| e.to_string())?.fetch("").await.map_err(|e| e.to_string())?.0
+        }
         "rest" => RestConnector::new(config).map_err(|e| e.to_string())?.fetch("").await.map_err(|e| e.to_string())?.0,
         _ => return Err(format!("unknown connector '{}'", connector_type)),
     };
@@ -279,7 +340,8 @@ fn miro_known(conn: &Connection, source_id: i64) -> MiroKnown {
 /// as their stored doc (hash-equal → upsert skips them, purge keeps them).
 async fn fetch_miro(mc: &MiroConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
     let known = run_db(data_dir, move |conn| Ok::<_, String>(miro_known(conn, source_id))).await?;
-    let stamps: std::collections::HashMap<String, String> = known.iter().map(|(id, (m, _))| (id.clone(), m.clone())).collect();
+    let stamps: std::collections::HashMap<String, String> =
+        known.iter().map(|(id, (m, _))| (id.clone(), m.clone())).collect();
     let fetched = mc.fetch(&stamps).await.map_err(|e| e.to_string())?;
     let mut docs = Vec::new();
     let mut next = serde_json::Map::new();
@@ -298,33 +360,74 @@ async fn fetch_miro(mc: &MiroConnector, data_dir: &str, source_id: i64) -> Resul
     }
     let cursor = serde_json::json!({"miro": next}).to_string();
     run_db(data_dir, move |conn| {
-        conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![cursor, source_id]).map_err(|e| e.to_string())?;
+        conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![cursor, source_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     })
     .await?;
     Ok(docs)
 }
 
-/// R52.2a: incremental GitHub fetch (PRs, Issues, Discussions, repo docs/ADRs).
-/// Persists `{"github": {"since": "...", "blobs": {...}}}` in `sources.last_sync_cursor`
-/// so subsequent syncs fetch only updated threads and changed doc blobs.
-async fn fetch_github(gh: &GitHubConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
-    let raw_cursor = run_db(data_dir, move |conn| {
+async fn read_source_cursor(data_dir: &str, source_id: i64) -> Result<String, String> {
+    run_db(data_dir, move |conn| {
         let cur: String = conn
             .query_row("SELECT COALESCE(last_sync_cursor, '') FROM sources WHERE id=?1", [source_id], |r| r.get(0))
             .unwrap_or_default();
         Ok::<_, String>(cur)
     })
-    .await?;
-    let prev = GitHubCursor::from_source_cursor(&raw_cursor);
-    let (docs, next) = gh.fetch(&prev).await.map_err(|e| e.to_string())?;
-    let next_raw = next.to_source_cursor();
+    .await
+}
+
+async fn write_source_cursor(data_dir: &str, source_id: i64, cursor: String) -> Result<(), String> {
     run_db(data_dir, move |conn| {
-        conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![next_raw, source_id])
+        conn.execute("UPDATE sources SET last_sync_cursor=?1 WHERE id=?2", rusqlite::params![cursor, source_id])
             .map_err(|e| e.to_string())?;
         Ok(())
     })
-    .await?;
+    .await
+}
+
+/// R52.2a: incremental GitHub fetch (PRs, Issues, Discussions, repo docs/ADRs).
+/// Persists `{"github": {"since": "...", "blobs": {...}}}` in `sources.last_sync_cursor`
+/// so subsequent syncs fetch only updated threads and changed doc blobs.
+async fn fetch_github(gh: &GitHubConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
+    let raw_cursor = read_source_cursor(data_dir, source_id).await?;
+    let prev = GitHubCursor::from_source_cursor(&raw_cursor);
+    let (docs, next) = gh.fetch(&prev).await.map_err(|e| e.to_string())?;
+    write_source_cursor(data_dir, source_id, next.to_source_cursor()).await?;
+    Ok(docs)
+}
+
+/// R52.2b: incremental Notion wiki fetch (pages + block trees + properties).
+async fn fetch_notion(nc: &NotionConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
+    let raw_cursor = read_source_cursor(data_dir, source_id).await?;
+    let prev = NotionCursor::from_source_cursor(&raw_cursor);
+    let (docs, next) = nc.fetch(&prev).await.map_err(|e| e.to_string())?;
+    write_source_cursor(data_dir, source_id, next.to_source_cursor()).await?;
+    Ok(docs)
+}
+
+/// R52.2b: incremental Confluence wiki fetch (Cloud + Server/DC CQL pages + comments).
+async fn fetch_confluence(
+    cc: &ConfluenceConnector,
+    data_dir: &str,
+    source_id: i64,
+) -> Result<Vec<IngestionDoc>, String> {
+    let raw_cursor = read_source_cursor(data_dir, source_id).await?;
+    let prev = ConfluenceCursor::from_source_cursor(&raw_cursor);
+    let (docs, next) = cc.fetch(&prev).await.map_err(|e| e.to_string())?;
+    write_source_cursor(data_dir, source_id, next.to_source_cursor()).await?;
+    Ok(docs)
+}
+
+/// R52.2c: Slack export ZIP/folder import or incremental live Bot token sync.
+async fn fetch_slack(sc: &SlackConnector, data_dir: &str, source_id: i64) -> Result<Vec<IngestionDoc>, String> {
+    let raw_cursor = read_source_cursor(data_dir, source_id).await?;
+    let prev = SlackCursor::from_source_cursor(&raw_cursor);
+    let (docs, next) = sc.fetch(&prev).await.map_err(|e| e.to_string())?;
+    if next != prev {
+        write_source_cursor(data_dir, source_id, next.to_source_cursor()).await?;
+    }
     Ok(docs)
 }
 
@@ -374,8 +477,7 @@ async fn purge_missing_for_sync(
     if !connector_supports_purge(connector_type) {
         return 0;
     }
-    let fetched: std::collections::HashSet<String> =
-        docs.iter().map(|d| d.external_id.clone()).collect();
+    let fetched: std::collections::HashSet<String> = docs.iter().map(|d| d.external_id.clone()).collect();
     // unreadable-but-present files still exist at the source — never purge them
     purge_fetched_set(data_dir, source_id, fetched, skipped.to_vec()).await
 }
@@ -429,10 +531,25 @@ fn purge_missing_inner(
 /// Live job progress: `processed` counts files scanned, `result` carries the
 /// changed/unchanged-so-far counts in the final result's shape, so progress
 /// reads "200/514 · 3 changed" instead of implying a full re-sync.
-async fn update_sync_progress(data_dir: &str, job_id: i64, processed: i64, items: i64, entities: i64, purged: i64, unchanged: i64) {
-    let result = serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged}).to_string();
+async fn update_sync_progress(
+    data_dir: &str,
+    job_id: i64,
+    processed: i64,
+    items: i64,
+    entities: i64,
+    purged: i64,
+    unchanged: i64,
+) {
+    let result =
+        serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged}).to_string();
     let _ = run_db(data_dir, move |conn| {
-        crate::common::best_effort("update_sync_progress", conn.execute("UPDATE jobs SET processed=?1, result=?2 WHERE id=?3", rusqlite::params![processed, result, job_id]));
+        crate::common::best_effort(
+            "update_sync_progress",
+            conn.execute(
+                "UPDATE jobs SET processed=?1, result=?2 WHERE id=?3",
+                rusqlite::params![processed, result, job_id],
+            ),
+        );
         Ok(())
     })
     .await;
@@ -474,10 +591,13 @@ fn stamp_extractor_gen(conn: &Connection, item_id: i64, external_id: &str) -> Re
 /// columns untouched — only folder syncs set them).
 fn store_fingerprint(conn: &Connection, item_id: i64, fp: Option<(u64, u64)>) {
     if let Some((mtime_ms, len)) = fp {
-        crate::common::best_effort("store_fingerprint", conn.execute(
-            "UPDATE ingested_items SET file_mtime_ms=?1, file_size=?2 WHERE id=?3",
-            rusqlite::params![mtime_ms as i64, len as i64, item_id],
-        ));
+        crate::common::best_effort(
+            "store_fingerprint",
+            conn.execute(
+                "UPDATE ingested_items SET file_mtime_ms=?1, file_size=?2 WHERE id=?3",
+                rusqlite::params![mtime_ms as i64, len as i64, item_id],
+            ),
+        );
     }
 }
 
@@ -494,14 +614,10 @@ fn purge_item(conn: &Connection, item_id: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
-    conn.execute("DELETE FROM ingested_items WHERE id=?1", [item_id])
-        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM ingested_items WHERE id=?1", [item_id]).map_err(|e| e.to_string())?;
     for tag_id in tag_ids {
-        conn.execute(
-            "UPDATE tags SET count = (SELECT COUNT(*) FROM chunk_tags WHERE tag_id=?1) WHERE id=?1",
-            [tag_id],
-        )
-        .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE tags SET count = (SELECT COUNT(*) FROM chunk_tags WHERE tag_id=?1) WHERE id=?1", [tag_id])
+            .map_err(|e| e.to_string())?;
     }
     crate::common::best_effort("drop unused tags", conn.execute("DELETE FROM tags WHERE count <= 0", []));
     Ok(())
@@ -510,7 +626,14 @@ fn purge_item(conn: &Connection, item_id: i64) -> Result<(), String> {
 /// R46.7: insert/refresh the item of an image file. `None` = touched but
 /// identical (hash + completion marker match): only the stat fingerprint
 /// refreshes, like `upsert_doc`.
-fn upsert_image_item(conn: &Connection, source_id: i64, rel: &str, title: &str, digest: &str, fp: Option<(u64, u64)>) -> Result<Option<i64>, String> {
+fn upsert_image_item(
+    conn: &Connection,
+    source_id: i64,
+    rel: &str,
+    title: &str,
+    digest: &str,
+    fp: Option<(u64, u64)>,
+) -> Result<Option<i64>, String> {
     let existing: Option<(i64, String, Option<String>)> = conn
         .query_row(
             "SELECT id, content_hash, processed_hash FROM ingested_items WHERE source_id=?1 AND external_id=?2",
@@ -560,15 +683,27 @@ fn folder_place(conn: &Connection, source_id: i64, doc_path: &str) -> Option<cra
 /// (the hosting chunk ids are new on every store). R46.15: a doc that
 /// carries its package (Drive) hosts images whatever its external id says.
 async fn store_doc_assets(ctx: &ClassifyCtx) -> Result<(), String> {
-    if ctx.package.is_none() && !crate::assets::hosts_images(&ctx.external_id) && !crate::assets::hosts_images(&ctx.base_ref) {
+    if ctx.package.is_none()
+        && !crate::assets::hosts_images(&ctx.external_id)
+        && !crate::assets::hosts_images(&ctx.base_ref)
+    {
         return Ok(());
     }
-    let (source_id, item_id, doc_path, settings) = (ctx.source_id, ctx.item_id, ctx.base_ref.clone(), ctx.settings.clone());
+    let (source_id, item_id, doc_path, settings) =
+        (ctx.source_id, ctx.item_id, ctx.base_ref.clone(), ctx.settings.clone());
     let package = ctx.package.clone();
     run_db(&ctx.data_dir, move |conn| {
         let place = folder_place(conn, source_id, &doc_path);
         let cap = crate::assets::max_bytes(&settings, conn);
-        crate::assets::store_embedded(conn, source_id, item_id, place.as_ref(), package.as_deref().map(Vec::as_slice), cap).map(|_| ())
+        crate::assets::store_embedded(
+            conn,
+            source_id,
+            item_id,
+            place.as_ref(),
+            package.as_deref().map(Vec::as_slice),
+            cap,
+        )
+        .map(|_| ())
     })
     .await
 }
@@ -651,7 +786,9 @@ fn finish_job_inner(
             // scanned, processed = docs walked) — `items` is only the
             // changed/new subset and used to overwrite both, making a
             // 10-file resync with 3 changed files read as 3/3.
-            let result = serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged}).to_string();
+            let result =
+                serde_json::json!({"items": items, "entities": entities, "purged": purged, "unchanged": unchanged})
+                    .to_string();
             let n = conn
                 .execute("UPDATE jobs SET status='done', finished_at=datetime('now'), result=?1, error=NULL WHERE id=?2 AND COALESCE(status, '') <> 'cancelled'", rusqlite::params![result, job_id])
                 .unwrap_or(0);
@@ -688,11 +825,22 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new(classifier: Arc<Classifier>, embedder: Arc<Embedder>, settings: Arc<SettingsService>, data_dir: String, jobs: Arc<crate::jobs::JobManager>) -> Self {
+    pub fn new(
+        classifier: Arc<Classifier>,
+        embedder: Arc<Embedder>,
+        settings: Arc<SettingsService>,
+        data_dir: String,
+        jobs: Arc<crate::jobs::JobManager>,
+    ) -> Self {
         Self { classifier, embedder, settings, data_dir, jobs }
     }
     // legacy new for tests (creates dummy jobs)
-    pub fn new_for_test(classifier: Arc<Classifier>, embedder: Arc<Embedder>, settings: Arc<SettingsService>, data_dir: String) -> Self {
+    pub fn new_for_test(
+        classifier: Arc<Classifier>,
+        embedder: Arc<Embedder>,
+        settings: Arc<SettingsService>,
+        data_dir: String,
+    ) -> Self {
         Self { classifier, embedder, settings, data_dir, jobs: crate::jobs::JobManager::new() }
     }
 
@@ -762,7 +910,12 @@ impl Pipeline {
         self.run_guarded(source_id, job_id, body).await;
     }
 
-    async fn run_embed_missing(&self, source_id: i64, job_id: i64, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
+    async fn run_embed_missing(
+        &self,
+        source_id: i64,
+        job_id: i64,
+        data_dir: &str,
+    ) -> Result<(i64, i64, i64, i64), String> {
         let label: String = run_db(data_dir, move |conn| {
             conn.query_row("SELECT label FROM sources WHERE id=?1", [source_id], |r| r.get(0))
                 .map_err(|e| e.to_string())
@@ -798,14 +951,9 @@ impl Pipeline {
             let contents: Vec<String> = batch.iter().map(|(_, c, _)| c.clone()).collect();
             let embed_texts: Vec<String> = batch.iter().map(|(_, c, p)| crate::markdown::embed_input(p, c)).collect();
             let call = self.embedder.embed_gated(contents, embed_texts, gated, embed_min_signal());
-            let out = until_cancelled(data_dir, job_id, call)
-                .await?
-                .unwrap_or_else(|_| vec![None; batch.len()]);
-            let updates: Vec<(i64, Vec<u8>)> = batch
-                .iter()
-                .zip(out)
-                .filter_map(|((id, _, _), blob)| blob.map(|b| (*id, b)))
-                .collect();
+            let out = until_cancelled(data_dir, job_id, call).await?.unwrap_or_else(|_| vec![None; batch.len()]);
+            let updates: Vec<(i64, Vec<u8>)> =
+                batch.iter().zip(out).filter_map(|((id, _, _), blob)| blob.map(|b| (*id, b))).collect();
             if updates.is_empty() {
                 continue;
             }
@@ -815,7 +963,10 @@ impl Pipeline {
         // processed/total instead of N/0 (finish_job no longer back-fills it).
         let total = processed;
         let _ = run_db(data_dir, move |conn| {
-            crate::common::best_effort("run_embed_missing", conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total, job_id]));
+            crate::common::best_effort(
+                "run_embed_missing",
+                conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total, job_id]),
+            );
             Ok(())
         })
         .await;
@@ -861,12 +1012,21 @@ impl Pipeline {
         finish_job_inner(&self.jobs, &self.data_dir, conn, source_id, job_id, res);
     }
 
-    async fn run_sync_inner(&self, source_id: i64, job_id: i64, force_reclassify: bool, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
+    async fn run_sync_inner(
+        &self,
+        source_id: i64,
+        job_id: i64,
+        force_reclassify: bool,
+        data_dir: &str,
+    ) -> Result<(i64, i64, i64, i64), String> {
         // load source
         let (connector_type, config_str) = run_db(data_dir, move |conn| {
-            let mut stmt = conn.prepare("SELECT connector, config FROM sources WHERE id = ?1").map_err(|e| e.to_string())?;
-            stmt.query_row([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|_| "Source not found".to_string())
-        }).await?;
+            let mut stmt =
+                conn.prepare("SELECT connector, config FROM sources WHERE id = ?1").map_err(|e| e.to_string())?;
+            stmt.query_row([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|_| "Source not found".to_string())
+        })
+        .await?;
         let mut config: serde_json::Value = serde_json::from_str(&config_str).unwrap_or(serde_json::json!({}));
         config = resolve_config(data_dir, source_id, config);
         // Folder sync is incremental (stat listing + stored fingerprints decide
@@ -879,14 +1039,17 @@ impl Pipeline {
         let (docs, skipped) = fetch_docs(&connector_type, &config, source_id, data_dir).await?;
         tracing::debug!(target: "anchorcore::perf", docs = docs.len(), ms = t_fetch.elapsed().as_millis(), "fetch");
         // B57: purge stored items that disappeared remotely (hard-delete).
-        let purged_items =
-            purge_missing_for_sync(data_dir, source_id, &connector_type, &docs, &skipped).await;
+        let purged_items = purge_missing_for_sync(data_dir, source_id, &connector_type, &docs, &skipped).await;
         // update job total
         let total_docs = docs.len() as i64;
         run_db(data_dir, move |conn| {
-            crate::common::best_effort("run_sync_inner", conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total_docs, job_id]));
+            crate::common::best_effort(
+                "run_sync_inner",
+                conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total_docs, job_id]),
+            );
             Ok(())
-        }).await?;
+        })
+        .await?;
         let mut created_items = 0i64;
         let mut new_entities = 0i64;
         let mut unchanged = 0i64;
@@ -902,18 +1065,35 @@ impl Pipeline {
                 }
                 None => unchanged += 1,
             }
-            update_sync_progress(data_dir, job_id, (idx + 1) as i64, created_items, new_entities, purged_items, unchanged).await;
+            update_sync_progress(
+                data_dir,
+                job_id,
+                (idx + 1) as i64,
+                created_items,
+                new_entities,
+                purged_items,
+                unchanged,
+            )
+            .await;
         }
         Ok((created_items, new_entities, purged_items, unchanged))
     }
 
     /// One fetched API doc: hash-skip or classify. Returns `Some(n)` when
     /// (re)classified with N entities.
-    async fn sync_fetched_doc(&self, data_dir: &str, source_id: i64, job_id: i64, doc: &IngestionDoc, force: bool) -> Result<Option<usize>, String> {
+    async fn sync_fetched_doc(
+        &self,
+        data_dir: &str,
+        source_id: i64,
+        job_id: i64,
+        doc: &IngestionDoc,
+        force: bool,
+    ) -> Result<Option<usize>, String> {
         let upserted = Box::pin(self.upsert_doc(data_dir, source_id, doc, None)).await?;
         if upserted || force {
             let n = Box::pin(self.classify_and_store(data_dir, source_id, job_id, doc, force)).await?;
-            Box::pin(self.mark_item_processed(data_dir, source_id, &doc.external_id, &content_hash(&doc.text), None)).await?;
+            Box::pin(self.mark_item_processed(data_dir, source_id, &doc.external_id, &content_hash(&doc.text), None))
+                .await?;
             return Ok(Some(n));
         }
         Ok(None)
@@ -925,7 +1105,14 @@ impl Pipeline {
     /// Unreadable files stay in the listing, so purge can never mistake them
     /// for deleted (B57); entries the walk itself could not read travel as
     /// `unreadable` and spare their subtrees (R48.22).
-    async fn run_folder_sync(&self, source_id: i64, job_id: i64, force_reclassify: bool, config: &serde_json::Value, data_dir: &str) -> Result<(i64, i64, i64, i64), String> {
+    async fn run_folder_sync(
+        &self,
+        source_id: i64,
+        job_id: i64,
+        force_reclassify: bool,
+        config: &serde_json::Value,
+        data_dir: &str,
+    ) -> Result<(i64, i64, i64, i64), String> {
         let fc = FolderConnector::new(config).map_err(|e| e.to_string())?;
         let t_list = std::time::Instant::now();
         // R51.11: offload recursive filesystem stat walk off the async runtime.
@@ -939,9 +1126,13 @@ impl Pipeline {
         let purged_items = purge_fetched_set(data_dir, source_id, fetched, unreadable).await;
         let total = listed.len() as i64;
         run_db(data_dir, move |conn| {
-            crate::common::best_effort("run_folder_sync", conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total, job_id]));
+            crate::common::best_effort(
+                "run_folder_sync",
+                conn.execute("UPDATE jobs SET total=?1 WHERE id=?2", rusqlite::params![total, job_id]),
+            );
             Ok(())
-        }).await?;
+        })
+        .await?;
         let known = if force_reclassify {
             std::collections::HashMap::new()
         } else {
@@ -956,7 +1147,8 @@ impl Pipeline {
             if job_cancelled_with_db(data_dir, job_id, check_db).await? {
                 return Err("job cancelled".to_string());
             }
-            let outcome = Box::pin(self.sync_listed_file(data_dir, source_id, job_id, force_reclassify, &known, f)).await?;
+            let outcome =
+                Box::pin(self.sync_listed_file(data_dir, source_id, job_id, force_reclassify, &known, f)).await?;
             match outcome {
                 FileOutcome::Classified(n) => {
                     created_items += 1;
@@ -967,7 +1159,16 @@ impl Pipeline {
             }
             since_progress += 1;
             if should_flush_sync_progress(&outcome, since_progress, idx, listed.len()) {
-                update_sync_progress(data_dir, job_id, (idx + 1) as i64, created_items, new_entities, purged_items, unchanged).await;
+                update_sync_progress(
+                    data_dir,
+                    job_id,
+                    (idx + 1) as i64,
+                    created_items,
+                    new_entities,
+                    purged_items,
+                    unchanged,
+                )
+                .await;
                 since_progress = 0;
             }
         }
@@ -1011,13 +1212,19 @@ impl Pipeline {
 
     /// Extract one listed text file (unreadable counts as processed, never
     /// purged) and run the shared upsert → classify tail.
-    async fn sync_text_file(&self, data_dir: &str, source_id: i64, job_id: i64, force: bool, f: &ListedFile) -> Result<FileOutcome, String> {
+    async fn sync_text_file(
+        &self,
+        data_dir: &str,
+        source_id: i64,
+        job_id: i64,
+        force: bool,
+        f: &ListedFile,
+    ) -> Result<FileOutcome, String> {
         let f_clone = f.clone();
         // R51.11: offload file read + format extraction (PDF/DOCX/etc.) off the async runtime.
-        let (extracted, pdf_note) =
-            tokio::task::spawn_blocking(move || FolderConnector::extract_listed(&f_clone))
-                .await
-                .map_err(|e| e.to_string())?;
+        let (extracted, pdf_note) = tokio::task::spawn_blocking(move || FolderConnector::extract_listed(&f_clone))
+            .await
+            .map_err(|e| e.to_string())?;
         let text = match extracted {
             Ok(t) => t,
             Err(e) => {
@@ -1040,7 +1247,14 @@ impl Pipeline {
         let upserted = Box::pin(self.upsert_doc(data_dir, source_id, &doc, Some((f.mtime_ms, f.len)))).await?;
         if upserted || force {
             let n = Box::pin(self.classify_and_store(data_dir, source_id, job_id, &doc, force)).await?;
-            Box::pin(self.mark_item_processed(data_dir, source_id, &doc.external_id, &content_hash(&doc.text), Some((f.mtime_ms, f.len)))).await?;
+            Box::pin(self.mark_item_processed(
+                data_dir,
+                source_id,
+                &doc.external_id,
+                &content_hash(&doc.text),
+                Some((f.mtime_ms, f.len)),
+            ))
+            .await?;
             return Ok(FileOutcome::Classified(n));
         }
         // Touched-but-identical: extracted, hash unchanged — processed, no counts.
@@ -1070,9 +1284,8 @@ impl Pipeline {
             let Some(item_id) = upsert_image_item(conn, source_id, &f.rel, &title, &digest, fp)? else {
                 return Ok(FileOutcome::NoChange);
             };
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             crate::assets::store_file(&tx, source_id, item_id, resolved, cap)?;
             tx.execute("UPDATE ingested_items SET processed_hash=?1 WHERE id=?2", rusqlite::params![digest, item_id])
                 .map_err(|e| e.to_string())?;
@@ -1090,7 +1303,11 @@ impl Pipeline {
         let f = f.clone();
         run_db(data_dir, move |conn| {
             let item: Option<i64> = conn
-                .query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id=?2", rusqlite::params![source_id, f.rel], |r| r.get(0))
+                .query_row(
+                    "SELECT id FROM ingested_items WHERE source_id=?1 AND external_id=?2",
+                    rusqlite::params![source_id, f.rel],
+                    |r| r.get(0),
+                )
                 .ok();
             let cap = crate::assets::max_bytes(&settings, conn);
             let (Some(item_id), Some(resolved)) = (item, crate::assets::read_file(&f.path, &f.rel, cap)) else {
@@ -1101,7 +1318,13 @@ impl Pipeline {
         .await
     }
 
-    async fn upsert_doc(&self, data_dir: &str, source_id: i64, doc: &IngestionDoc, fp: Option<(u64, u64)>) -> Result<bool, String> {
+    async fn upsert_doc(
+        &self,
+        data_dir: &str,
+        source_id: i64,
+        doc: &IngestionDoc,
+        fp: Option<(u64, u64)>,
+    ) -> Result<bool, String> {
         let digest = content_hash(&doc.text);
         // R50.18: the PDF-suspect verdict is scored once, here, from the text
         // being stored; retrieval and the item flag read the column.
@@ -1145,21 +1368,53 @@ impl Pipeline {
     /// classify + finalize. Carries the stat fingerprint with it, so a
     /// cancel/failure anywhere earlier leaves the item reprocessable:
     /// stale fingerprint → re-extract, stale processed_hash → reclassify.
-    async fn mark_item_processed(&self, data_dir: &str, source_id: i64, external_id: &str, digest: &str, fp: Option<(u64, u64)>) -> Result<(), String> {
+    async fn mark_item_processed(
+        &self,
+        data_dir: &str,
+        source_id: i64,
+        external_id: &str,
+        digest: &str,
+        fp: Option<(u64, u64)>,
+    ) -> Result<(), String> {
         let external_id = external_id.to_string();
         let digest = digest.to_string();
         run_db(data_dir, move |conn| {
-            conn.execute("UPDATE ingested_items SET processed_hash=?1 WHERE source_id=?2 AND external_id=?3", rusqlite::params![digest, source_id, external_id]).map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE ingested_items SET processed_hash=?1 WHERE source_id=?2 AND external_id=?3",
+                rusqlite::params![digest, source_id, external_id],
+            )
+            .map_err(|e| e.to_string())?;
             if let Some((mtime_ms, len)) = fp {
-                conn.execute("UPDATE ingested_items SET file_mtime_ms=?1, file_size=?2 WHERE source_id=?3 AND external_id=?4", rusqlite::params![mtime_ms as i64, len as i64, source_id, external_id]).map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE ingested_items SET file_mtime_ms=?1, file_size=?2 WHERE source_id=?3 AND external_id=?4",
+                    rusqlite::params![mtime_ms as i64, len as i64, source_id, external_id],
+                )
+                .map_err(|e| e.to_string())?;
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
-    async fn classify_and_store(&self, data_dir: &str, source_id: i64, job_id: i64, doc: &IngestionDoc, force_reclassify: bool) -> Result<usize, String> {
+    async fn classify_and_store(
+        &self,
+        data_dir: &str,
+        source_id: i64,
+        job_id: i64,
+        doc: &IngestionDoc,
+        force_reclassify: bool,
+    ) -> Result<usize, String> {
         let mut perf = PhaseTimes::new();
-        let mut ctx = ClassifyCtx::new(data_dir, source_id, job_id, doc, force_reclassify, self.settings.clone(), self.classifier.clone(), self.embedder.clone());
+        let mut ctx = ClassifyCtx::new(
+            data_dir,
+            source_id,
+            job_id,
+            doc,
+            force_reclassify,
+            self.settings.clone(),
+            self.classifier.clone(),
+            self.embedder.clone(),
+        );
         ctx.load_item_meta().await?;
         perf.mark("meta");
         ctx.detect_doc_type().await?;
@@ -1246,7 +1501,16 @@ struct ClassifyCtx {
 }
 
 impl ClassifyCtx {
-    fn new(data_dir: &str, source_id: i64, job_id: i64, doc: &IngestionDoc, force: bool, settings: Arc<SettingsService>, classifier: Arc<Classifier>, embedder: Arc<Embedder>) -> Self {
+    fn new(
+        data_dir: &str,
+        source_id: i64,
+        job_id: i64,
+        doc: &IngestionDoc,
+        force: bool,
+        settings: Arc<SettingsService>,
+        classifier: Arc<Classifier>,
+        embedder: Arc<Embedder>,
+    ) -> Self {
         let base_ref = if doc.source_ref.is_empty() { doc.title.clone() } else { doc.source_ref.clone() };
         let windows = crate::chunking::classify_windows(&doc.text);
         Self {
@@ -1275,14 +1539,27 @@ impl ClassifyCtx {
         let source_id = self.source_id;
         let external_id = self.external_id.clone();
         let (item_id, label, prev_hashes, doc_type) = run_db(&self.data_dir, move |conn| {
-            let item_id: i64 = conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id=?2", rusqlite::params![source_id, external_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            let item_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM ingested_items WHERE source_id=?1 AND external_id=?2",
+                    rusqlite::params![source_id, external_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
             // R48.11: the label gates cloud embedding — a failed read fails the job, never defaults open.
-            let label: String = conn.query_row("SELECT label FROM sources WHERE id=?1", [source_id], |r| r.get(0)).map_err(|e| e.to_string())?;
-            let s: String = conn.query_row("SELECT window_hashes FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0)).unwrap_or_else(|_| "{}".to_string());
+            let label: String = conn
+                .query_row("SELECT label FROM sources WHERE id=?1", [source_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let s: String = conn
+                .query_row("SELECT window_hashes FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0))
+                .unwrap_or_else(|_| "{}".to_string());
             let prev_hashes: std::collections::HashMap<String, String> = serde_json::from_str(&s).unwrap_or_default();
-            let doc_type: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0)).unwrap_or_default();
+            let doc_type: String = conn
+                .query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0))
+                .unwrap_or_default();
             Ok((item_id, label, prev_hashes, doc_type))
-        }).await?;
+        })
+        .await?;
         self.item_id = item_id;
         self.label = label;
         self.prev_hashes = prev_hashes;
@@ -1313,9 +1590,11 @@ impl ClassifyCtx {
         self.doc_type = doc_type.clone();
         let item_id = self.item_id;
         run_db(&self.data_dir, move |conn| {
-            conn.execute("UPDATE ingested_items SET doc_type=?1 WHERE id=?2", rusqlite::params![doc_type, item_id]).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE ingested_items SET doc_type=?1 WHERE id=?2", rusqlite::params![doc_type, item_id])
+                .map_err(|e| e.to_string())?;
             Ok(())
-        }).await
+        })
+        .await
     }
 
     /// R33.2/R33.4: structured files (source + hierarchical config) are never
@@ -1342,11 +1621,8 @@ impl ClassifyCtx {
                 continue;
             }
             self.new_hashes.insert(index.to_string(), h);
-            let source_ref = if self.windows.len() > 1 {
-                format!("{} §{}", self.base_ref, index)
-            } else {
-                self.base_ref.clone()
-            };
+            let source_ref =
+                if self.windows.len() > 1 { format!("{} §{}", self.base_ref, index) } else { self.base_ref.clone() };
             jobs.push((index, source_ref, window.clone()));
         }
         jobs
@@ -1465,10 +1741,7 @@ async fn create_summaries(ctx: &ClassifyCtx) -> Result<(), String> {
     let full_text = ctx.full_text.clone();
     let base_ref = ctx.base_ref.clone();
     let force = ctx.force;
-    run_db(&ctx.data_dir, move |conn| {
-        create_summaries_inner(conn, item_id, &full_text, &base_ref, force)
-    })
-    .await
+    run_db(&ctx.data_dir, move |conn| create_summaries_inner(conn, item_id, &full_text, &base_ref, force)).await
 }
 
 /// R15.4: one batched read of `(chunk_id, content)` per section (replaces the
@@ -1560,7 +1833,14 @@ fn load_summary_sections(conn: &Connection, item_id: i64) -> Result<Vec<SectionR
 
 /// Rewrite one section's summary (and its `section_summary` chunk) when its
 /// text changed, or always under `force`.
-fn summarize_section(conn: &Connection, item_id: i64, base_ref: &str, force: bool, sec: &SectionRow, text: &str) -> Result<(), String> {
+fn summarize_section(
+    conn: &Connection,
+    item_id: i64,
+    base_ref: &str,
+    force: bool,
+    sec: &SectionRow,
+    text: &str,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -1577,7 +1857,11 @@ fn summarize_section(conn: &Connection, item_id: i64, base_ref: &str, force: boo
         title => format!("{} summary: {}", base_ref, title),
     };
     let e = |e: rusqlite::Error| e.to_string();
-    conn.execute("UPDATE sections SET summary=?1, summary_hash=?2 WHERE id=?3", rusqlite::params![summary, new_hash, sec.id]).map_err(e)?;
+    conn.execute(
+        "UPDATE sections SET summary=?1, summary_hash=?2 WHERE id=?3",
+        rusqlite::params![summary, new_hash, sec.id],
+    )
+    .map_err(e)?;
     conn.execute("DELETE FROM chunks WHERE section_id=?1 AND kind='section_summary'", [sec.id]).map_err(e)?;
     let ident_tokens = crate::retrieval::ident_tokens_for_content(&summary);
     conn.execute(
@@ -1589,7 +1873,13 @@ fn summarize_section(conn: &Connection, item_id: i64, base_ref: &str, force: boo
 }
 
 /// The item's one `doc_summary` chunk, rewritten only when its text changed.
-fn write_doc_summary(conn: &Connection, item_id: i64, base_ref: &str, force: bool, full_text: &str) -> Result<(), String> {
+fn write_doc_summary(
+    conn: &Connection,
+    item_id: i64,
+    base_ref: &str,
+    force: bool,
+    full_text: &str,
+) -> Result<(), String> {
     use rusqlite::OptionalExtension;
     if full_text.trim().is_empty() {
         return Ok(());
@@ -1600,7 +1890,9 @@ fn write_doc_summary(conn: &Connection, item_id: i64, base_ref: &str, force: boo
     }
     let e = |e: rusqlite::Error| e.to_string();
     let existing: Option<String> = conn
-        .query_row("SELECT content FROM chunks WHERE item_id=?1 AND kind='doc_summary' LIMIT 1", [item_id], |r| r.get(0))
+        .query_row("SELECT content FROM chunks WHERE item_id=?1 AND kind='doc_summary' LIMIT 1", [item_id], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(e)?;
     if !force && existing.is_some_and(|old| window_hash(&old) == window_hash(&doc_summary)) {
@@ -1623,9 +1915,7 @@ async fn create_tags(ctx: &ClassifyCtx) -> Result<(), String> {
         // R30.7: one transaction for the whole tag pass — a big doc issues
         // tens of thousands of ensure/update/link writes, and autocommit per
         // statement was most of the 20.8 s tags phase.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         create_tags_inner(&tx, item_id, &full_text)?;
         tx.commit().map_err(|e| e.to_string())
     })
@@ -1670,7 +1960,12 @@ impl TagPerf {
 
 /// Link each named tag to every chunk id. R48.10: a failed link is an error
 /// (the caller's transaction then rolls back) instead of a silent gap.
-fn link_tags(conn: &Connection, tags: &[String], chunk_ids: &[i64], cache: &mut crate::tags::TagVecCache) -> Result<(), String> {
+fn link_tags(
+    conn: &Connection,
+    tags: &[String],
+    chunk_ids: &[i64],
+    cache: &mut crate::tags::TagVecCache,
+) -> Result<(), String> {
     let mut insert = conn
         .prepare_cached("INSERT OR IGNORE INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)")
         .map_err(|e| e.to_string())?;
@@ -1685,9 +1980,8 @@ fn link_tags(conn: &Connection, tags: &[String], chunk_ids: &[i64], cache: &mut 
 
 fn create_tags_inner(conn: &Connection, item_id: i64, full_text: &str) -> Result<(), String> {
     let perf = TagPerf::start();
-    let mut stmt = conn
-        .prepare("SELECT id, title FROM sections WHERE item_id=?1 ORDER BY id")
-        .map_err(|e| e.to_string())?;
+    let mut stmt =
+        conn.prepare("SELECT id, title FROM sections WHERE item_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
     let secs: Vec<(i64, String)> = stmt
         .query_map([item_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?
@@ -1729,24 +2023,47 @@ async fn delete_stale_entities(ctx: &ClassifyCtx, window_index: Option<i64>) -> 
     let item_id = ctx.item_id;
     run_db(&ctx.data_dir, move |conn| {
         let ids: Vec<i64> = match window_index {
-            Some(index) => conn.prepare("SELECT id FROM entities WHERE item_id=?1 AND window_index=?2").unwrap().query_map(rusqlite::params![item_id, index], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect(),
-            None => conn.prepare("SELECT id FROM entities WHERE item_id=?1").unwrap().query_map([item_id], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect(),
+            Some(index) => conn
+                .prepare("SELECT id FROM entities WHERE item_id=?1 AND window_index=?2")
+                .unwrap()
+                .query_map(rusqlite::params![item_id, index], |r| r.get(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect(),
+            None => conn
+                .prepare("SELECT id FROM entities WHERE item_id=?1")
+                .unwrap()
+                .query_map([item_id], |r| r.get(0))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect(),
         };
         for eid in ids {
-            conn.execute("DELETE FROM relationships WHERE from_entity_id=?1 OR to_entity_id=?1", [eid]).map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM merge_actions WHERE entity_a_id=?1 OR entity_b_id=?1", [eid]).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM relationships WHERE from_entity_id=?1 OR to_entity_id=?1", [eid])
+                .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM merge_actions WHERE entity_a_id=?1 OR entity_b_id=?1", [eid])
+                .map_err(|e| e.to_string())?;
         }
         match window_index {
-            Some(index) => conn.execute("DELETE FROM entities WHERE item_id=?1 AND window_index=?2", rusqlite::params![item_id, index]),
+            Some(index) => conn.execute(
+                "DELETE FROM entities WHERE item_id=?1 AND window_index=?2",
+                rusqlite::params![item_id, index],
+            ),
             None => conn.execute("DELETE FROM entities WHERE item_id=?1", [item_id]),
         }
         .map_err(|e| e.to_string())?;
         Ok(())
-    }).await
+    })
+    .await
 }
 
 /// Attach the source window + index and dedupe by summary (per window).
-fn prepare_items(items: Vec<crate::classifier::ClassifiedItem>, window: &str, source_ref: &str, index: i64) -> Vec<crate::classifier::ClassifiedItem> {
+fn prepare_items(
+    items: Vec<crate::classifier::ClassifiedItem>,
+    window: &str,
+    source_ref: &str,
+    index: i64,
+) -> Vec<crate::classifier::ClassifiedItem> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for mut it in items {
@@ -1788,9 +2105,11 @@ async fn update_window_hashes(ctx: &ClassifyCtx) -> Result<(), String> {
     let item_id = ctx.item_id;
     let hashes = serde_json::to_string(&ctx.new_hashes).unwrap();
     run_db(&ctx.data_dir, move |conn| {
-        conn.execute("UPDATE ingested_items SET window_hashes=?1 WHERE id=?2", rusqlite::params![hashes, item_id]).map_err(|e| e.to_string())?;
+        conn.execute("UPDATE ingested_items SET window_hashes=?1 WHERE id=?2", rusqlite::params![hashes, item_id])
+            .map_err(|e| e.to_string())?;
         Ok(())
-    }).await
+    })
+    .await
 }
 
 // full-document chunks + hierarchical sections (R14.1)
@@ -1937,19 +2256,14 @@ async fn store_doc_chunks(ctx: &ClassifyCtx) -> Result<VectorReuse, String> {
         let planned_ms = planning.elapsed().as_millis() as u64;
         // F-03: delete+insert is one transaction — a crash between the
         // DELETEs and the re-inserts used to strand the item chunk-less.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let locked = std::time::Instant::now();
         // R46.12: a person's caption chunk is not the document's to drop;
         // `captions::refresh_for_item` re-points it after the rebuild.
         // R48.12: a failed delete must abort the rebuild — never old and new
         // chunks side by side in one index.
-        tx.execute(
-            "DELETE FROM chunks WHERE item_id=?1 AND entity_id IS NULL AND kind <> 'caption'",
-            [item_id],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM chunks WHERE item_id=?1 AND entity_id IS NULL AND kind <> 'caption'", [item_id])
+            .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sections WHERE item_id=?1", [item_id]).map_err(|e| e.to_string())?;
         let section_ids = insert_sections(&tx, item_id, &metas)?;
         insert_doc_chunks(&tx, item_id, &base_ref, &chunk_metas, &section_ids, &reuse)?;
@@ -2031,7 +2345,11 @@ async fn restore_vectors(ctx: &ClassifyCtx, reuse: VectorReuse) -> Result<(), St
 }
 
 /// Sections in order, so a parent index maps to an already-inserted id.
-fn insert_sections(conn: &Connection, item_id: i64, metas: &[crate::chunking::SectionMeta]) -> Result<Vec<i64>, String> {
+fn insert_sections(
+    conn: &Connection,
+    item_id: i64,
+    metas: &[crate::chunking::SectionMeta],
+) -> Result<Vec<i64>, String> {
     let mut section_ids: Vec<i64> = Vec::with_capacity(metas.len());
     for meta in metas {
         let parent_db = meta.parent.and_then(|p| section_ids.get(p).copied());
@@ -2074,7 +2392,12 @@ fn insert_doc_chunks(
 /// One batch of chunks of `source_id` that still need a vector (ascending ids
 /// so iteration always advances, even when the IDF gate embeds nothing).
 /// `skip_marked` (untrusted embedder, R35.4) leaves override-marked items out.
-async fn fetch_embed_batch(data_dir: &str, source_id: i64, last_id: i64, skip_marked: bool) -> Result<Vec<(i64, String, String)>, String> {
+async fn fetch_embed_batch(
+    data_dir: &str,
+    source_id: i64,
+    last_id: i64,
+    skip_marked: bool,
+) -> Result<Vec<(i64, String, String)>, String> {
     run_db(data_dir, move |conn| {
         let mut stmt = conn
             .prepare(
@@ -2201,7 +2524,11 @@ mod tests {
         let mut sids = Vec::new();
         for m in &metas {
             let parent = m.parent.and_then(|p| sids.get(p).copied());
-            conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,?2,?3,?4,?5)", rusqlite::params![iid, parent, m.level, m.title, m.path]).unwrap();
+            conn.execute(
+                "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params![iid, parent, m.level, m.title, m.path],
+            )
+            .unwrap();
             sids.push(conn.last_insert_rowid());
         }
         for (idx, cm) in chunk_metas.iter().enumerate() {
@@ -2210,13 +2537,16 @@ mod tests {
         }
         let base = "doc";
         create_summaries_inner(&conn, iid, full_text, base, false).unwrap();
-        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='section_summary'", [], |r| r.get(0)).unwrap();
+        let cnt: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='section_summary'", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 3, "3 sections -> 3 section_summary");
-        let doc_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='doc_summary'", [], |r| r.get(0)).unwrap();
+        let doc_cnt: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='doc_summary'", [], |r| r.get(0)).unwrap();
         assert_eq!(doc_cnt, 1);
         // hash skip: second call should not create duplicates
         create_summaries_inner(&conn, iid, full_text, base, false).unwrap();
-        let cnt2: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='section_summary'", [], |r| r.get(0)).unwrap();
+        let cnt2: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='section_summary'", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt2, 3);
     }
 
@@ -2266,7 +2596,11 @@ mod tests {
         settings.set_data_dir(dir.path());
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
-        let md = |word: &str| format!("# Guide\n\n## Alpha\nalpha body {word}\n\n## Beta\nbeta body stays\n\n## Gamma\ngamma body stays\n");
+        let md = |word: &str| {
+            format!(
+                "# Guide\n\n## Alpha\nalpha body {word}\n\n## Beta\nbeta body stays\n\n## Gamma\ngamma body stays\n"
+            )
+        };
         let run = |text: String| {
             let doc = IngestionDoc {
                 external_id: "g.md".to_string(),
@@ -2277,7 +2611,16 @@ mod tests {
                 source_ref: "g.md".to_string(),
                 package: None,
             };
-            let mut ctx = ClassifyCtx::new(&data_dir, sid, 0, &doc, false, settings.clone(), classifier.clone(), embedder.clone());
+            let mut ctx = ClassifyCtx::new(
+                &data_dir,
+                sid,
+                0,
+                &doc,
+                false,
+                settings.clone(),
+                classifier.clone(),
+                embedder.clone(),
+            );
             ctx.item_id = iid;
             ctx.doc_type = "reference".to_string();
             ctx
@@ -2286,10 +2629,18 @@ mod tests {
         store_doc_chunks(&first).await.unwrap();
         create_summaries(&first).await.unwrap();
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("UPDATE chunks SET embedding = CAST(content AS BLOB), embed_fp = 'fp:test:1' WHERE item_id = ?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE chunks SET embedding = CAST(content AS BLOB), embed_fp = 'fp:test:1' WHERE item_id = ?1",
+            [iid],
+        )
+        .unwrap();
         let before: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1", [iid], |r| r.get(0)).unwrap();
         let summaries: i64 = conn
-            .query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind IN ('section_summary','doc_summary')", [iid], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind IN ('section_summary','doc_summary')",
+                [iid],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(summaries >= 2, "summaries are part of the rebuild: {summaries}");
         let second = run(md("onf"));
@@ -2372,7 +2723,9 @@ mod tests {
         assert_eq!(ranged, total, "every markdown document chunk carries a line range");
         // Section-level entries exist for every section incl. the root (§4).
         create_summaries_inner(&conn, iid, md, "adr-005.md", false).unwrap();
-        let summaries: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='section_summary'", [iid], |r| r.get(0)).unwrap();
+        let summaries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='section_summary'", [iid], |r| r.get(0))
+            .unwrap();
         assert_eq!(summaries, 3, "root + FM + Cancel summaries");
         let root_sum: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE section_id=(SELECT id FROM sections WHERE item_id=?1 AND level=0) AND kind='section_summary'", [iid], |r| r.get(0)).unwrap();
         assert_eq!(root_sum, 1, "markdown root is summarized (prose empty roots skip)");
@@ -2429,18 +2782,30 @@ mod tests {
         // choke point: Jira "requires base_url, email, token", GDrive
         // "requires token", REST bearer "requires token")
         store.set("source:11:token", "jira_tok");
-        let out = resolve_config(&data_dir, 11, serde_json::json!({"base_url": "https://x.atlassian.net", "email": "a@b.c", "project": "PM"}));
+        let out = resolve_config(
+            &data_dir,
+            11,
+            serde_json::json!({"base_url": "https://x.atlassian.net", "email": "a@b.c", "project": "PM"}),
+        );
         assert!(JiraConnector::new(&out).is_ok());
         store.set("source:12:token", "drive_tok");
         let out = resolve_config(&data_dir, 12, serde_json::json!({"folder_id": "fld123"}));
         assert!(GDriveConnector::new(&out).is_ok());
         store.set("source:13:token", "rest_tok");
-        let out = resolve_config(&data_dir, 13, serde_json::json!({"base_url": "https://api.example.com", "list_path": "/items", "auth_mode": "bearer"}));
+        let out = resolve_config(
+            &data_dir,
+            13,
+            serde_json::json!({"base_url": "https://api.example.com", "list_path": "/items", "auth_mode": "bearer"}),
+        );
         assert!(RestConnector::new(&out).is_ok());
         // REST basic reads `password` — stripped at create, silently empty
         // at sync (remote 401 rather than a local error), now restored
         store.set("source:14:password", "rest_pw");
-        let out = resolve_config(&data_dir, 14, serde_json::json!({"base_url": "https://api.example.com", "list_path": "/items", "auth_mode": "basic", "email": "a@b.c"}));
+        let out = resolve_config(
+            &data_dir,
+            14,
+            serde_json::json!({"base_url": "https://api.example.com", "list_path": "/items", "auth_mode": "basic", "email": "a@b.c"}),
+        );
         assert_eq!(out.get("password").and_then(|v| v.as_str()), Some("rest_pw"));
         // GDrive `access_token` alias resolves the same way and the
         // connector accepts it (used to sit plaintext in the DB config)
@@ -2468,28 +2833,46 @@ mod tests {
         };
         let keep = mk_item("keep.md");
         let gone = mk_item("gone.md");
-        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','gone entity')", [gone]).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','gone entity')", [gone])
+            .unwrap();
         let gone_e = conn.last_insert_rowid();
-        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','keep entity')", [keep]).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','keep entity')", [keep])
+            .unwrap();
         let keep_e = conn.last_insert_rowid();
         let emb = vec![0u8; 768 * 4];
         conn.execute("INSERT INTO chunks (item_id, kind, source_ref, content, embedding) VALUES (?1,'document','gone.md','gone content',?2)", rusqlite::params![gone, emb]).unwrap();
         let gone_c = conn.last_insert_rowid();
         conn.execute("INSERT INTO chunks (entity_id, kind, source_ref, content) VALUES (?1,'entity','gone.md','gone entity chunk')", [gone_e]).unwrap();
-        conn.execute("INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','keep.md','keep content')", [keep]).unwrap();
+        conn.execute(
+            "INSERT INTO chunks (item_id, kind, source_ref, content) VALUES (?1,'document','keep.md','keep content')",
+            [keep],
+        )
+        .unwrap();
         let keep_c = conn.last_insert_rowid();
         conn.execute("INSERT INTO sections (item_id, level, title, path) VALUES (?1,1,'S','S')", [gone]).unwrap();
-        conn.execute("INSERT INTO relationships (from_entity_id, to_entity_id, kind) VALUES (?1,?1,'related')", [gone_e]).unwrap();
+        conn.execute(
+            "INSERT INTO relationships (from_entity_id, to_entity_id, kind) VALUES (?1,?1,'related')",
+            [gone_e],
+        )
+        .unwrap();
         conn.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1,'r','u')", [gone_e]).unwrap();
-        conn.execute("INSERT INTO merge_actions (entity_a_id, entity_b_id) VALUES (?1,?2)", rusqlite::params![gone_e, keep_e]).unwrap();
+        conn.execute(
+            "INSERT INTO merge_actions (entity_a_id, entity_b_id) VALUES (?1,?2)",
+            rusqlite::params![gone_e, keep_e],
+        )
+        .unwrap();
         conn.execute("INSERT INTO tags (name, count) VALUES ('solo',1)", []).unwrap();
         let solo = conn.last_insert_rowid();
         conn.execute("INSERT INTO tags (name, count) VALUES ('shared',2)", []).unwrap();
         let shared = conn.last_insert_rowid();
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, solo]).unwrap();
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, shared]).unwrap();
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![keep_c, shared]).unwrap();
-        let fts_before: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
+        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, solo])
+            .unwrap();
+        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![gone_c, shared])
+            .unwrap();
+        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![keep_c, shared])
+            .unwrap();
+        let fts_before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
         assert_eq!(fts_before, 1);
 
         let fetched: std::collections::HashSet<String> = ["keep.md".to_string()].into_iter().collect();
@@ -2497,9 +2880,16 @@ mod tests {
         assert_eq!(n, 1);
         let items: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items", [], |r| r.get(0)).unwrap();
         assert_eq!(items, 1);
-        let gone_entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [gone], |r| r.get(0)).unwrap();
+        let gone_entities: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [gone], |r| r.get(0)).unwrap();
         assert_eq!(gone_entities, 0);
-        let gone_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 OR entity_id=?2", rusqlite::params![gone, gone_e], |r| r.get(0)).unwrap();
+        let gone_chunks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE item_id=?1 OR entity_id=?2",
+                rusqlite::params![gone, gone_e],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(gone_chunks, 0);
         let rels: i64 = conn.query_row("SELECT COUNT(*) FROM relationships", [], |r| r.get(0)).unwrap();
         assert_eq!(rels, 0);
@@ -2509,17 +2899,21 @@ mod tests {
         assert_eq!(disputes, 0);
         let secs: i64 = conn.query_row("SELECT COUNT(*) FROM sections WHERE item_id=?1", [gone], |r| r.get(0)).unwrap();
         assert_eq!(secs, 0);
-        let fts_after: i64 = conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
+        let fts_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks_fts WHERE rowid=?1", [gone_c], |r| r.get(0)).unwrap();
         assert_eq!(fts_after, 0);
         let solo_left: i64 = conn.query_row("SELECT COUNT(*) FROM tags WHERE id=?1", [solo], |r| r.get(0)).unwrap();
         assert_eq!(solo_left, 0);
         let shared_count: i64 = conn.query_row("SELECT count FROM tags WHERE id=?1", [shared], |r| r.get(0)).unwrap();
         assert_eq!(shared_count, 1);
-        let keep_entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [keep], |r| r.get(0)).unwrap();
+        let keep_entities: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [keep], |r| r.get(0)).unwrap();
         assert_eq!(keep_entities, 1);
-        let keep_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1", [keep], |r| r.get(0)).unwrap();
+        let keep_chunks: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1", [keep], |r| r.get(0)).unwrap();
         assert_eq!(keep_chunks, 1);
-        let keep_e_left: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE id=?1", [keep_e], |r| r.get(0)).unwrap();
+        let keep_e_left: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE id=?1", [keep_e], |r| r.get(0)).unwrap();
         assert_eq!(keep_e_left, 1);
     }
 
@@ -2567,8 +2961,10 @@ mod tests {
         // `" > "` — the page suffix appends to the bare heading instead.)
         assert!(paths.iter().any(|p| p == "Terms (p. 1)"), "page-1 section: {paths:?}");
         assert!(paths.iter().any(|p| p == "Scope (p. 2)"), "page-2 section: {paths:?}");
-        let mut stmt = conn.prepare("SELECT content, path FROM chunks WHERE item_id=?1 AND kind='document' ORDER BY id").unwrap();
-        let chunks: Vec<(String, String)> = stmt.query_map([iid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(|r| r.ok()).collect();
+        let mut stmt =
+            conn.prepare("SELECT content, path FROM chunks WHERE item_id=?1 AND kind='document' ORDER BY id").unwrap();
+        let chunks: Vec<(String, String)> =
+            stmt.query_map([iid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(|r| r.ok()).collect();
         assert!(!chunks.is_empty());
         for (content, path) in &chunks {
             assert!(!crate::extract::has_page_markers(content), "stored chunk content is marker-free: {content:?}");
@@ -2620,21 +3016,31 @@ mod tests {
             source_ref: "terms.md".to_string(),
             package: None,
         };
-        let mut ctx = ClassifyCtx::new(&data_dir, sid, jid, &doc, false, settings.clone(), classifier.clone(), embedder.clone());
+        let mut ctx =
+            ClassifyCtx::new(&data_dir, sid, jid, &doc, false, settings.clone(), classifier.clone(), embedder.clone());
         ctx.item_id = iid;
         ctx.doc_type = "reference".to_string();
         ctx.classify_windows().await.unwrap();
         let vocab_rows = |item: i64| -> Vec<(String, String, String)> {
             let conn = crate::db::init_db(&db_path).unwrap();
-            let mut stmt = conn.prepare("SELECT term, expansion, origin FROM vocabulary WHERE item_id=?1 ORDER BY term").unwrap();
-            let rows = stmt.query_map([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(|r| r.ok()).collect();
+            let mut stmt =
+                conn.prepare("SELECT term, expansion, origin FROM vocabulary WHERE item_id=?1 ORDER BY term").unwrap();
+            let rows = stmt
+                .query_map([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
             rows
         };
         let row = |t: &str, e: &str, o: &str| (t.to_string(), e.to_string(), o.to_string());
         assert_eq!(vocab_rows(iid), [row("sla", "service level agreement", "rule")], "unmarked: initialisms only");
         // A person marks the file as a glossary: its lines become entries.
-        crate::db::init_db(&db_path).unwrap().execute("UPDATE ingested_items SET is_glossary=1 WHERE id=?1", [iid]).unwrap();
-        let mut ctx = ClassifyCtx::new(&data_dir, sid, jid, &doc, true, settings.clone(), classifier.clone(), embedder.clone());
+        crate::db::init_db(&db_path)
+            .unwrap()
+            .execute("UPDATE ingested_items SET is_glossary=1 WHERE id=?1", [iid])
+            .unwrap();
+        let mut ctx =
+            ClassifyCtx::new(&data_dir, sid, jid, &doc, true, settings.clone(), classifier.clone(), embedder.clone());
         ctx.item_id = iid;
         ctx.doc_type = "reference".to_string();
         ctx.classify_windows().await.unwrap();
@@ -2667,13 +3073,52 @@ mod tests {
     fn page_plan_unit_spans_suffixes_and_skips() {
         use crate::chunking::{ChunkMeta, SectionMeta};
         let metas = vec![
-            SectionMeta { title: String::new(), level: 0, parent: None, path: String::new(), line_start: 0, line_end: 0, kind: "section".to_string(), meta: "{}".to_string() },
-            SectionMeta { title: "Late".to_string(), level: 1, parent: None, path: "Late".to_string(), line_start: 0, line_end: 0, kind: "section".to_string(), meta: "{}".to_string() },
+            SectionMeta {
+                title: String::new(),
+                level: 0,
+                parent: None,
+                path: String::new(),
+                line_start: 0,
+                line_end: 0,
+                kind: "section".to_string(),
+                meta: "{}".to_string(),
+            },
+            SectionMeta {
+                title: "Late".to_string(),
+                level: 1,
+                parent: None,
+                path: "Late".to_string(),
+                line_start: 0,
+                line_end: 0,
+                kind: "section".to_string(),
+                meta: "{}".to_string(),
+            },
         ];
         let chunks = vec![
-            ChunkMeta { content: "[page 2]\nspanning words".to_string(), section_idx: Some(1), level: 1, path: "Late".to_string(), line_start: 0, line_end: 0 },
-            ChunkMeta { content: "more words\n[page 3]\ntail".to_string(), section_idx: Some(1), level: 1, path: "Late".to_string(), line_start: 0, line_end: 0 },
-            ChunkMeta { content: "[page 4]".to_string(), section_idx: Some(0), level: 0, path: String::new(), line_start: 0, line_end: 0 },
+            ChunkMeta {
+                content: "[page 2]\nspanning words".to_string(),
+                section_idx: Some(1),
+                level: 1,
+                path: "Late".to_string(),
+                line_start: 0,
+                line_end: 0,
+            },
+            ChunkMeta {
+                content: "more words\n[page 3]\ntail".to_string(),
+                section_idx: Some(1),
+                level: 1,
+                path: "Late".to_string(),
+                line_start: 0,
+                line_end: 0,
+            },
+            ChunkMeta {
+                content: "[page 4]".to_string(),
+                section_idx: Some(0),
+                level: 0,
+                path: String::new(),
+                line_start: 0,
+                line_end: 0,
+            },
         ];
         let (metas, chunks) = apply_page_plan(metas, chunks, "[page 2]\nx");
         assert_eq!(metas[0].path, "(p. 1)", "chunk-less root defaults to page 1");
@@ -2683,8 +3128,24 @@ mod tests {
         assert_eq!(chunks[1].path, "Late (pp. 2-3)");
         assert!(!chunks.iter().any(|c| crate::extract::has_page_markers(&c.content)));
         // No markers anywhere: inputs pass through untouched (same shapes).
-        let metas = vec![SectionMeta { title: String::new(), level: 0, parent: None, path: String::new(), line_start: 0, line_end: 0, kind: "section".to_string(), meta: "{}".to_string() }];
-        let chunks = vec![ChunkMeta { content: "plain words".to_string(), section_idx: Some(0), level: 0, path: String::new(), line_start: 0, line_end: 0 }];
+        let metas = vec![SectionMeta {
+            title: String::new(),
+            level: 0,
+            parent: None,
+            path: String::new(),
+            line_start: 0,
+            line_end: 0,
+            kind: "section".to_string(),
+            meta: "{}".to_string(),
+        }];
+        let chunks = vec![ChunkMeta {
+            content: "plain words".to_string(),
+            section_idx: Some(0),
+            level: 0,
+            path: String::new(),
+            line_start: 0,
+            line_end: 0,
+        }];
         let (metas, chunks) = apply_page_plan(metas, chunks, "plain words");
         assert_eq!(metas[0].path, "");
         assert_eq!(chunks[0].content, "plain words");
@@ -2724,7 +3185,9 @@ mod tests {
         let titles: Vec<String> = stmt.query_map([iid], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
         assert!(titles.contains(&"fn alpha".to_string()), "titles: {titles:?}");
         assert!(titles.contains(&"fn beta".to_string()), "titles: {titles:?}");
-        let sec_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND section_id IS NOT NULL", [iid], |r| r.get(0)).unwrap();
+        let sec_chunks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND section_id IS NOT NULL", [iid], |r| r.get(0))
+            .unwrap();
         assert!(sec_chunks >= 2, "each symbol keeps its chunks");
     }
 
@@ -2768,13 +3231,22 @@ mod tests {
         let n = pipe.classify_and_store(&data_dir, sid, jid, &doc, false).await.unwrap();
         assert_eq!(n, 0);
         let conn = crate::db::init_db(&db_path).unwrap();
-        let entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [iid], |r| r.get(0)).unwrap();
+        let entities: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(entities, 0, "legacy code entities purged on re-sync");
-        let entity_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='entity'", [], |r| r.get(0)).unwrap();
+        let entity_chunks: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='entity'", [], |r| r.get(0)).unwrap();
         assert_eq!(entity_chunks, 0, "legacy entity chunks cascade-purged");
-        let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='document' AND section_id IS NOT NULL", [iid], |r| r.get(0)).unwrap();
+        let chunks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='document' AND section_id IS NOT NULL",
+                [iid],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(chunks >= 1, "symbol chunks still stored");
-        let doc_type: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
+        let doc_type: String =
+            conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(doc_type, "code");
     }
 
@@ -2814,13 +3286,15 @@ mod tests {
         let n = pipe.classify_and_store(&data_dir, sid, jid, &doc, false).await.unwrap();
         assert_eq!(n, 0);
         let conn = crate::db::init_db(&db_path).unwrap();
-        let entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [iid], |r| r.get(0)).unwrap();
+        let entities: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(entities, 0, "configs yield no entities");
         let mut stmt = conn.prepare("SELECT path FROM sections WHERE item_id=?1").unwrap();
         let paths: Vec<String> = stmt.query_map([iid], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
         // R36.2: rule-level sections (top-level keys), stamped generation 2.
         assert_eq!(paths, vec!["server".to_string()], "top-level key section stored: {paths:?}");
-        let generation: i64 = conn.query_row("SELECT chunker_version FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
+        let generation: i64 =
+            conn.query_row("SELECT chunker_version FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(generation, crate::chunking::CONFIG_CHUNKER_VERSION);
     }
 
@@ -3186,7 +3660,11 @@ mod tests {
         ids.sort();
         assert_eq!(ids, vec!["locked/deep/deeper.md", "locked/inner.md", "top.md"]);
         let detail: String = conn
-            .query_row("SELECT detail FROM system_events WHERE source_id=?1 AND message LIKE 'folder entries unreadable%'", [sid], |r| r.get(0))
+            .query_row(
+                "SELECT detail FROM system_events WHERE source_id=?1 AND message LIKE 'folder entries unreadable%'",
+                [sid],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(detail, "1 unreadable: locked");
     }
@@ -3261,8 +3739,9 @@ mod tests {
         assert_eq!(items, 2, "first sync ingests both files");
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::db::init_db(&db_path).unwrap();
-        let gen: i64 =
-            conn.query_row("SELECT extractor_gen FROM ingested_items WHERE external_id='notes.rtf'", [], |r| r.get(0)).unwrap();
+        let gen: i64 = conn
+            .query_row("SELECT extractor_gen FROM ingested_items WHERE external_id='notes.rtf'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(gen, crate::extract::RTF_EXTRACTOR_VERSION);
         // Simulate a pre-R48.18 index: same text, generation 1.
         conn.execute("UPDATE ingested_items SET extractor_gen = 1 WHERE external_id = 'notes.rtf'", []).unwrap();
@@ -3282,10 +3761,12 @@ mod tests {
         let text: String =
             conn.query_row("SELECT text FROM ingested_items WHERE external_id='notes.rtf'", [], |r| r.get(0)).unwrap();
         assert!(text.contains("Final release notes"), "{text}");
-        let md: String = conn.query_row("SELECT text FROM ingested_items WHERE external_id='plan.md'", [], |r| r.get(0)).unwrap();
+        let md: String =
+            conn.query_row("SELECT text FROM ingested_items WHERE external_id='plan.md'", [], |r| r.get(0)).unwrap();
         assert!(md.contains("stands"), "current generation + same fingerprint = skipped: {md}");
-        let gen: i64 =
-            conn.query_row("SELECT extractor_gen FROM ingested_items WHERE external_id='notes.rtf'", [], |r| r.get(0)).unwrap();
+        let gen: i64 = conn
+            .query_row("SELECT extractor_gen FROM ingested_items WHERE external_id='notes.rtf'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(gen, crate::extract::RTF_EXTRACTOR_VERSION, "re-extraction re-stamps");
         // Idempotent: the next sync skips both.
         drop(conn);
@@ -3317,13 +3798,17 @@ mod tests {
         };
         let verdict = |ext: &str| -> i64 {
             let conn = crate::db::init_db(&crate::db::resolve_db_path(&data_dir)).unwrap();
-            conn.query_row("SELECT pdf_suspect FROM ingested_items WHERE external_id = ?1", [ext], |r| r.get(0)).unwrap()
+            conn.query_row("SELECT pdf_suspect FROM ingested_items WHERE external_id = ?1", [ext], |r| r.get(0))
+                .unwrap()
         };
         assert!(pipe.upsert_doc(&data_dir, sid, &doc("r.pdf", shredded), None).await.unwrap());
         assert!(pipe.upsert_doc(&data_dir, sid, &doc("n.md", shredded), None).await.unwrap());
         assert_eq!(verdict("r.pdf"), 1, "a shredded PDF is stored suspect");
         assert_eq!(verdict("n.md"), 0, "non-PDF text never scores");
-        assert!(pipe.upsert_doc(&data_dir, sid, &doc("r.pdf", "Cancellations and notifications for processing."), None).await.unwrap());
+        assert!(pipe
+            .upsert_doc(&data_dir, sid, &doc("r.pdf", "Cancellations and notifications for processing."), None)
+            .await
+            .unwrap());
         assert_eq!(verdict("r.pdf"), 0, "a text update re-scores the item");
     }
 
@@ -3406,12 +3891,13 @@ mod tests {
         assert_eq!((items, purged, unchanged), (0, 1, 2));
         let conn = crate::db::init_db(&db_path).unwrap();
         let gone: i64 = conn
-            .query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND external_id='a.md'", [sid], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND external_id='a.md'", [sid], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(gone, 0);
-        let kept: i64 = conn
-            .query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0))
-            .unwrap();
+        let kept: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0)).unwrap();
         assert_eq!(kept, 2);
         drop(conn);
 
@@ -3464,7 +3950,9 @@ mod tests {
         let conn = crate::db::init_db(&db_path).unwrap();
         let marked: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND processed_hash IS NOT NULL AND processed_hash = content_hash", [sid], |r| r.get(0)).unwrap();
         assert_eq!(marked, 2, "a clean sync must set the completion marker");
-        let aid: i64 = conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='a.md'", [sid], |r| r.get(0)).unwrap();
+        let aid: i64 = conn
+            .query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='a.md'", [sid], |r| r.get(0))
+            .unwrap();
         let ent_a: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [aid], |r| r.get(0)).unwrap();
         let chunks_a: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 OR entity_id IN (SELECT id FROM entities WHERE item_id=?1)", [aid], |r| r.get(0)).unwrap();
         assert!(ent_a > 0 && chunks_a > 0, "seed sync must produce entities+chunks for a.md");
@@ -3478,11 +3966,16 @@ mod tests {
         let (items, _, _, unchanged, _) = run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         assert_eq!((items, unchanged), (1, 1), "only the interrupted file reprocesses; b.md still skips");
         let conn = crate::db::init_db(&db_path).unwrap();
-        let ent_a2: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [aid], |r| r.get(0)).unwrap();
+        let ent_a2: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=?1", [aid], |r| r.get(0)).unwrap();
         let chunks_a2: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 OR entity_id IN (SELECT id FROM entities WHERE item_id=?1)", [aid], |r| r.get(0)).unwrap();
         assert_eq!(ent_a2, ent_a, "entities must converge to the uninterrupted count");
         assert_eq!(chunks_a2, chunks_a, "chunks must converge to the uninterrupted count");
-        let (processed, stored): (Option<String>, String) = conn.query_row("SELECT processed_hash, content_hash FROM ingested_items WHERE id=?1", [aid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let (processed, stored): (Option<String>, String) = conn
+            .query_row("SELECT processed_hash, content_hash FROM ingested_items WHERE id=?1", [aid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
         assert_eq!(processed.as_deref(), Some(stored.as_str()), "marker must be restored");
         let fp: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE id=?1 AND file_mtime_ms IS NOT NULL AND file_size IS NOT NULL", [aid], |r| r.get(0)).unwrap();
         assert_eq!(fp, 1, "fingerprint must be restored");
@@ -3508,7 +4001,15 @@ mod tests {
         settings.set_data_dir(dir.path());
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
-        let doc = IngestionDoc { external_id: "a.md".to_string(), title: "a.md".to_string(), text: "body text here".to_string(), author: String::new(), updated_at: None, source_ref: "a.md".to_string(), package: None };
+        let doc = IngestionDoc {
+            external_id: "a.md".to_string(),
+            title: "a.md".to_string(),
+            text: "body text here".to_string(),
+            author: String::new(),
+            updated_at: None,
+            source_ref: "a.md".to_string(),
+            package: None,
+        };
         let mut ctx = ClassifyCtx::new(&data_dir, sid, jid, &doc, false, settings, classifier, embedder);
         ctx.item_id = iid;
         ctx.doc_type = "reference".to_string();
@@ -3571,7 +4072,11 @@ mod tests {
         let data_dir = data_tmp.path().to_string_lossy().to_string();
         let folder = folder_tmp.path();
         write_doc(folder, "r.md", "# Sprint retro\n\nAttendees: Ana, Bo.\n\n**Decision:** We decided to use sqlite for vectors.\n\n## Action items\n\n- Ana: review on Friday.\n");
-        write_doc(folder, "s.md", "# Widget spec\n\nThe widget renders blue panels on load. Operators file tickets through the portal.\n");
+        write_doc(
+            folder,
+            "s.md",
+            "# Widget spec\n\nThe widget renders blue panels on load. Operators file tickets through the portal.\n",
+        );
         let (settings, sid) = seed_folder_source(&data_dir, folder);
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
@@ -3581,18 +4086,27 @@ mod tests {
         assert_eq!((items, entities), (2, 2));
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::db::init_db(&db_path).unwrap();
-        let dt: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE source_id=?1 AND external_id='r.md'", [sid], |r| r.get(0)).unwrap();
+        let dt: String = conn
+            .query_row("SELECT doc_type FROM ingested_items WHERE source_id=?1 AND external_id='r.md'", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(dt, "record");
         let kinds: Vec<String> = conn.prepare("SELECT kind FROM entities WHERE item_id=(SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='r.md')").unwrap().query_map([sid], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
         assert!(kinds.contains(&"decision".to_string()), "record file must yield a decision: {kinds:?}");
         assert!(kinds.contains(&"action".to_string()), "record file must yield an action: {kinds:?}");
-        let dt: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE source_id=?1 AND external_id='s.md'", [sid], |r| r.get(0)).unwrap();
+        let dt: String = conn
+            .query_row("SELECT doc_type FROM ingested_items WHERE source_id=?1 AND external_id='s.md'", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(dt, "reference");
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE item_id=(SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='s.md')", [sid], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "reference file yields no entities without the LLM");
         let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=(SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='s.md')", [sid], |r| r.get(0)).unwrap();
         assert!(chunks >= 1, "reference chunks still index");
-        let doc_kinds: i64 = conn.query_row("SELECT COUNT(*) FROM entities WHERE kind='document'", [], |r| r.get(0)).unwrap();
+        let doc_kinds: i64 =
+            conn.query_row("SELECT COUNT(*) FROM entities WHERE kind='document'", [], |r| r.get(0)).unwrap();
         assert_eq!(doc_kinds, 0, "new extraction never emits document");
     }
 
@@ -3615,25 +4129,42 @@ mod tests {
         run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         // Downgrade the item to a legacy label + attach review/conflict state.
         let conn = crate::db::init_db(&db_path).unwrap();
-        let iid: i64 = conn.query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='p.md'", [sid], |r| r.get(0)).unwrap();
+        let iid: i64 = conn
+            .query_row("SELECT id FROM ingested_items WHERE source_id=?1 AND external_id='p.md'", [sid], |r| r.get(0))
+            .unwrap();
         conn.execute("UPDATE ingested_items SET doc_type='documentation' WHERE id=?1", [iid]).unwrap();
-        let eids: Vec<i64> = conn.prepare("SELECT id FROM entities WHERE item_id=?1 ORDER BY id").unwrap().query_map([iid], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
+        let eids: Vec<i64> = conn
+            .prepare("SELECT id FROM entities WHERE item_id=?1 ORDER BY id")
+            .unwrap()
+            .query_map([iid], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         assert_eq!(eids.len(), 2);
         conn.execute("UPDATE entities SET dispute_count=2, status='disputed' WHERE id=?1", [eids[0]]).unwrap();
-        conn.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1,'stale number','tester')", [eids[0]]).unwrap();
+        conn.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1,'stale number','tester')", [eids[0]])
+            .unwrap();
         conn.execute("INSERT INTO relationships (from_entity_id, to_entity_id, kind, source_ref, confidence) VALUES (?1,?2,'conflicts_with','p.md',0.9)", rusqlite::params![eids[0], eids[1]]).unwrap();
         drop(conn);
         // Unchanged re-sync: everything passes through byte-identical.
         let (items, _, _, unchanged, _) = run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         assert_eq!((items, unchanged), (0, 1));
         let conn = crate::db::init_db(&db_path).unwrap();
-        let dt: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
+        let dt: String =
+            conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(dt, "documentation", "non-force re-sync never rewrites the legacy label");
-        let ents: Vec<(String, String, i64, String)> = conn.prepare("SELECT kind, summary, dispute_count, status FROM entities WHERE item_id=?1 ORDER BY id").unwrap().query_map([iid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(|r| r.ok()).collect();
+        let ents: Vec<(String, String, i64, String)> = conn
+            .prepare("SELECT kind, summary, dispute_count, status FROM entities WHERE item_id=?1 ORDER BY id")
+            .unwrap()
+            .query_map([iid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         assert_eq!(ents.len(), 2, "no purge of prose entities");
         assert_eq!(ents[0].2, 2);
         assert_eq!(ents[0].3, "disputed");
-        let rels: i64 = conn.query_row("SELECT COUNT(*) FROM relationships WHERE kind='conflicts_with'", [], |r| r.get(0)).unwrap();
+        let rels: i64 =
+            conn.query_row("SELECT COUNT(*) FROM relationships WHERE kind='conflicts_with'", [], |r| r.get(0)).unwrap();
         assert_eq!(rels, 1, "conflict links survive");
         let disputes: i64 = conn.query_row("SELECT COUNT(*) FROM disputes", [], |r| r.get(0)).unwrap();
         assert_eq!(disputes, 1, "dispute rows survive");
@@ -3642,9 +4173,16 @@ mod tests {
         // decision/action/note kinds only.
         run_folder_once(&pipe, &data_dir, sid, &cfg, true).await;
         let conn = crate::db::init_db(&db_path).unwrap();
-        let dt: String = conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
+        let dt: String =
+            conn.query_row("SELECT doc_type FROM ingested_items WHERE id=?1", [iid], |r| r.get(0)).unwrap();
         assert_eq!(dt, "record", "force re-buckets the legacy label");
-        let kinds: Vec<String> = conn.prepare("SELECT DISTINCT kind FROM entities WHERE item_id=?1").unwrap().query_map([iid], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
+        let kinds: Vec<String> = conn
+            .prepare("SELECT DISTINCT kind FROM entities WHERE item_id=?1")
+            .unwrap()
+            .query_map([iid], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         assert!(!kinds.is_empty());
         assert!(kinds.iter().all(|k| k == "decision" || k == "action" || k == "note"), "re-extracted kinds: {kinds:?}");
     }
@@ -3699,7 +4237,9 @@ mod tests {
         drop(conn);
         pipe.sync_source(sid, jid, force).await;
         let conn = crate::db::init_db(db_path).unwrap();
-        let (status, err): (String, Option<String>) = conn.query_row("SELECT status, error FROM jobs WHERE id=?1", [jid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let (status, err): (String, Option<String>) = conn
+            .query_row("SELECT status, error FROM jobs WHERE id=?1", [jid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
         assert_eq!(status, "done", "sync failed: {err:?}");
     }
 
@@ -3734,7 +4274,8 @@ mod tests {
         sync_with_new_job(&pipe, &db_path, sid, false).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "default ingest made chat calls");
         let conn = crate::db::init_db(&db_path).unwrap();
-        let items: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0)).unwrap();
+        let items: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1", [sid], |r| r.get(0)).unwrap();
         let entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0)).unwrap();
         assert!(items >= 5, "sample corpus ingested: {items}");
         assert!(entities > 0, "rules extraction still stores entities");
@@ -3784,7 +4325,8 @@ mod tests {
         let conn = crate::db::init_db(&db_path).unwrap();
         let entities: i64 = conn.query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0)).unwrap();
         assert_eq!(entities, 0, "off mode stores no entities");
-        let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='document'", [], |r| r.get(0)).unwrap();
+        let chunks: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE kind='document'", [], |r| r.get(0)).unwrap();
         assert!(chunks >= 1, "document chunks are still stored");
     }
 
@@ -3832,22 +4374,36 @@ mod tests {
         let rows = asset_rows(&data_dir);
         let embeds: Vec<_> = rows.iter().filter(|r| r.0 == "embed").collect();
         let files: Vec<_> = rows.iter().filter(|r| r.0 == "file").collect();
-        assert_eq!(embeds.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), vec!["../img/copy.png", "../img/login.png"], "outside + remote never resolve");
+        assert_eq!(
+            embeds.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+            vec!["../img/copy.png", "../img/login.png"],
+            "outside + remote never resolve"
+        );
         assert!(embeds.iter().all(|r| r.2 == "embedded" && r.3.is_some() && r.5.is_some()), "{embeds:?}");
         let attr: Vec<(String, String)> = files.iter().map(|r| (r.1.clone(), r.2.clone())).collect();
         assert_eq!(
             attr,
-            vec![(rel("img/copy.png"), "referenced".into()), (rel("img/login.png"), "referenced".into()), (rel("img/unused.png"), "none".into())]
+            vec![
+                (rel("img/copy.png"), "referenced".into()),
+                (rel("img/login.png"), "referenced".into()),
+                (rel("img/unused.png"), "none".into())
+            ]
         );
         assert_eq!(table_count(&data_dir, "asset_blobs"), 2, "identical bytes share one blob");
         let conn = crate::db::init_db(&crate::db::resolve_db_path(&data_dir)).unwrap();
         let (alt, caption, context, w): (String, String, String, i64) = conn
-            .query_row("SELECT alt, caption, context, w FROM assets WHERE src='../img/login.png'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_row("SELECT alt, caption, context, w FROM assets WHERE src='../img/login.png'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .unwrap();
         assert_eq!((alt.as_str(), caption.as_str(), w), ("Login screen", "The login", 1));
         assert!(context.contains("Login") && context.contains("Open the app."), "{context}");
         let image_chunks: i64 = conn
-            .query_row("SELECT COUNT(*) FROM chunks c JOIN ingested_items i ON i.id = c.item_id WHERE i.doc_type = 'image'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM chunks c JOIN ingested_items i ON i.id = c.item_id WHERE i.doc_type = 'image'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(image_chunks, 0, "image items get no text chunk");
         let blob_stamp = || -> Vec<(i64, String)> {
@@ -3858,12 +4414,15 @@ mod tests {
         let stamps = blob_stamp();
 
         // A person's caption + the uid survive an edit of the hosting doc.
-        let uid: String = conn.query_row("SELECT uid FROM assets WHERE src='../img/login.png'", [], |r| r.get(0)).unwrap();
+        let uid: String =
+            conn.query_row("SELECT uid FROM assets WHERE src='../img/login.png'", [], |r| r.get(0)).unwrap();
         conn.execute("UPDATE assets SET manual_caption='Sign-in page' WHERE uid=?1", [&uid]).unwrap();
         write_doc(&folder.join("docs"), "guide.md", &guide.replace("Also ![copy](../img/copy.png), ", "Also "));
         run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         let (manual, chunk): (String, Option<i64>) = conn
-            .query_row("SELECT manual_caption, chunk_id FROM assets WHERE uid=?1", [&uid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT manual_caption, chunk_id FROM assets WHERE uid=?1", [&uid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(manual, "Sign-in page");
         assert!(chunk.is_some(), "re-pointed at the new hosting chunk");
@@ -3879,7 +4438,11 @@ mod tests {
         std::fs::write(folder.join("img/big.png"), [other.as_slice(), &[1]].concat()).unwrap();
         run_folder_once(&pipe, &data_dir, sid, &cfg, false).await;
         let (hash, size): (Option<String>, i64) = conn
-            .query_row("SELECT bytes_hash, size FROM assets WHERE origin='file' AND src=?1", [rel("img/big.png")], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT bytes_hash, size FROM assets WHERE origin='file' AND src=?1",
+                [rel("img/big.png")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!((hash, size), (None, other.len() as i64 + 1));
         let warnings: i64 = conn
@@ -3902,7 +4465,11 @@ mod tests {
         let folder_tmp = tempdir().unwrap();
         let data_dir = data_tmp.path().to_string_lossy().to_string();
         let folder = folder_tmp.path();
-        write_doc(folder, "guide.md", "# Ledger guide\n\n## Intro\n\nRead first.\n\n## Payouts\n\nThe ledger closes every night.\n");
+        write_doc(
+            folder,
+            "guide.md",
+            "# Ledger guide\n\n## Intro\n\nRead first.\n\n## Payouts\n\nThe ledger closes every night.\n",
+        );
         std::fs::write(folder.join("flow.png"), crate::assets::TEST_PNG).unwrap();
         let (settings, sid) = seed_folder_source(&data_dir, folder);
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
@@ -3915,17 +4482,26 @@ mod tests {
             conn.query_row("SELECT id FROM sections WHERE path LIKE '%Payouts'", [], |r| r.get(0)).unwrap()
         };
         let uid: String = conn.query_row("SELECT uid FROM assets WHERE attribution='none'", [], |r| r.get(0)).unwrap();
-        let patch: crate::captions::Patch =
-            serde_json::from_value(serde_json::json!({"caption": "Nightly payout batches", "target": {"section_id": section(&conn)}})).unwrap();
+        let patch: crate::captions::Patch = serde_json::from_value(
+            serde_json::json!({"caption": "Nightly payout batches", "target": {"section_id": section(&conn)}}),
+        )
+        .unwrap();
         crate::captions::apply_patch(&conn, &uid, &patch).unwrap();
         let chunk_at = |conn: &Connection| -> (Option<i64>, String, Option<Vec<u8>>) {
-            conn.query_row("SELECT section_id, path, embedding FROM chunks WHERE kind='caption'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            conn.query_row("SELECT section_id, path, embedding FROM chunks WHERE kind='caption'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
         };
         let (sec, path, _) = chunk_at(&conn);
         assert_eq!(sec, Some(section(&conn)));
         assert!(path.ends_with("Payouts > caption by a person"), "{path}");
         let refs = crate::assets::refs_for_hit(&conn, 0, sec);
-        assert_eq!(refs.iter().map(|r| r.asset_id.as_str()).collect::<Vec<_>>(), vec![uid.as_str()], "section hits show the captioned image");
+        assert_eq!(
+            refs.iter().map(|r| r.asset_id.as_str()).collect::<Vec<_>>(),
+            vec![uid.as_str()],
+            "section hits show the captioned image"
+        );
         conn.execute("UPDATE chunks SET embedding=X'01020304' WHERE kind='caption'", []).unwrap();
 
         let section_uid = |conn: &Connection| -> Option<String> {
@@ -3938,7 +4514,8 @@ mod tests {
         assert_eq!((sec, path2), (Some(section(&conn)), path.clone()), "target re-resolved by path");
         assert_eq!(emb, Some(vec![1, 2, 3, 4]), "unchanged caption keeps its vector");
 
-        let changed: crate::captions::Patch = serde_json::from_value(serde_json::json!({"caption": "Nightly payout batches (v2)"})).unwrap();
+        let changed: crate::captions::Patch =
+            serde_json::from_value(serde_json::json!({"caption": "Nightly payout batches (v2)"})).unwrap();
         crate::captions::apply_patch(&conn, &uid, &changed).unwrap();
         assert_eq!(chunk_at(&conn).2, None, "an edited caption re-embeds");
 
@@ -3955,7 +4532,10 @@ mod tests {
         let (sec, path3, _) = chunk_at(&dconn);
         assert_eq!((sec, path3), (Some(section(&dconn)), path), "caption chunk round-trips on its section");
         let row = crate::captions::get(&dconn, &uid).unwrap().unwrap();
-        assert_eq!((row["manual_caption"].as_str(), row["attribution"].as_str()), (Some("Nightly payout batches (v2)"), Some("manual")));
+        assert_eq!(
+            (row["manual_caption"].as_str(), row["attribution"].as_str()),
+            (Some("Nightly payout batches (v2)"), Some("manual"))
+        );
         assert_eq!(row["target"]["section_id"].as_i64(), Some(section(&dconn)), "{row}");
     }
 
@@ -4007,7 +4587,11 @@ mod tests {
         let bytes: Vec<u8> = conn.query_row("SELECT bytes FROM asset_blobs", [], |r| r.get(0)).unwrap();
         assert_eq!(bytes, crate::assets::TEST_PNG);
         let linked: i64 = conn
-            .query_row("SELECT COUNT(*) FROM assets a JOIN chunks c ON c.id = a.chunk_id WHERE a.origin='embed'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM assets a JOIN chunks c ON c.id = a.chunk_id WHERE a.origin='embed'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(linked, 1, "embed asset re-links to its imported chunk");
     }
@@ -4035,11 +4619,22 @@ mod tests {
 <w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>Figure 2: Billing stages</w:t></w:r></w:p>
 <w:p><w:r><w:drawing><wp:docPr id="2" descr="bullet"/><a:blip r:embed="r2"/></w:drawing><w:drawing><wp:docPr id="3" descr="logo"/><a:blip r:embed="r3"/></w:drawing></w:r></w:p>
 </w:body></w:document>"#;
-        let docx = package(&[("word/document.xml", doc), ("word/_rels/document.xml.rels", rels), ("word/media/big.png", &big), ("word/media/dot.png", crate::assets::TEST_PNG), ("word/media/logo.emf", b"\x01\x00\x00\x00EMF")]);
+        let docx = package(&[
+            ("word/document.xml", doc),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/media/big.png", &big),
+            ("word/media/dot.png", crate::assets::TEST_PNG),
+            ("word/media/logo.emf", b"\x01\x00\x00\x00EMF"),
+        ]);
         let slide1 = br#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Agenda</a:t></a:r></a:p></p:sld>"#;
         let slide2 = br#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><a:p><a:r><a:t>Target architecture</a:t></a:r></a:p><p:pic><p:cNvPr id="4" descr="Service map"/><a:blip r:embed="rId2"/></p:pic></p:sld>"#;
         let srels = br#"<Relationships><Relationship Id="rId2" Target="../media/map.png"/></Relationships>"#;
-        let pptx = package(&[("ppt/slides/slide1.xml", slide1), ("ppt/slides/slide2.xml", slide2), ("ppt/slides/_rels/slide2.xml.rels", srels), ("ppt/media/map.png", &big)]);
+        let pptx = package(&[
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/slide2.xml", slide2),
+            ("ppt/slides/_rels/slide2.xml.rels", srels),
+            ("ppt/media/map.png", &big),
+        ]);
         let data_tmp = tempdir().unwrap();
         let folder_tmp = tempdir().unwrap();
         let data_dir = data_tmp.path().to_string_lossy().to_string();
@@ -4049,7 +4644,14 @@ mod tests {
         let classifier = Arc::new(crate::classifier::Classifier::new(settings.clone()));
         let embedder = Arc::new(crate::embedder::Embedder::new(settings.clone()));
         let pipe = Pipeline::new_for_test(classifier, embedder, settings, data_dir.clone());
-        run_folder_once(&pipe, &data_dir, sid, &serde_json::json!({"path": folder_tmp.path().to_string_lossy()}), false).await;
+        run_folder_once(
+            &pipe,
+            &data_dir,
+            sid,
+            &serde_json::json!({"path": folder_tmp.path().to_string_lossy()}),
+            false,
+        )
+        .await;
         let conn = crate::db::init_db(&crate::db::resolve_db_path(&data_dir)).unwrap();
         let mut stmt = conn
             .prepare("SELECT a.src, a.alt, a.caption, a.w, a.attribution, COALESCE(s.path, '') FROM assets a LEFT JOIN sections s ON s.id = a.section_id WHERE a.chunk_id IS NOT NULL ORDER BY a.src")
@@ -4064,7 +4666,10 @@ mod tests {
         assert_eq!((rows[0].1.as_str(), rows[0].4.as_str()), ("Service map", "embedded"));
         assert!(rows[0].5.contains("Slide 2"), "slide image attributed to its slide section: {rows:?}");
         assert_eq!(&rows[1].0, "embedded:word/media/big.png");
-        assert_eq!((rows[1].1.as_str(), rows[1].2.as_str(), rows[1].3), ("Billing pipeline", "Figure 2: Billing stages", 64));
+        assert_eq!(
+            (rows[1].1.as_str(), rows[1].2.as_str(), rows[1].3),
+            ("Billing pipeline", "Figure 2: Billing stages", 64)
+        );
     }
 
     #[tokio::test]
@@ -4092,7 +4697,11 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(rows.len(), 2, "CMYK + vector pages store nothing: {rows:?}");
-        assert_eq!((rows[0].0.as_str(), rows[0].1, rows[0].2.as_str(), rows[0].4), ("image/png", 40, "embedded", true), "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].2.as_str(), rows[0].4),
+            ("image/png", 40, "embedded", true),
+            "{rows:?}"
+        );
         // A short PDF packs pages into one chunk; the page comes from the item text.
         assert!(rows[0].3.starts_with("p. 1 — Page one words"), "attributed to its page: {rows:?}");
         assert_eq!((rows[1].0.as_str(), rows[1].1, rows[1].2.as_str()), ("image/jpeg", 640, "none"), "{rows:?}");
@@ -4102,12 +4711,17 @@ mod tests {
 
         // An untargeted caption sits on the image's own page and cites it.
         let uid = listed["items"][0]["asset_id"].as_str().unwrap().to_string();
-        let patch: crate::captions::Patch = serde_json::from_value(serde_json::json!({"caption": "Example caption"})).unwrap();
+        let patch: crate::captions::Patch =
+            serde_json::from_value(serde_json::json!({"caption": "Example caption"})).unwrap();
         crate::captions::apply_patch(&conn, &uid, &patch).unwrap();
         let path: String = conn.query_row("SELECT path FROM chunks WHERE kind='caption'", [], |r| r.get(0)).unwrap();
         assert!(path.contains("p. 2") && path.ends_with("caption by a person"), "{path}");
         let cleared: crate::captions::Patch = serde_json::from_value(serde_json::json!({"caption": ""})).unwrap();
-        assert_eq!(crate::captions::apply_patch(&conn, &uid, &cleared).unwrap()["attribution"], "none", "clearing hands back the derived split");
+        assert_eq!(
+            crate::captions::apply_patch(&conn, &uid, &cleared).unwrap()["attribution"],
+            "none",
+            "clearing hands back the derived split"
+        );
 
         // Many image-only pages span overlapping prose chunks: each image is
         // still one asset on its own page, with no marker fragments in context.
@@ -4123,7 +4737,11 @@ mod tests {
             .unwrap();
         assert!(chunks > 1, "the fixture must span several chunks to pin the overlap");
         assert_eq!((n, pages), (80, 80), "one asset per image, each on its own page");
-        let junk: i64 = conn.query_row("SELECT COUNT(*) FROM assets WHERE context LIKE '%embedded:%' OR context LIKE '%](%'", [], |r| r.get(0)).unwrap();
+        let junk: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets WHERE context LIKE '%embedded:%' OR context LIKE '%](%'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(junk, 0);
     }
 
@@ -4143,7 +4761,9 @@ mod tests {
 <w:p><w:r><w:drawing><wp:docPr id="1" descr="Billing pipeline"/><a:blip r:embed="r1"/></w:drawing></w:r></w:p>
 </w:body></w:document>"#;
         let rels = br#"<Relationships><Relationship Id="r1" Target="media/big.png"/></Relationships>"#;
-        for (name, body) in [("word/document.xml", &doc[..]), ("word/_rels/document.xml.rels", rels), ("word/media/big.png", &big)] {
+        for (name, body) in
+            [("word/document.xml", &doc[..]), ("word/_rels/document.xml.rels", rels), ("word/media/big.png", &big)]
+        {
             zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(body).unwrap();
         }
@@ -4218,8 +4838,12 @@ mod tests {
 
         let (items, _, _, unchanged) = once(&pipe, &data_dir, sid).await;
         assert_eq!((items, unchanged), (2, 0));
-        let text: String = conn.query_row("SELECT text FROM ingested_items WHERE external_id='miro:b1'", [], |r| r.get(0)).unwrap();
-        assert!(text.contains("## Discovery") && text.contains("Interview users → Write brief — one page: then"), "{text}");
+        let text: String =
+            conn.query_row("SELECT text FROM ingested_items WHERE external_id='miro:b1'", [], |r| r.get(0)).unwrap();
+        assert!(
+            text.contains("## Discovery") && text.contains("Interview users → Write brief — one page: then"),
+            "{text}"
+        );
         let item_fetches = mock.hits_for("/items");
 
         let (items, _, _, unchanged) = once(&pipe, &data_dir, sid).await;
@@ -4234,7 +4858,8 @@ mod tests {
         assert_eq!(mock.hits_for("/items"), item_fetches + 2, "only the moved board refetches (2 item pages)");
         assert_eq!(unchanged, 2, "same rendered text still hash-skips");
 
-        *mock.boards.lock().unwrap() = serde_json::json!([crate::connectors::miro::tests::board("b2", "2026-10-20T10:00:00Z")]);
+        *mock.boards.lock().unwrap() =
+            serde_json::json!([crate::connectors::miro::tests::board("b2", "2026-10-20T10:00:00Z")]);
         let (_, _, purged, _) = once(&pipe, &data_dir, sid).await;
         assert_eq!(purged, 1, "deleted board purges its item");
         let left: Vec<String> = conn

@@ -16,10 +16,9 @@ fn stopwords() -> &'static HashSet<&'static str> {
     static SW: OnceLock<HashSet<&str>> = OnceLock::new();
     SW.get_or_init(|| {
         [
-            "the", "and", "for", "with", "this", "that", "from", "have", "will", "would",
-            "about", "which", "when", "where", "what", "their", "there", "been", "also",
-            "into", "more", "than", "some", "such", "only", "other", "could", "should",
-            "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for",
+            "the", "and", "for", "with", "this", "that", "from", "have", "will", "would", "about", "which", "when",
+            "where", "what", "their", "there", "been", "also", "into", "more", "than", "some", "such", "only", "other",
+            "could", "should", "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for",
         ]
         .into()
     })
@@ -61,9 +60,7 @@ fn tag_vec(name: &str) -> Vec<f32> {
 /// reuse keeps working.
 pub fn ensure_embeddings(conn: &Connection) -> Result<usize, String> {
     let rows: Vec<(i64, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id, name FROM tags WHERE embedding IS NULL")
-            .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT id, name FROM tags WHERE embedding IS NULL").map_err(|e| e.to_string())?;
         let mapped: Vec<(i64, String)> = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?
@@ -131,7 +128,8 @@ struct LoadedTags {
 
 impl LoadedTags {
     fn new(threshold: f32, vecs: Vec<(i64, Vec<f32>)>) -> Self {
-        let mut tags = LoadedTags { threshold, vecs: Vec::new(), memo: Default::default(), postings: Default::default() };
+        let mut tags =
+            LoadedTags { threshold, vecs: Vec::new(), memo: Default::default(), postings: Default::default() };
         for (id, vec) in vecs {
             tags.push(id, vec);
         }
@@ -148,12 +146,8 @@ impl LoadedTags {
 
     /// Positions (ascending, ≥ `from`) of tags sharing a dimension with `vec`.
     fn candidates(&self, vec: &[f32], from: usize) -> Vec<usize> {
-        let mut out: Vec<usize> = nonzero_dims(vec)
-            .filter_map(|d| self.postings.get(&d))
-            .flatten()
-            .copied()
-            .filter(|&p| p >= from)
-            .collect();
+        let mut out: Vec<usize> =
+            nonzero_dims(vec).filter_map(|d| self.postings.get(&d)).flatten().copied().filter(|&p| p >= from).collect();
         out.sort_unstable();
         out.dedup();
         out
@@ -168,23 +162,17 @@ impl TagVecCache {
     fn loaded(&mut self, conn: &Connection, dim: usize) -> Result<&mut LoadedTags, String> {
         if self.loaded.is_none() {
             ENSURE_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.loaded = Some(LoadedTags::new(threshold(conn),load_tag_vecs(conn, dim)?));
+            self.loaded = Some(LoadedTags::new(threshold(conn), load_tag_vecs(conn, dim)?));
         }
         self.loaded.as_mut().ok_or_else(|| "tag cache".to_string())
     }
 }
 
 fn load_tag_vecs(conn: &Connection, dim: usize) -> Result<Vec<(i64, Vec<f32>)>, String> {
-    let mut stmt = conn
-        .prepare("SELECT id, embedding FROM tags WHERE embedding IS NOT NULL")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .flatten()
-        .filter_map(|(id, blob)| crate::embedder::unpack_f32(&blob, dim).map(|v| (id, v)))
-        .collect())
+    let mut stmt =
+        conn.prepare("SELECT id, embedding FROM tags WHERE embedding IS NOT NULL").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(|e| e.to_string())?;
+    Ok(rows.flatten().filter_map(|(id, blob)| crate::embedder::unpack_f32(&blob, dim).map(|v| (id, v))).collect())
 }
 
 /// Most similar cached tag above the reuse threshold (first wins on ties,
@@ -281,7 +269,9 @@ pub async fn list_handler(State(state): State<AppState>) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
-        let mut stmt = match conn.prepare("SELECT id, name, description, count, created_at FROM tags ORDER BY count DESC, name ASC") {
+        let mut stmt = match conn
+            .prepare("SELECT id, name, description, count, created_at FROM tags ORDER BY count DESC, name ASC")
+        {
             Ok(s) => s,
             Err(e) => return Json(json!({"error": e.to_string()})),
         };
@@ -403,8 +393,19 @@ mod tests {
         // (`deterministic_embed` synonyms), so these two-word names reuse by
         // cosine, never by an exact hit (single words never do — R30.10).
         let names = [
-            "car rental", "billing", "vehicle rental", "auto rental", "database backup", "storage backup", "car rental",
-            "auto rental", "db backup", "store backup", "vehicle rental", "auto rental", "billing",
+            "car rental",
+            "billing",
+            "vehicle rental",
+            "auto rental",
+            "database backup",
+            "storage backup",
+            "car rental",
+            "auto rental",
+            "db backup",
+            "store backup",
+            "vehicle rental",
+            "auto rental",
+            "billing",
         ];
         let dir = tempdir().unwrap();
         let plain = crate::db::init_db(&dir.path().join("plain.db")).unwrap();
@@ -420,11 +421,20 @@ mod tests {
         assert!(ENSURE_SCANS.load(Ordering::Relaxed) - scans1 <= scans_plain);
         assert_eq!(a, b, "same reuse/create decisions with and without the cache");
         let rows = |c: &Connection| -> Vec<(String, i64)> {
-            c.prepare("SELECT name, count FROM tags ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+            c.prepare("SELECT name, count FROM tags ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
         };
         assert_eq!(rows(&plain), rows(&cached));
         assert_eq!(rows(&cached).len(), 3, "synonyms reuse: car rental, billing, database backup");
-        assert_eq!(cache.loaded.as_ref().map(|l| l.vecs.len()), Some(rows(&cached).len()), "created tags join the cache");
+        assert_eq!(
+            cache.loaded.as_ref().map(|l| l.vecs.len()),
+            Some(rows(&cached).len()),
+            "created tags join the cache"
+        );
     }
 
     /// R30.5: the indexed cache picks exactly what the uncached full scan

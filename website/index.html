@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AnchorCore — Private AI Search &amp; Cited Context for You and Your Coding Agents</title>
-  <meta name="description" content="Private AI search and cited context for you and your coding agents. Index folders, Google Drive, Jira, Linear, Miro and APIs locally — return exact line-cited passages over MCP or in the browser." />
+  <meta name="description" content="Private AI search and cited context for you and your coding agents. Index local folders, GitHub, Notion, Confluence, Slack, Google Drive, Jira, Linear, Miro, and any JSON API into one SQLite file — return exact line-cited passages over one stable 12-tool MCP connection." />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <meta property="og:title" content="AnchorCore — Private AI Search &amp; Cited Context for You and Your Coding Agents" />
-  <meta property="og:description" content="Private AI search and cited context for you and your coding agents. Index folders, Google Drive, Jira, Linear, Miro and APIs locally — return exact line-cited passages over MCP or in the browser." />
+  <meta property="og:description" content="Private AI search and cited context for you and your coding agents. Index local folders, GitHub, Notion, Confluence, Slack, Google Drive, Jira, Linear, Miro, and any JSON API into one SQLite file — return exact line-cited passages over one stable 12-tool MCP connection." />
   <!-- JSON-LD (SoftwareApplication + FAQPage) is generated at build by the anchorcore-seo plugin in vite.config.ts from this page's visible content; do not hand-write it. -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://anchorcore.dev/" />
@@ -60,7 +60,7 @@
       <div class="wrap hero-center">
         <p class="eyebrow-plain">Local-first · SQLite + MCP · macOS, Windows &amp; Linux</p>
         <h1 id="hero-title">Cited context for you<span class="l2"> and your <span class="cited">coding agents</span>.</span></h1>
-        <p id="hero-sub" class="sub">Coding agents grep one repo fine — until context spans your code, docs, and tickets. One local search across all your sources returns exact cited lines instead of blind reads, zero cloud upload.</p>
+        <p id="hero-sub" class="sub">Coding agents grep one repo fine — until context spans repos, GitHub PRs, wikis, Slack, and tickets. Connect all your tools once to one local index: your agents get exact cited lines instead of 30k-token tool dumps, zero cloud upload, and zero MCP rewiring when you change tools.</p>
         <div class="cta">
           <a id="cta-primary" class="btn primary" href="#download">Download, free for personal use</a>
           <a class="btn secondary" href="/team#trial">Try Team free for 14 days</a>
@@ -68,7 +68,7 @@
         <ul class="facts">
           <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="5" width="15" height="10" rx="1.5"/><path d="M2.5 11h15"/><circle cx="14" cy="13" r=".6" class="f"/></svg>Single SQLite index on your disk — zero cloud upload</li>
           <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h7l3 3v10H5z"/><path d="M12 3.5v3h3"/><path d="M7.5 10h5M7.5 13h3" class="hot"/></svg>Every answer cites file, section &amp; exact lines</li>
-          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9M6.5 8.5 10 12l3.5-3.5"/><path d="M3.5 13v3.5h13V13"/></svg>macOS, Windows, Linux · no Docker, no account</li>
+          <li><svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9M6.5 8.5 10 12l3.5-3.5"/><path d="M3.5 13v3.5h13V13"/></svg>One 12-tool MCP across folders, GitHub, Notion, Confluence, Slack, trackers &amp; APIs</li>
         </ul>
       </div>
 
@@ -145,7 +145,7 @@
         <h2>How it works</h2>
         <p class="sec-lead">Stop pasting specs into chat windows or letting agents burn context reading five wrong files. Index once locally, retrieve exact passages with provenance.</p>
         <div class="steps">
-          <div class="step"><span>01 · CONNECT</span><h3>Index what you already have</h3><p>Point AnchorCore at folders or Obsidian vaults, Google Drive, Jira, Linear, Miro, or <a href="/guides/json-api">any JSON API</a>. PDFs, Word, Excel, Markdown, code and diagrams stay where they live and re-sync automatically.</p></div>
+          <div class="step"><span>01 · CONNECT</span><h3>Index what you already have</h3><p>Point AnchorCore at folders or Obsidian vaults, <strong>GitHub</strong> (PRs, Issues, Discussions, ADRs), <strong>Notion</strong>, <strong>Confluence</strong>, <strong>Slack</strong> (export ZIP or live Bot), Google Drive, Jira, Linear, Miro, or <a href="/guides/json-api">any JSON API</a>. PDFs, Word, Excel, Markdown, code and diagrams stay where they live and re-sync automatically.</p></div>
           <div class="step"><span>02 · STRUCTURE</span><h3>Section tree &amp; record rules</h3><p>Documents split cleanly at headings and code symbols. Decisions and action items parse by deterministic rules — zero LLM calls during indexing. Everything sits in one SQLite file on your disk.</p></div>
           <div class="step"><span>03 · CITE</span><h3>Exact passages, never guesswork</h3><p>Hybrid keyword + vector search fuses via Reciprocal Rank Fusion. Answers stream live in the browser with a line-highlighted document drawer, or feed directly into your coding agent over MCP.</p></div>
         </div>
@@ -164,6 +164,16 @@
             </div>
           </div>
           <p class="cap">Headings become a section tree, so a citation points to §3.2 (lines 6–20) of a 300-page PDF — cutting agent token waste on cross-artifact tasks.</p>
+        </div>
+
+        <div class="callout-card">
+          <h3>One stable MCP connection — swap your tools without rewiring your agents</h3>
+          <p>Wiring coding agents directly to five vendor MCPs locks your prompts, skills, and every developer's IDE config to each vendor's schema (Jira ADF JSON, Notion block trees, Confluence XHTML, Linear GraphQL) while adding ~28,000 tokens of tool schemas per turn in eager-loading clients. AnchorCore sits in between as your <strong>local context layer</strong>:</p>
+          <ul>
+            <li><strong>Change tools with zero agent churn:</strong> Migrate Jira → Linear or Confluence → Notion / Git Markdown without editing a single <code>CLAUDE.md</code>, skill, or MCP config across your team's laptops. Old and new tools return in one unified ranking during transition.</li>
+            <li><strong>Retire old SaaS seats without losing history:</strong> Export a legacy wiki, tracker, or Slack workspace to a local folder, cancel the recurring subscription, and keep years of historical decisions searchable alongside live work.</li>
+            <li><strong>Connect internal APIs that have no MCP:</strong> Map any internal REST/JSON endpoint in 60 seconds — zero custom MCP server code to write, deploy, or maintain.</li>
+          </ul>
         </div>
       </div>
     </section>
@@ -193,11 +203,11 @@
             <rect x="8" y="16" width="210" height="198" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5"/>
             <text x="26" y="42" fill="var(--faint)" font-family="var(--mono)" font-size="11" font-weight="600">YOUR SOURCES</text>
             <rect x="24" y="56" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
-            <text x="36" y="74" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Folders · Obsidian · PDFs</text>
+            <text x="36" y="74" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Folders · Obsidian · GitHub</text>
             <rect x="24" y="92" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
-            <text x="36" y="110" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Google Drive · Miro</text>
+            <text x="36" y="110" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Notion · Confluence · Drive</text>
             <rect x="24" y="128" width="178" height="28" rx="6" fill="var(--paper)" stroke="var(--border)"/>
-            <text x="36" y="146" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Jira · Linear · JSON APIs</text>
+            <text x="36" y="146" fill="var(--ink)" font-family="var(--sans)" font-size="12.5">Slack · Jira · Linear · APIs</text>
             <rect x="24" y="168" width="178" height="30" rx="6" fill="var(--cite-soft)" stroke="var(--cite)" stroke-dasharray="4 3"/>
             <text x="36" y="187" fill="var(--cite)" font-family="var(--mono)" font-size="11.5" font-weight="600">label: sensitive / doc mark</text>
 
@@ -235,6 +245,28 @@
             <text x="682" y="193" fill="var(--cite)" font-family="var(--mono)" font-size="11">✗ Sensitive held back &amp; audited</text>
           </svg>
         </div>
+
+        <div class="compare-wrap" id="benchmark">
+          <table class="compare">
+            <caption><strong>Measured: 1 local MCP search vs. multi-MCP fan-out + <code>grep</code>.</strong> AnchorCore column measured on the compiled Rust release binary (<code>POST /mcp</code> <code>search k=8</code>, real <code>Sensitive</code> gate) vs. modeled vendor fan-out across 301 multi-silo docs (Code, YAML configs, Linear, Drive, Notion PRDs v1–v5, Confluence runbooks). <a href="https://github.com/Atsirkunov/anchorcore/blob/main/scripts/bench_multisilo_agent.py" target="_blank" rel="noopener noreferrer">Run <code>bench_multisilo_agent.py --backend live-binary</code> yourself →</a></caption>
+            <thead>
+              <tr>
+                <th scope="col">Cross-silo question (avg of 12)</th>
+                <th scope="col">4 SaaS MCPs + <code>grep</code> (eager)</th>
+                <th scope="col">Oracle-routed 3 silos (deferred tools)</th>
+                <th scope="col">AnchorCore live binary (<code>search k=8</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">MCP schemas loaded / turn</th><td>~28,200 tokens</td><td>~2,800 tokens (on-demand)</td><td><strong>2,425 tokens</strong> (12 tools, live wire JSON)</td></tr>
+              <tr><th scope="row">Tool calls &amp; LLM turns</th><td>~14 calls (3 turns)</td><td>~9 calls (3 turns)</td><td><strong>1 local call (2 turns)</strong></td></tr>
+              <tr><th scope="row">Context payload returned</th><td>~25,400 tokens (full pages &amp; JSON)</td><td>~15,200 tokens</td><td><strong>~3,070 tokens</strong> (-88% / -80%)</td></tr>
+              <tr><th scope="row">Cumulative billed LLM input</th><td>~114,800 tokens / question</td><td>~27,200 tokens / question</td><td><strong>~9,200 tokens / question (12.5× / 3.0× cheaper)</strong></td></tr>
+              <tr><th scope="row">Confidential <code>Sensitive</code> leaks</th><td>4 leaks (if OAuth can read)</td><td>1 leak</td><td><strong>0 leaks (held back locally upstream)</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small" style="margin-top:10px">On AnchorCore's own 198-file Rust + Markdown repo, one live MCP <code>search k=8</code> call returned <strong>12.1× fewer payload tokens</strong> than <code>ripgrep</code> + full <code>Read</code> (42.1k → 3.5k) with higher doc+code coverage (90% vs. 70%).</p>
       </div>
     </section>
 
@@ -242,7 +274,7 @@
     <section id="trust">
       <div class="wrap">
         <h2>What leaves your machine</h2>
-        <p class="trust-lead">Your index stays on your machine, and answers run locally unless you connect a cloud model. Below is every outbound call in the Rust source. <a href="/security">Full security notes →</a></p>
+        <p class="trust-lead"><strong>Privacy policies don't enforce boundaries — architecture does.</strong> An external coding agent (or its third-party vendors) cannot leak documents it never receives. AnchorCore holds <code>Sensitive</code> sources and documents back locally <em>before</em> an agent or cloud model sees a single title, filename, or line — with zero telemetry, zero third-party SDKs, and clean outbound headers. <a href="/security">Full security notes →</a></p>
 
         <div class="trust-grid">
           <figure class="trust-map" aria-labelledby="trust-map-cap">
@@ -257,7 +289,7 @@
               <li><span class="trust-when t-never">default</span><b>Nothing else.</b> Zero telemetry, zero phone-home (even for Team licensing). Indexing folders, search and local answers need no network.</li>
               <li><span class="trust-when t-ask">only when you click</span><b>huggingface.co</b>: "Download" for the built-in embedder fetches the pinned nomic-embed-text v1.5 files once (~550 MB, SHA-256 verified). After that, embedding runs 100% offline.</li>
               <li><span class="trust-when t-ask">only when you click</span><b>api.github.com</b>: "Check for updates" fetches the latest release tag. Nothing about your library is sent. Startup check is off by default.</li>
-              <li><span class="trust-when t-cfg">only if you connect it</span><b>Jira, Linear, Google Drive, Miro, JSON API</b>: connectors talk only to the endpoints you configure, with credentials stored in your OS keychain (or <code>0o600</code> encrypted file fallback).</li>
+              <li><span class="trust-when t-cfg">only if you connect it</span><b>GitHub, Notion, Confluence, Slack, Jira, Linear, Google Drive, Miro, JSON API</b>: connectors talk only to the endpoints you configure, with credentials stored in your OS keychain (or <code>0o600</code> encrypted file fallback).</li>
               <li><span class="trust-when t-cfg">only if you add a key</span><b>A cloud model you choose</b>: an OpenAI-compatible endpoint for answers or embeddings. With no key set, no answer request is made.</li>
             </ul>
             <figcaption id="trust-map-cap" class="cap">Every outbound HTTP client in the Rust source is one of the above. Details: <a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/updates.md" target="_blank" rel="noopener noreferrer">docs/updates.md</a>.</figcaption>
@@ -298,8 +330,8 @@
         <h2>FAQ</h2>
         <div class="faq">
           <div class="qa"><h3>Do I need Ollama?</h3><p>No. Semantic search uses the built-in embedder (a one-time model download, then it runs on your machine), and without any model you still get full-text search. In agent mode your coding agent writes answers from AnchorCore's cited results. Add Ollama (one install, free models) or your own API key to get answers inside the browser app.</p></div>
-          <div class="qa"><h3>How is this different from NotebookLM or ChatGPT file search?</h3><p>Those require uploading your documents to third-party clouds. AnchorCore runs on your machine or VPC, syncs folders, Drive, Jira, Linear, Miro and APIs automatically, exposes exact line-cited passages over MCP to your coding agents, and keeps Sensitive sources away from unapproved cloud models. <a href="/vs/notebooklm">Full comparison with NotebookLM</a>.</p></div>
-          <div class="qa"><h3>Can I evaluate the desktop app at work before buying?</h3><p>Yes. The Personal license includes a 30-day work evaluation carve-out so you can test the desktop app on real company repos, docs, and trackers before expensing Pro Solo ($79/yr) or rolling out Team ($490/yr).</p></div>
+          <div class="qa"><h3>How is this different from NotebookLM or ChatGPT file search?</h3><p>Those require uploading your documents to third-party clouds. AnchorCore runs on your machine or VPC, syncs folders, GitHub, Notion, Confluence, Slack, Drive, Jira, Linear, Miro and APIs automatically, exposes exact line-cited passages over one stable 12-tool MCP to your coding agents, and keeps Sensitive sources away from unapproved cloud models. <a href="/vs/notebooklm">Full comparison with NotebookLM</a>.</p></div>
+          <div class="qa"><h3>Can I evaluate the desktop app at work before buying?</h3><p>Yes. The Personal license includes a 30-day work evaluation carve-out so you can test the desktop app on real company repos, docs, and trackers before expensing Pro Solo ($99/yr) or locking in Team ($490/yr early-adopter rate).</p></div>
           <div class="qa"><h3>What happens if my Team subscription isn't renewed?</h3><p>Paid Team licenses include perpetual fallback. Your self-hosted container keeps running indefinitely offline in Lapsed mode — zero lockout, zero phone-home. Renewal simply extends updates and support for another year. 14-day trial keys expire on their end date.</p></div>
           <div class="qa"><h3>Does it stay fast as my library grows?</h3><p>Yes. AnchorCore ranks sections via a hierarchical TOC alongside a full-library keyword and pre-normalized vector floor pass. On a 50k-passage library, the vector scan measures under 0.1 s on an M-series Mac (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/docs/guides/hierarchical-toc.md">architecture notes</a>).</p></div>
           <div class="qa"><h3>Is it open source?</h3><p>It is source-available: the full Rust and React repository is public so you can audit every network call or build from source. Personal use (plus a 30-day work evaluation) is free; ongoing commercial use requires Pro Solo or Team. See <a href="https://github.com/Atsirkunov/anchorcore/blob/main/LICENSE.md">LICENSE.md</a>.</p></div>
@@ -322,7 +354,7 @@
             <p class="price-desc">For private personal projects, Obsidian vaults, and a 30-day work evaluation.</p>
             <ul class="price-list">
               <li>Desktop app for macOS, Windows &amp; Linux</li>
-              <li>Every connector: folders, Drive, Jira, Linear, Miro, REST</li>
+              <li>Every connector: folders, GitHub, Notion, Confluence, Slack, Drive, Jira, Linear, Miro, REST</li>
               <li>Built-in embedder, local Ollama &amp; BYO API</li>
               <li>Local MCP server for Claude Code, Cursor &amp; Codex</li>
               <li>30-day commercial work evaluation included</li>
@@ -337,27 +369,27 @@
               <h3>Pro Solo</h3>
               <span class="price-badge">1 developer</span>
             </div>
-            <div class="price">$79 <small>/ year</small></div>
+            <div class="price">$99 <small>/ year</small></div>
             <p class="price-desc">Commercial desktop license for one engineer using AnchorCore at work.</p>
             <ul class="price-list">
               <li>Everything in Personal, licensed for work &amp; company data</li>
+              <li>Includes 1 year of updates + perpetual right to use the version you bought</li>
               <li>100% key-free desktop binary — zero nags, zero phone-home</li>
-              <li>Instant VAT-ready B2B receipt via Stripe Managed Payments</li>
-              <li>Easy to expense on a company card</li>
-              <li>30-day no-questions-asked refund guarantee</li>
+              <li>Priced under $100 for no-approval company card expensing</li>
+              <li>VAT-ready B2B invoice from Tsirkunov Holding OÜ (EU) · 30-day refund guarantee</li>
             </ul>
             <div class="price-actions">
-              <a class="btn secondary" data-checkout="pro_solo" href="mailto:alex@anchorcore.dev?subject=AnchorCore%20Pro%20Solo%20License">Buy Pro Solo — $79/yr</a>
+              <a class="btn secondary" data-checkout="pro_solo" href="mailto:alex@anchorcore.dev?subject=AnchorCore%20Pro%20Solo%20License">Buy Pro Solo — $99/yr</a>
             </div>
           </div>
 
           <div class="price-card featured">
             <div class="price-head">
               <h3>Team Self-Hosted</h3>
-              <span class="price-badge">Up to 25 members</span>
+              <span class="price-badge">Early-adopter · up to 25</span>
             </div>
             <div class="price">$490 <small>/ year</small></div>
-            <p class="price-desc">Shared company memory &amp; cited agent context in one Docker container on your VPC.</p>
+            <p class="price-desc">Early-adopter rate locked in on renewal (standard Team rate: $790/yr). Shared company memory &amp; cited agent context in one Docker container on your VPC.</p>
             <ul class="price-list">
               <li>Flat price up to 25 team members (no per-seat tracking)</li>
               <li>One Rust container + single SQLite <code>/data</code> volume</li>
@@ -367,14 +399,14 @@
               <li>30-day no-questions-asked refund guarantee</li>
             </ul>
             <div class="price-actions">
-              <a id="cta-team" class="btn primary" data-checkout="team" href="/team#trial">Buy Team — $490/yr</a>
+              <a id="cta-team" class="btn primary" data-checkout="team" href="/team#trial">Lock in Team — $490/yr</a>
               <a class="btn secondary" href="/team#trial">Get 14-day free trial key</a>
             </div>
           </div>
         </div>
         <div class="pricing-footnote">
-          <span><strong>25+ seats or PO invoice?</strong> <a href="/team#quote">Request a custom quote →</a></span>
-          <span><strong>Want Managed Cloud (with 1-click Slack &amp; Drive)?</strong> <a href="/hosted">Join the Hosted waitlist →</a></span>
+          <span><strong>Business &amp; Regulated ($1,990/yr — up to 75 members):</strong> PO / SEPA wire invoicing, priority SLA support &amp; early access to source-scoped agent tokens and OIDC SSO. <a href="/team#quote">Request Business invoice or 75+ quote →</a></span>
+          <span><strong>Want Managed Cloud?</strong> <a href="/hosted">Join the Hosted waitlist →</a></span>
         </div>
       </div>
     </section>

@@ -25,13 +25,19 @@ async fn sensitive_source(srv: &TestServer, name: &str) -> (i64, i64) {
     let decision = decision_doc(&format!("{WORD} rotation"), &format!("We rotate the {WORD} seals quarterly"), "Hana");
     let action = action_doc(&format!("rotate the {WORD} seals"), "Hana");
     let src = srv
-        .mk_folder_source(name, &[("runbook.md", RUNBOOK), ("seal.md", &decision), ("tasks.md", &action)], Some("sensitive"))
+        .mk_folder_source(
+            name,
+            &[("runbook.md", RUNBOOK), ("seal.md", &decision), ("tasks.md", &action)],
+            Some("sensitive"),
+        )
         .await;
     let sid = src["id"].as_i64().unwrap();
     assert_eq!(srv.sync_and_wait(sid, "sync").await["status"], "done");
     let item = srv
         .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'runbook.md'", [sid], |r| r.get(0))
+        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1 AND external_id = 'runbook.md'", [sid], |r| {
+            r.get(0)
+        })
         .expect("runbook item");
     (sid, item)
 }
@@ -62,11 +68,19 @@ async fn card_is_closed_by_default_ui_only_and_audited() {
     let card = srv.get_json("/settings/sensitive-sharing").await;
     // Harness answer provider is api.openai.com: cloud, closed.
     assert_eq!(card["answer"]["destination"], "https://api.openai.com", "{card}");
-    assert_eq!((card["answer"]["allowed"].as_bool(), card["answer"]["local"].as_bool()), (Some(false), Some(false)), "{card}");
+    assert_eq!(
+        (card["answer"]["allowed"].as_bool(), card["answer"]["local"].as_bool()),
+        (Some(false), Some(false)),
+        "{card}"
+    );
     assert_eq!(card["agents"]["allowed"], false, "{card}");
     assert!(card["agents"]["destination"].as_str().unwrap().contains("AI agents"), "{card}");
     // Harness embedder is a loopback Ollama: local, no switch needed.
-    assert_eq!((card["embed"]["local"].as_bool(), card["embed"]["allowed"].as_bool()), (Some(true), Some(true)), "{card}");
+    assert_eq!(
+        (card["embed"]["local"].as_bool(), card["embed"]["allowed"].as_bool()),
+        (Some(true), Some(true)),
+        "{card}"
+    );
 
     // An agent can never opt itself in.
     let resp = srv.put("/settings/sensitive-sharing", &json!({"agents": true})).await;
@@ -75,19 +89,32 @@ async fn card_is_closed_by_default_ui_only_and_audited() {
     let resp = srv.put("/settings", &json!({"sensitive_share_agents": "1"})).await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     // A local destination has nothing to allow; unknown keys are refused.
-    assert_eq!(srv.put_ui("/settings/sensitive-sharing", &json!({"embed": true})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(srv.put_ui("/settings/sensitive-sharing", &json!({"cloud": true})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        srv.put_ui("/settings/sensitive-sharing", &json!({"embed": true})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        srv.put_ui("/settings/sensitive-sharing", &json!({"cloud": true})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(settings_events(&srv, "warning"), 0, "refused changes write nothing");
 
     let card = srv.share_sensitive(json!({"agents": true, "answer": true})).await;
-    assert_eq!((card["agents"]["allowed"].as_bool(), card["answer"]["switch"].as_bool()), (Some(true), Some(true)), "{card}");
+    assert_eq!(
+        (card["agents"]["allowed"].as_bool(), card["answer"]["switch"].as_bool()),
+        (Some(true), Some(true)),
+        "{card}"
+    );
     assert_eq!(settings_events(&srv, "warning"), 2, "each switch turned on is audited");
     let card = srv.share_sensitive(json!({"agents": false})).await;
     assert_eq!(card["agents"]["allowed"], false);
     assert_eq!(settings_events(&srv, "info"), 1, "turning off is recorded too");
 
     // A new answer host closes the answer switch and reports the old one.
-    assert_eq!(srv.put("/settings", &json!({"answer_base_url": "https://llm.other.example/v1"})).await.status(), StatusCode::OK);
+    assert_eq!(
+        srv.put("/settings", &json!({"answer_base_url": "https://llm.other.example/v1"})).await.status(),
+        StatusCode::OK
+    );
     let card = srv.get_json("/settings/sensitive-sharing").await;
     assert_eq!(card["answer"]["allowed"], false, "{card}");
     assert_eq!(card["answer"]["stale_for"], "https://api.openai.com", "{card}");
@@ -98,7 +125,11 @@ async fn environment_overrides_show_as_set_by_environment() {
     let srv = TestServer::start_with_env(&[("ANCHOR_CLOUD_TRUST", "1")]).await;
     let card = srv.get_json("/settings/sensitive-sharing").await;
     for id in ["answer", "agents"] {
-        assert_eq!((card[id]["env"].as_bool(), card[id]["allowed"].as_bool(), card[id]["switch"].as_bool()), (Some(true), Some(true), Some(false)), "{id}: {card}");
+        assert_eq!(
+            (card[id]["env"].as_bool(), card[id]["allowed"].as_bool(), card[id]["switch"].as_bool()),
+            (Some(true), Some(true), Some(false)),
+            "{id}: {card}"
+        );
     }
     let allow = TestServer::start_with_env(&[("ANCHOR_TRUSTED_PROVIDERS", "https://api.openai.com")]).await;
     let card = allow.get_json("/settings/sensitive-sharing").await;
@@ -113,12 +144,24 @@ async fn agent_reads(srv: &TestServer, item: i64) -> Vec<(String, bool)> {
         out.push((path.clone(), status_of(srv, &path).await == StatusCode::OK));
     }
     let outline = srv.get_ui_json(&format!("/items/{item}/outline")).await;
-    let nid = outline["sections"].as_array().unwrap().iter().find(|s| s["title"] == "Rollback").and_then(|s| s["id"].as_i64()).expect("Rollback");
+    let nid = outline["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["title"] == "Rollback")
+        .and_then(|s| s["id"].as_i64())
+        .expect("Rollback");
     for path in [format!("/nodes/{nid}?include=text"), format!("/sections/{nid}/chunks")] {
         out.push((path.clone(), status_of(srv, &path).await == StatusCode::OK));
     }
     let entities = srv.get_ui_json("/entities").await;
-    let eid = entities.as_array().unwrap().iter().find(|e| mentions(e)).and_then(|e| e["id"].as_i64()).expect("sensitive entity");
+    let eid = entities
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| mentions(e))
+        .and_then(|e| e["id"].as_i64())
+        .expect("sensitive entity");
     for path in [format!("/entities/{eid}"), format!("/entities/{eid}/context")] {
         out.push((path.clone(), status_of(srv, &path).await == StatusCode::OK));
     }
@@ -173,7 +216,9 @@ async fn recording_chat() -> (String, Arc<Mutex<Vec<String>>>) {
         let log = log.clone();
         async move {
             log.lock().unwrap().push(body.to_string());
-            axum::Json(json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "Composed from the context."}, "finish_reason": "stop"}]}))
+            axum::Json(
+                json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "Composed from the context."}, "finish_reason": "stop"}]}),
+            )
         }
     };
     let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler));
@@ -275,19 +320,30 @@ async fn embed_switch_opens_ingest_backfill_and_reembed() {
     let env = [("ANCHOR_EMBED_BASE_URL", base.as_str()), ("ANCHOR_EMBED_MIN_SIGNAL", "0")];
     let srv = TestServer::start_with_env(&env).await;
     let card = srv.get_json("/settings/sensitive-sharing").await;
-    assert_eq!((card["embed"]["destination"].as_str(), card["embed"]["allowed"].as_bool()), (Some(base.as_str()), Some(false)), "{card}");
+    assert_eq!(
+        (card["embed"]["destination"].as_str(), card["embed"]["allowed"].as_bool()),
+        (Some(base.as_str()), Some(false)),
+        "{card}"
+    );
 
     // Off: ingest and the backfill keep Sensitive chunks from the embedder.
     let (sid, _) = sensitive_source(&srv, "embed-switch").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(pending_sensitive(&srv) > 0);
-    assert!(!seen.lock().unwrap().iter().any(|s| s.to_lowercase().contains(WORD)), "untrusted embedder got Sensitive text");
+    assert!(
+        !seen.lock().unwrap().iter().any(|s| s.to_lowercase().contains(WORD)),
+        "untrusted embedder got Sensitive text"
+    );
 
     // On: the backfill wakes and drains what ingest held back …
     srv.share_sensitive(json!({"embed": true})).await;
     wait_until("Sensitive chunks embedded by the backfill", || pending_sensitive(&srv) == 0).await;
     // … and new ingest embeds directly.
-    std::fs::write(srv.work.path().join("embed-switch").join("extra.md"), format!("# Extra\n\nThe {WORD} vault notes.\n")).unwrap();
+    std::fs::write(
+        srv.work.path().join("embed-switch").join("extra.md"),
+        format!("# Extra\n\nThe {WORD} vault notes.\n"),
+    )
+    .unwrap();
     assert_eq!(srv.sync_and_wait(sid, "sync").await["status"], "done");
     wait_until("the new Sensitive doc embedded", || pending_sensitive(&srv) == 0).await;
 
@@ -306,7 +362,10 @@ async fn embed_switch_opens_ingest_backfill_and_reembed() {
         assert_eq!(target.wait_job(job.as_i64().unwrap()).await["status"], "done");
     }
     wait_until("imported Sensitive chunks re-embedded", || pending_sensitive(&target) == 0).await;
-    let imported: i64 = target.db().query_row("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'sensitive_share_%'", [], |r| r.get(0)).unwrap();
+    let imported: i64 = target
+        .db()
+        .query_row("SELECT COUNT(*) FROM app_settings WHERE key LIKE 'sensitive_share_%'", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(imported, 1, "only the target's own switch exists — none imported");
 }
 
@@ -332,10 +391,7 @@ async fn spoofed_ui_header_and_cross_port_origin_are_refused() {
 
     // Same spoofed headers remain gated on Sensitive item reads, while real UI succeeds.
     for tok in [None, Some("wrong-token")] {
-        let mut req = srv
-            .client
-            .get(srv.url(&format!("/items/{item}")))
-            .header("X-Anchor-Client", "ui");
+        let mut req = srv.client.get(srv.url(&format!("/items/{item}"))).header("X-Anchor-Client", "ui");
         if let Some(t) = tok {
             req = req.header("X-Anchor-UI-Token", t);
         }

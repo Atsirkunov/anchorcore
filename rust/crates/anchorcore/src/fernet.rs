@@ -38,10 +38,7 @@ impl Fernet {
         let mut encryption_key = [0u8; 16];
         signing_key.copy_from_slice(&raw[..16]);
         encryption_key.copy_from_slice(&raw[16..]);
-        Some(Self {
-            signing_key,
-            encryption_key,
-        })
+        Some(Self { signing_key, encryption_key })
     }
 
     pub fn generate_key() -> String {
@@ -60,12 +57,9 @@ impl Fernet {
         let mut buf = data.to_vec();
         let pos = buf.len();
         buf.resize(pos + 16, 0u8);
-        let ct = Aes128CbcEnc::new(
-            GenericArray::from_slice(&self.encryption_key),
-            GenericArray::from_slice(&iv),
-        )
-        .encrypt_padded_mut::<Pkcs7>(&mut buf, pos)
-        .expect("buffer sized for one padding block");
+        let ct = Aes128CbcEnc::new(GenericArray::from_slice(&self.encryption_key), GenericArray::from_slice(&iv))
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, pos)
+            .expect("buffer sized for one padding block");
         msg.extend_from_slice(ct);
         msg.extend_from_slice(&hmac_of(&self.signing_key, &msg));
         URL_SAFE.encode(msg)
@@ -76,27 +70,20 @@ impl Fernet {
         let raw = URL_SAFE.decode(token.trim()).map_err(|_| DecryptionError)?;
         let (msg, tag) = split_tag(&raw)?;
         verify_version(msg)?;
-        let mut mac =
-            HmacSha256::new_from_slice(&self.signing_key).map_err(|_| DecryptionError)?;
+        let mut mac = HmacSha256::new_from_slice(&self.signing_key).map_err(|_| DecryptionError)?;
         mac.update(msg);
         mac.verify_slice(tag).map_err(|_| DecryptionError)?;
         let (iv, ct) = split_iv_ct(msg)?;
         let mut buf = ct.to_vec();
-        let pt = Aes128CbcDec::new(
-            GenericArray::from_slice(&self.encryption_key),
-            GenericArray::from_slice(&iv),
-        )
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| DecryptionError)?;
+        let pt = Aes128CbcDec::new(GenericArray::from_slice(&self.encryption_key), GenericArray::from_slice(&iv))
+            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+            .map_err(|_| DecryptionError)?;
         Ok(pt.to_vec())
     }
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn hmac_of(key: &[u8; 16], msg: &[u8]) -> [u8; 32] {

@@ -18,7 +18,10 @@
 
 use rusqlite::Connection;
 
-use super::{create_summaries_inner, create_tags_inner, insert_doc_chunks, insert_sections, old_vectors, plan_doc_chunks, VectorReuse};
+use super::{
+    create_summaries_inner, create_tags_inner, insert_doc_chunks, insert_sections, old_vectors, plan_doc_chunks,
+    VectorReuse,
+};
 
 /// Stamp the generation that just chunked `item_id` (inside the caller's
 /// chunk-write transaction).
@@ -133,7 +136,8 @@ struct Plan<'a> {
 /// phases that read the new sections (captions, summaries, tags).
 fn replace_item_chunks(conn: &Connection, item: &Outdated, plan: &Plan) -> Result<(), String> {
     // R48.12: as in `store_doc_chunks` — a failed delete aborts, never two granularities.
-    conn.execute("DELETE FROM chunks WHERE item_id=?1 AND entity_id IS NULL AND kind <> 'caption'", [item.id]).map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM chunks WHERE item_id=?1 AND entity_id IS NULL AND kind <> 'caption'", [item.id])
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM sections WHERE item_id=?1", [item.id]).map_err(|e| e.to_string())?;
     let section_ids = insert_sections(conn, item.id, plan.metas)?;
     insert_doc_chunks(conn, item.id, plan.base_ref, plan.chunk_metas, &section_ids, plan.reuse)?;
@@ -197,7 +201,14 @@ mod tests {
         let sid = conn.last_insert_rowid();
         conn.execute("INSERT INTO ingested_items (source_id, external_id, title, text, content_hash, processed_hash) VALUES (?1,'cfg/routing.yaml','routing.yaml',?2,'h','h')", rusqlite::params![sid, OLD_YAML]).unwrap();
         let cfg = conn.last_insert_rowid();
-        for (i, (path, content)) in [("routes", "routes:"), ("routes > item_type", "  - item_type: payout"), ("routes > settle_code", "    settle_code: STL-0042")].iter().enumerate() {
+        for (i, (path, content)) in [
+            ("routes", "routes:"),
+            ("routes > item_type", "  - item_type: payout"),
+            ("routes > settle_code", "    settle_code: STL-0042"),
+        ]
+        .iter()
+        .enumerate()
+        {
             conn.execute("INSERT INTO sections (item_id, level, title, path, created_at) VALUES (?1, 1, ?2, ?2, datetime('now'))", rusqlite::params![cfg, path]).unwrap();
             let sec = conn.last_insert_rowid();
             conn.execute(
@@ -226,7 +237,14 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(paths, vec!["routes", "routes > item_type: payout, settle_code: STL-0042", "routes > item_type: refund, settle_code: STL-0107"]);
+        assert_eq!(
+            paths,
+            vec![
+                "routes",
+                "routes > item_type: payout, settle_code: STL-0042",
+                "routes > item_type: refund, settle_code: STL-0107"
+            ]
+        );
         let refs: Vec<String> = conn
             .prepare("SELECT source_ref FROM chunks WHERE item_id=?1 AND kind='document' ORDER BY id")
             .unwrap()
@@ -243,11 +261,20 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(versions, vec![crate::chunking::CONFIG_CHUNKER_VERSION, 1]);
-        let old_left: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND path LIKE 'routes > settle_code%'", [cfg], |r| r.get(0)).unwrap();
+        let old_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND path LIKE 'routes > settle_code%'",
+                [cfg],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(old_left, 0, "no mixed granularity: every old chunk is gone");
-        let summaries: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='section_summary'", [cfg], |r| r.get(0)).unwrap();
+        let summaries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1 AND kind='section_summary'", [cfg], |r| r.get(0))
+            .unwrap();
         assert!(summaries > 0, "summaries rebuilt");
-        let prose_chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1", [prose], |r| r.get(0)).unwrap();
+        let prose_chunks: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chunks WHERE item_id=?1", [prose], |r| r.get(0)).unwrap();
         assert_eq!(prose_chunks, 1);
         assert_eq!(rechunk_outdated_items(&conn).unwrap(), 0, "idempotent");
         let in_tx: bool = conn.is_autocommit();

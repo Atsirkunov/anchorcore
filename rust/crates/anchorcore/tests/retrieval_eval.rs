@@ -63,12 +63,11 @@ const EVAL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/eval_data");
 /// Stopwords for the hash tokenizer — mirrors `retrieval.rs::query_terms`
 /// (private) so the lexical proxy drops the same glue words FTS drops.
 const STOPWORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with",
-    "about", "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
-    "have", "has", "had", "will", "would", "can", "could", "should", "shall", "may",
-    "might", "must", "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
-    "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then", "than",
-    "too", "very", "s", "t", "you", "your", "we", "our", "they", "their", "i", "me", "my",
+    "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with", "about", "is", "are", "was",
+    "were", "be", "been", "being", "am", "do", "does", "did", "have", "has", "had", "will", "would", "can", "could",
+    "should", "shall", "may", "might", "must", "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+    "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then", "than", "too", "very", "s", "t",
+    "you", "your", "we", "our", "they", "their", "i", "me", "my",
 ];
 
 fn is_stopword(token: &str) -> bool {
@@ -162,11 +161,7 @@ fn str_list(value: &serde_json::Value, field: &str, ctx: &str) -> Vec<String> {
         .and_then(|v| v.as_array())
         .unwrap_or_else(|| panic!("{ctx}: missing array field '{field}'"))
         .iter()
-        .map(|v| {
-            v.as_str()
-                .unwrap_or_else(|| panic!("{ctx}: non-string entry in '{field}'"))
-                .to_string()
-        })
+        .map(|v| v.as_str().unwrap_or_else(|| panic!("{ctx}: non-string entry in '{field}'")).to_string())
         .collect()
 }
 
@@ -194,14 +189,22 @@ fn load_manifest() -> (Vec<EvalDoc>, Vec<EvalPair>) {
                     .map(|arr| {
                         arr.iter()
                             .map(|e| {
-                                let pair = e.as_array().unwrap_or_else(|| {
-                                    panic!("{ctx}: vocab entries are [term, expansion] pairs")
-                                });
+                                let pair = e
+                                    .as_array()
+                                    .unwrap_or_else(|| panic!("{ctx}: vocab entries are [term, expansion] pairs"));
                                 assert_eq!(pair.len(), 2, "{ctx}: vocab entries are [term, expansion] pairs");
-                                let term = pair[0].as_str().unwrap_or_else(|| panic!("{ctx}: vocab term must be a string")).to_string();
-                                let expansion =
-                                    pair[1].as_str().unwrap_or_else(|| panic!("{ctx}: vocab expansion must be a string")).to_string();
-                                assert!(!term.trim().is_empty() && !expansion.trim().is_empty(), "{ctx}: vocab pair must be non-empty");
+                                let term = pair[0]
+                                    .as_str()
+                                    .unwrap_or_else(|| panic!("{ctx}: vocab term must be a string"))
+                                    .to_string();
+                                let expansion = pair[1]
+                                    .as_str()
+                                    .unwrap_or_else(|| panic!("{ctx}: vocab expansion must be a string"))
+                                    .to_string();
+                                assert!(
+                                    !term.trim().is_empty() && !expansion.trim().is_empty(),
+                                    "{ctx}: vocab pair must be non-empty"
+                                );
                                 (term, expansion)
                             })
                             .collect()
@@ -326,9 +329,7 @@ fn build_eval_db(docs: &[EvalDoc]) -> (tempfile::TempDir, Connection) {
 fn item_externals(conn: &Connection) -> HashMap<i64, String> {
     let mut map = HashMap::new();
     let mut stmt = conn.prepare("SELECT id, external_id FROM ingested_items").expect("items query");
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .expect("items rows");
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).expect("items rows");
     for row in rows.flatten() {
         map.insert(row.0, row.1);
     }
@@ -401,10 +402,7 @@ fn print_table(rows: &[TableRow], means: [f64; 4], doc_count: usize, pair_count:
     println!(
         "R39.10 golden retrieval eval — recall@{K} per leg ({doc_count} docs, {pair_count} pairs, hash-emb dim {DIM})"
     );
-    println!(
-        "{:<20} {:<26} {:>8} {:>8} {:>8} {:>8}",
-        "pair", "expected", "vector", "keyword", "toc", "fused"
-    );
+    println!("{:<20} {:<26} {:>8} {:>8} {:>8} {:>8}", "pair", "expected", "vector", "keyword", "toc", "fused");
     for row in rows {
         println!(
             "{:<20} {:<26} {:>8} {:>8} {:>8} {:>8}",
@@ -417,29 +415,16 @@ fn print_table(rows: &[TableRow], means: [f64; 4], doc_count: usize, pair_count:
     );
 }
 
-fn verbose_dump(
-    pair_id: &str,
-    query: &str,
-    legs: &LegResults,
-    item_ext: &HashMap<i64, String>,
-) {
+fn verbose_dump(pair_id: &str, query: &str, legs: &LegResults, item_ext: &HashMap<i64, String>) {
     println!("--- {pair_id}: {query}");
-    let lists = [
-        ("vector", &legs.vector),
-        ("keyword", &legs.keyword),
-        ("toc", &legs.toc),
-        ("fused", &legs.fused),
-    ];
+    let lists = [("vector", &legs.vector), ("keyword", &legs.keyword), ("toc", &legs.toc), ("fused", &legs.fused)];
     for (name, hits) in lists {
         println!("  {name}:");
         if hits.is_empty() {
             println!("    (no hits)");
         }
         for (idx, hit) in hits.iter().enumerate() {
-            let external = hit
-                .item_id
-                .and_then(|id| item_ext.get(&id).cloned())
-                .unwrap_or_else(|| "?".to_string());
+            let external = hit.item_id.and_then(|id| item_ext.get(&id).cloned()).unwrap_or_else(|| "?".to_string());
             println!("    #{} {external} score={:.4}", idx + 1, hit.score);
         }
     }
@@ -461,8 +446,7 @@ fn score_pair(
     pair: &EvalPair,
 ) -> PairOutcome {
     let legs = run_query(conn, &pair.query);
-    let expected_files: Vec<String> =
-        pair.expected.iter().map(|id| files[id.as_str()].to_string()).collect();
+    let expected_files: Vec<String> = pair.expected.iter().map(|id| files[id.as_str()].to_string()).collect();
     let recalls = [
         pair_recall(&best_ranks(&legs.vector, item_ext), &expected_files),
         pair_recall(&best_ranks(&legs.keyword, item_ext), &expected_files),
@@ -494,12 +478,7 @@ fn eval_manifest_is_consistent() {
             covered.insert(expected.as_str());
         }
         if pair.floor_only_keyword {
-            assert_eq!(
-                pair.expected.len(),
-                1,
-                "pair {}: the floor-only signature is per-doc",
-                pair.id
-            );
+            assert_eq!(pair.expected.len(), 1, "pair {}: the floor-only signature is per-doc", pair.id);
         }
     }
     for doc in &docs {
@@ -527,10 +506,7 @@ fn eval_fixture_is_live_env() {
     let (_dir, conn) = build_eval_db(&docs);
     let chunk_ids: Vec<i64> = {
         let mut stmt = conn.prepare("SELECT id FROM chunks").expect("chunks query");
-        stmt.query_map([], |r| r.get::<_, i64>(0))
-            .expect("chunks rows")
-            .flatten()
-            .collect()
+        stmt.query_map([], |r| r.get::<_, i64>(0)).expect("chunks rows").flatten().collect()
     };
     assert!(!chunk_ids.is_empty(), "fixture inserted no chunks");
     let envs = retrieval::envs_for_chunks(&conn, &chunk_ids);
@@ -626,10 +602,7 @@ fn r52_3_code_identifier_retrieval_eval() {
             "src/auth/jwt.rs",
             "pub const AUTH_TOKEN_HOURS: u64 = 168;\npub fn validate_auth_token_hours(exp: i64) -> bool { exp > 0 }",
         ),
-        (
-            "src/http/client.go",
-            "func parseHTTPResponse(resp *http.Response) (*RetryPolicy, error) { return nil, nil }",
-        ),
+        ("src/http/client.go", "func parseHTTPResponse(resp *http.Response) (*RetryPolicy, error) { return nil, nil }"),
         (
             "docs/adr-auth.md",
             "We rotate signing keys every 90 days; oauth2Token refresh runs through config.auth.tokenHours.",

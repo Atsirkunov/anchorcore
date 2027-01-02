@@ -9,9 +9,9 @@
 
 mod common;
 
-use common::{TestServer, action_doc, decision_doc};
+use common::{action_doc, decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// TEST-NET-1: unroutable, never localhost → always an unconfirmed cloud
 /// provider without touching the real network beyond a fast connect failure.
@@ -24,32 +24,28 @@ async fn source_label_plumbed_through_api() {
     let root = srv.work.path().join("label-source");
     std::fs::create_dir_all(&root).expect("corpus");
     std::fs::write(root.join("a.md"), &doc).expect("file");
-    let created = srv.post(
-        "/sources",
-        &json!({"connector": "folder", "name": "label-source", "label": "sensitive",
+    let created = srv
+        .post(
+            "/sources",
+            &json!({"connector": "folder", "name": "label-source", "label": "sensitive",
                 "config": {"path": root.to_string_lossy()}}),
-    ).await;
+        )
+        .await;
     assert_eq!(created.status(), StatusCode::CREATED, "POST /sources");
     let mine: Value = created.json().await.expect("source");
     assert_eq!(mine["label"], "sensitive", "{mine}");
     let sid = mine["id"].as_i64().unwrap();
     // R35.4: `pii` was bundled into `sensitive` — a 400 naming the replacement.
-    let legacy = srv.post(
-        "/sources",
-        &json!({"connector": "folder", "name": "legacy-pii", "label": "pii", "config": {}}),
-    ).await;
+    let legacy =
+        srv.post("/sources", &json!({"connector": "folder", "name": "legacy-pii", "label": "pii", "config": {}})).await;
     assert_eq!(legacy.status(), StatusCode::BAD_REQUEST, "pii label must 400");
     let detail: Value = legacy.json().await.expect("detail");
     assert!(detail["detail"].as_str().unwrap_or_default().contains("sensitive"), "{detail}");
     let legacy_update = srv.put(&format!("/sources/{sid}"), &json!({"label": "pii"})).await;
     assert_eq!(legacy_update.status(), StatusCode::BAD_REQUEST, "pii relabel must 400");
 
-    let updated: Value = srv
-        .put_ui(&format!("/sources/{sid}"), &json!({"label": "public"}))
-        .await
-        .json()
-        .await
-        .expect("update");
+    let updated: Value =
+        srv.put_ui(&format!("/sources/{sid}"), &json!({"label": "public"})).await.json().await.expect("update");
     assert_eq!(updated["label"], "public");
 
     let bad = srv
@@ -58,50 +54,33 @@ async fn source_label_plumbed_through_api() {
     assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY, "invalid label must 422");
 
     let listed: Value = srv.get("/sources").await.json().await.expect("list");
-    assert!(
-        listed.as_array().unwrap().iter().any(|s| s["id"] == sid && s["label"] == "public"),
-        "{listed}"
-    );
+    assert!(listed.as_array().unwrap().iter().any(|s| s["id"] == sid && s["label"] == "public"), "{listed}");
 }
 
 #[tokio::test]
 async fn sensitive_source_still_ingests_with_rules() {
     let srv = TestServer::start().await;
     // Local providers are trusted: a sensitive-labelled source ingests fine.
-    let doc = decision_doc(
-        "Redact personal details",
-        "We decided to redact personal details in the customer report",
-        "Rita",
-    );
+    let doc =
+        decision_doc("Redact personal details", "We decided to redact personal details in the customer report", "Rita");
     let source = srv.mk_folder_source("sen-ingest", &[("p.md", &doc)], Some("sensitive")).await;
     let sid = source["id"].as_i64().unwrap();
     let job = srv.sync_and_wait(sid, "sync").await;
     assert_eq!(job["status"], "done", "{job}");
 
-    let item_id: i64 = srv
-        .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [sid], |r| r.get(0))
-        .expect("item");
-    let entities: i64 = srv
-        .db()
-        .query_row("SELECT COUNT(*) FROM entities WHERE item_id = ?1", [item_id], |r| r.get(0))
-        .expect("count");
+    let item_id: i64 =
+        srv.db().query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [sid], |r| r.get(0)).expect("item");
+    let entities: i64 =
+        srv.db().query_row("SELECT COUNT(*) FROM entities WHERE item_id = ?1", [item_id], |r| r.get(0)).expect("count");
     assert!(entities >= 1);
 }
 
 #[tokio::test]
 async fn public_ask_excludes_internal_sources() {
     let srv = TestServer::start().await;
-    let pub_doc = decision_doc(
-        "Public release date",
-        "The public release date is January 5th for everyone",
-        "Pat",
-    );
-    let sec_doc = decision_doc(
-        "Internal restructuring",
-        "The internal restructuring is confidential to staff only",
-        "Sal",
-    );
+    let pub_doc = decision_doc("Public release date", "The public release date is January 5th for everyone", "Pat");
+    let sec_doc =
+        decision_doc("Internal restructuring", "The internal restructuring is confidential to staff only", "Sal");
     let pub_src = srv.mk_folder_source("pub", &[("pub.md", &pub_doc)], Some("public")).await;
     let sec_src = srv.mk_folder_source("sec", &[("sec.md", &sec_doc)], Some("internal")).await;
     srv.sync_and_wait(pub_src["id"].as_i64().unwrap(), "sync").await;
@@ -110,12 +89,8 @@ async fn public_ask_excludes_internal_sources() {
     let resp = srv.post("/qa/public", &json!({"question": "What was decided about release dates?"})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.expect("public qa");
-    let refs: Vec<&str> = body["citations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["source_ref"].as_str())
-        .collect();
+    let refs: Vec<&str> =
+        body["citations"].as_array().unwrap().iter().filter_map(|c| c["source_ref"].as_str()).collect();
     assert!(refs.iter().any(|r| r.contains("pub.md")), "{refs:?}");
     assert!(refs.iter().all(|r| !r.contains("sec.md")), "internal must not appear: {refs:?}");
 }
@@ -130,12 +105,8 @@ async fn public_ask_needs_a_public_source() {
     let resp = srv.post("/qa/public", &json!({"question": "What is the salary cap?"})).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.expect("public qa");
-    let refs: Vec<&str> = body["citations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["source_ref"].as_str())
-        .collect();
+    let refs: Vec<&str> =
+        body["citations"].as_array().unwrap().iter().filter_map(|c| c["source_ref"].as_str()).collect();
     assert!(refs.iter().all(|r| !r.contains("only-internal.md")), "must not leak: {refs:?}");
 }
 
@@ -149,11 +120,7 @@ async fn with_cloud_answer(srv: &TestServer) {
 #[tokio::test]
 async fn sensitive_source_blocked_from_cloud_answer() {
     let srv = TestServer::start().await;
-    let doc = decision_doc(
-        "HR complaint details",
-        "The HR complaint details are highly sensitive",
-        "Hana",
-    );
+    let doc = decision_doc("HR complaint details", "The HR complaint details are highly sensitive", "Hana");
     let sens = srv.mk_folder_source("sens", &[("sens.md", &doc)], Some("sensitive")).await;
     srv.sync_and_wait(sens["id"].as_i64().unwrap(), "sync").await;
     with_cloud_answer(&srv).await;
@@ -163,23 +130,15 @@ async fn sensitive_source_blocked_from_cloud_answer() {
     let body: Value = resp.json().await.expect("qa");
     // Nothing non-sensitive survives → explicit refusal, no leak.
     assert_eq!(body["refusal"], "gated_provider", "{body}");
-    let refs: Vec<&str> = body["citations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["source_ref"].as_str())
-        .collect();
+    let refs: Vec<&str> =
+        body["citations"].as_array().unwrap().iter().filter_map(|c| c["source_ref"].as_str()).collect();
     assert!(refs.iter().all(|r| !r.contains("sens.md")), "{refs:?}");
 }
 
 #[tokio::test]
 async fn cloud_trust_flag_allows_sensitive() {
     let srv = TestServer::start_with_env(&[("ANCHOR_CLOUD_TRUST", "1")]).await;
-    let doc = decision_doc(
-        "Client email",
-        "The client email is client@example.com for trusted delivery",
-        "Tess",
-    );
+    let doc = decision_doc("Client email", "The client email is client@example.com for trusted delivery", "Tess");
     let sens = srv.mk_folder_source("trusted-sens", &[("t.md", &doc)], Some("sensitive")).await;
     srv.sync_and_wait(sens["id"].as_i64().unwrap(), "sync").await;
     with_cloud_answer(&srv).await;
@@ -202,12 +161,7 @@ async fn answer_gate_records_system_event() {
     with_cloud_answer(&srv).await;
 
     srv.post("/qa", &json!({"question": "What is the CEO phone number?"})).await;
-    let events: Value = srv
-        .get("/system/errors?component=qa&limit=50")
-        .await
-        .json()
-        .await
-        .expect("events");
+    let events: Value = srv.get("/system/errors?component=qa&limit=50").await.json().await.expect("events");
     assert!(
         events.as_array().unwrap().iter().any(|e| e["message"].as_str().unwrap_or_default().contains("answer gate")),
         "{events}"
@@ -240,10 +194,8 @@ async fn sensitive_override_roundtrip() {
     let sid = source["id"].as_i64().unwrap();
     srv.sync_and_wait(sid, "sync").await;
 
-    let item_id: i64 = srv
-        .db()
-        .query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [sid], |r| r.get(0))
-        .expect("item");
+    let item_id: i64 =
+        srv.db().query_row("SELECT id FROM ingested_items WHERE source_id = ?1", [sid], |r| r.get(0)).expect("item");
     let patched = srv.patch(&format!("/items/{item_id}"), &json!({"sensitive_override": true})).await;
     assert_eq!(patched.status(), StatusCode::OK);
     assert_eq!(patched.json::<Value>().await.expect("patch")["sensitive_override"], true);
@@ -283,7 +235,10 @@ async fn dispute_records_audit_and_increments() {
     let eid = entity["id"].as_i64().unwrap();
 
     let resp = srv
-        .post(&format!("/entities/{eid}/dispute"), &json!({"reason": "superseded by the teal decision", "user": "reviewer@corp"}))
+        .post(
+            &format!("/entities/{eid}/dispute"),
+            &json!({"reason": "superseded by the teal decision", "user": "reviewer@corp"}),
+        )
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let updated: Value = resp.json().await.expect("dispute");
@@ -301,10 +256,7 @@ async fn dispute_records_audit_and_increments() {
     let history2: Value = srv.get(&format!("/entities/{eid}/disputes")).await.json().await.expect("history");
     assert_eq!(history2.as_array().unwrap().len(), 2);
 
-    assert_eq!(
-        srv.post("/entities/999999/dispute", &json!({"reason": "x"})).await.status(),
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(srv.post("/entities/999999/dispute", &json!({"reason": "x"})).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(srv.get("/entities/999999/disputes").await.status(), StatusCode::NOT_FOUND);
 }
 
@@ -370,7 +322,8 @@ async fn disputed_records_list_and_restore() {
     assert_eq!(rows.len(), 1, "{disputed}");
     assert_eq!(rows[0]["entity_id"], did);
     assert_eq!(rows[0]["review_status"], "disputed");
-    let disputed_actions: Value = srv.get("/actions?state=all&disputed=true").await.json().await.expect("disputed actions");
+    let disputed_actions: Value =
+        srv.get("/actions?state=all&disputed=true").await.json().await.expect("disputed actions");
     assert_eq!(disputed_actions["actions"][0]["entity_id"], aid, "{disputed_actions}");
 
     let restored = srv.patch(&format!("/entities/{did}"), &json!({"status": "unverified"})).await;

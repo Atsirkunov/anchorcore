@@ -578,6 +578,19 @@ h3 {
 }
 .bento-svg-wrap svg { display: block; width: 100%; height: auto; min-width: 640px; }
 
+.callout-card {
+  margin-top: 24px;
+  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.callout-card h3 { margin: 0 0 8px; font-size: var(--fs-lg); }
+.callout-card p { margin: 0 0 12px; color: var(--dim); font-size: var(--fs-body); line-height: 1.6; max-width: 78ch; }
+.callout-card ul { margin: 0; padding-left: 18px; display: grid; gap: 8px; color: var(--dim); font-size: var(--fs-cap); line-height: 1.55; }
+.callout-card li strong { color: var(--ink); }
+.callout-card code { font-size: var(--fs-cap); color: var(--ink); }
+
 /* Steps */
 .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 20px; }
 @media (max-width: 960px) { .steps { grid-template-columns: 1fr; } }

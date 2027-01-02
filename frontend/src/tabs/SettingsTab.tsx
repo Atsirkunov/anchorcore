@@ -1,3 +1,4 @@
+import { useAuth } from "../authState";
 import { BackupCard } from "../BackupCard";
 import { ThemeSwitch } from "../ThemeSwitch";
 import { radius, theme } from "../theme";
@@ -5,11 +6,12 @@ import type { SettingsSection } from "../useRoute";
 import { GlossaryPanel } from "./GlossaryPanel";
 import { SettingsForm } from "./settings/SettingsForm";
 import { StatusSection } from "./settings/StatusSection";
+import { TeamMembersSection } from "./settings/TeamMembersSection";
 
 /** R49.9: Settings is a left rail, one section per page (each has its own
  *  `#/settings/<section>` route). System folded in as Status & logs; the
  *  glossary moved here from Records; the theme switch from the header. */
-const RAIL: { id: SettingsSection; label: string }[] = [
+const BASE_RAIL: { id: SettingsSection; label: string }[] = [
   { id: "answers", label: "Answers" },
   { id: "search", label: "Search" },
   { id: "sharing", label: "Sensitive sharing" },
@@ -32,20 +34,30 @@ export function SettingsTab({
   onTour: () => void;
   focusJobs?: number;
 }) {
-  const title = RAIL.find((r) => r.id === section)?.label ?? "Settings";
+  const auth = useAuth();
+  const isAdmin = auth?.role === "admin";
+  const rail = isAdmin
+    ? [
+        ...BASE_RAIL.slice(0, 3),
+        { id: "team" as SettingsSection, label: "Team members" },
+        ...BASE_RAIL.slice(3),
+      ]
+    : BASE_RAIL;
+  const effectiveSection: SettingsSection = section === "team" && !isAdmin ? "answers" : section;
+  const title = rail.find((r) => r.id === effectiveSection)?.label ?? "Settings";
   return (
     <div style={styles.layout}>
       <nav aria-label="Settings sections" style={styles.rail}>
-        {RAIL.map((r) => (
+        {rail.map((r) => (
           <a
             key={r.id}
             href={`#/settings/${r.id}`}
-            aria-current={section === r.id ? "page" : undefined}
+            aria-current={effectiveSection === r.id ? "page" : undefined}
             onClick={(e) => {
               e.preventDefault();
               onSection(r.id);
             }}
-            style={{ ...styles.railItem, ...(section === r.id ? styles.railActive : {}) }}
+            style={{ ...styles.railItem, ...(effectiveSection === r.id ? styles.railActive : {}) }}
           >
             {r.label}
           </a>
@@ -53,19 +65,22 @@ export function SettingsTab({
       </nav>
       <section style={{ flex: "1 1 520px", minWidth: 0 }}>
         <h2 style={{ marginTop: 0 }}>{title}</h2>
-        <SectionBody section={section} onSection={onSection} onTour={onTour} focusJobs={focusJobs} />
+        <SectionBody section={effectiveSection} currentUserEmail={auth?.email ?? ""} onSection={onSection} onTour={onTour} focusJobs={focusJobs} />
       </section>
     </div>
   );
 }
 
-function SectionBody({ section, onSection, onTour, focusJobs }: {
+function SectionBody({ section, currentUserEmail, onSection, onTour, focusJobs }: {
   section: SettingsSection;
+  currentUserEmail: string;
   onSection: (s: SettingsSection) => void;
   onTour: () => void;
   focusJobs?: number;
 }) {
   switch (section) {
+    case "team":
+      return <TeamMembersSection currentUserEmail={currentUserEmail} />;
     case "glossary":
       return <GlossaryPanel defaultOpen />;
     case "backup":

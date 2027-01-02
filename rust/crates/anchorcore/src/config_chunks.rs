@@ -75,15 +75,45 @@ struct Line {
 
 impl Line {
     fn other(indent: usize, blank: bool, comment: bool) -> Self {
-        Line { kind: Kind::Other, depth: 0, indent, blank, comment, name: String::new(), scalar: None, inline: Vec::new(), opens_map: false }
+        Line {
+            kind: Kind::Other,
+            depth: 0,
+            indent,
+            blank,
+            comment,
+            name: String::new(),
+            scalar: None,
+            inline: Vec::new(),
+            opens_map: false,
+        }
     }
 
     fn key(depth: usize, indent: usize, name: String, scalar: Option<String>) -> Self {
-        Line { kind: Kind::Key, depth, indent, blank: false, comment: false, name, scalar, inline: Vec::new(), opens_map: false }
+        Line {
+            kind: Kind::Key,
+            depth,
+            indent,
+            blank: false,
+            comment: false,
+            name,
+            scalar,
+            inline: Vec::new(),
+            opens_map: false,
+        }
     }
 
     fn item(depth: usize, indent: usize, inline: Vec<(String, String)>, opens_map: bool) -> Self {
-        Line { kind: Kind::Item, depth, indent, blank: false, comment: false, name: String::new(), scalar: None, inline, opens_map }
+        Line {
+            kind: Kind::Item,
+            depth,
+            indent,
+            blank: false,
+            comment: false,
+            name: String::new(),
+            scalar: None,
+            inline,
+            opens_map,
+        }
     }
 
     fn trivia(&self) -> bool {
@@ -205,7 +235,9 @@ fn plan_sections(doc: &Doc, units: &[Node], out: &mut Out) {
     while i < units.len() {
         let line = &doc.lines[units[i].line];
         let run = match line.kind {
-            Kind::Item => run_len(units, i, |n| doc.lines[n.line].kind == Kind::Item && doc.lines[n.line].name == line.name),
+            Kind::Item => {
+                run_len(units, i, |n| doc.lines[n.line].kind == Kind::Item && doc.lines[n.line].name == line.name)
+            }
             _ if is_scalar_key(doc.lines, &units[i]) => run_len(units, i, |n| is_scalar_key(doc.lines, n)),
             _ => 1,
         };
@@ -234,7 +266,12 @@ fn plan_item_run(doc: &Doc, run: &[Node], out: &mut Out) {
         return;
     }
     let parent = (!name.is_empty()).then(|| {
-        push_section(doc, out, Planned { title: name, parent: None, level: 1, start, end, promoted: Vec::new() }, Vec::new())
+        push_section(
+            doc,
+            out,
+            Planned { title: name, parent: None, level: 1, start, end, promoted: Vec::new() },
+            Vec::new(),
+        )
     });
     plan_entries(doc, run, parent, start, out);
 }
@@ -259,7 +296,12 @@ fn plan_scalar_run(doc: &Doc, run: &[Node], out: &mut Out) {
     let names: Vec<&str> = run.iter().map(|n| doc.lines[n.line].name.as_str()).collect();
     let (start, end) = (run[0].start, run[run.len() - 1].end);
     let spans = run.iter().map(Span::of).collect();
-    push_section(doc, out, Planned { title: names.join(", "), parent: None, level: 1, start, end, promoted: Vec::new() }, spans);
+    push_section(
+        doc,
+        out,
+        Planned { title: names.join(", "), parent: None, level: 1, start, end, promoted: Vec::new() },
+        spans,
+    );
 }
 
 /// A top-level key: its own section, or a parent over per-entry sections
@@ -267,7 +309,12 @@ fn plan_scalar_run(doc: &Doc, run: &[Node], out: &mut Out) {
 fn plan_key(doc: &Doc, node: &Node, out: &mut Out) {
     let key = doc.lines[node.line].name.clone();
     if is_entry_list(doc.lines, &node.children) {
-        let parent = push_section(doc, out, Planned { title: key, parent: None, level: 1, start: node.start, end: node.end, promoted: Vec::new() }, Vec::new());
+        let parent = push_section(
+            doc,
+            out,
+            Planned { title: key, parent: None, level: 1, start: node.start, end: node.end, promoted: Vec::new() },
+            Vec::new(),
+        );
         plan_entries(doc, &node.children, Some(parent), node.start, out);
         return;
     }
@@ -277,7 +324,12 @@ fn plan_key(doc: &Doc, node: &Node, out: &mut Out) {
     if let Some(first) = spans.first_mut() {
         first.start = node.start;
     }
-    push_section(doc, out, Planned { title, parent: None, level: 1, start: node.start, end: node.end, promoted }, spans);
+    push_section(
+        doc,
+        out,
+        Planned { title, parent: None, level: 1, start: node.start, end: node.end, promoted },
+        spans,
+    );
 }
 
 struct Planned {
@@ -295,7 +347,10 @@ fn push_section(doc: &Doc, out: &mut Out, p: Planned, spans: Vec<Span>) -> usize
         Some(pp) if !pp.is_empty() => format!("{pp} > {title}"),
         _ => title.clone(),
     };
-    let (line_start, line_end) = doc.trimmed(p.start, p.end).map(|(s, e)| (s as i64 + 1, e as i64)).unwrap_or((p.start as i64 + 1, p.start as i64 + 1));
+    let (line_start, line_end) = doc
+        .trimmed(p.start, p.end)
+        .map(|(s, e)| (s as i64 + 1, e as i64))
+        .unwrap_or((p.start as i64 + 1, p.start as i64 + 1));
     let idx = out.sections.len();
     out.sections.push(SectionMeta {
         title,
@@ -358,7 +413,19 @@ impl Doc<'_> {
     fn root_only(&self) -> (Vec<SectionMeta>, Vec<ChunkMeta>) {
         let mut out = Out::default();
         let span = Span { start: 0, end: self.src.len(), node: None };
-        push_section(self, &mut out, Planned { title: String::new(), parent: None, level: 0, start: 0, end: self.src.len(), promoted: Vec::new() }, vec![span]);
+        push_section(
+            self,
+            &mut out,
+            Planned {
+                title: String::new(),
+                parent: None,
+                level: 0,
+                start: 0,
+                end: self.src.len(),
+                promoted: Vec::new(),
+            },
+            vec![span],
+        );
         (out.sections, out.chunks)
     }
 }
@@ -384,11 +451,7 @@ fn child_pairs(lines: &[Line], node: &Node) -> Vec<(String, String)> {
 }
 
 fn identifying_pairs(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
-    pairs
-        .into_iter()
-        .filter(|(k, v)| is_identifying_key(k) && promotable_value(v))
-        .take(PROMOTE_MAX_PAIRS)
-        .collect()
+    pairs.into_iter().filter(|(k, v)| is_identifying_key(k) && promotable_value(v)).take(PROMOTE_MAX_PAIRS).collect()
 }
 
 fn entry_title(lines: &[Line], entry: &Node, promoted: &[(String, String)], ordinal: usize) -> String {
@@ -519,7 +582,9 @@ fn pack(doc: &Doc, spans: Vec<Span>) -> Vec<(usize, usize)> {
             continue;
         }
         cur = match cur {
-            Some((s, _, n)) if n + len <= TARGET_MAX || (n < TARGET_MIN && n + len <= doc.hard_cap) => Some((s, span.end, n + len)),
+            Some((s, _, n)) if n + len <= TARGET_MAX || (n < TARGET_MIN && n + len <= doc.hard_cap) => {
+                Some((s, span.end, n + len))
+            }
             Some((s, e, _)) => {
                 out.push((s, e));
                 Some((span.start, span.end, len))
@@ -625,7 +690,9 @@ fn yaml_line(probe: &str, indent: usize, blank: bool) -> (Line, bool) {
     if probe == "-" || probe.starts_with("- ") || probe.starts_with("-\t") {
         let rest = probe[1..].trim_start();
         return match yaml_pair(rest) {
-            Some((k, v, block)) => (Line::item(indent + 1, indent, v.map(|v| vec![(k, v)]).unwrap_or_default(), true), block),
+            Some((k, v, block)) => {
+                (Line::item(indent + 1, indent, v.map(|v| vec![(k, v)]).unwrap_or_default(), true), block)
+            }
             None => (Line::item(indent + 1, indent, Vec::new(), false), false),
         };
     }
@@ -834,7 +901,9 @@ fn toml_table(name: &str, array: bool, indent: usize, st: &mut TomlState) -> Lin
 /// lines as content until it closes.
 fn toml_open_value(rest: &str, st: &mut TomlState) {
     let r = rest.trim();
-    if (r.starts_with("\"\"\"") || r.starts_with("'''")) && (r.len() < 6 || !(r[3..].contains("\"\"\"") || r[3..].contains("'''"))) {
+    if (r.starts_with("\"\"\"") || r.starts_with("'''"))
+        && (r.len() < 6 || !(r[3..].contains("\"\"\"") || r[3..].contains("'''")))
+    {
         st.ml_string = true;
         return;
     }
@@ -907,7 +976,15 @@ mod tests {
     fn json_rule_array_promotes_ids_and_keeps_lines() {
         let json = "{\n  \"version\": 2,\n  \"routes\": [\n    {\n      \"itemType\": \"payout\",\n      \"settleCode\": \"STL-0042\",\n      \"target\": \"ledger-eu-1\"\n    },\n    {\n      \"itemType\": \"refund\",\n      \"settleCode\": \"STL-0107\",\n      \"target\": \"ledger-eu-2\"\n    }\n  ]\n}\n";
         let (secs, chunks) = run(json, "json");
-        assert_eq!(paths(&secs), vec!["version", "routes", "routes > itemType: payout, settleCode: STL-0042", "routes > itemType: refund, settleCode: STL-0107"]);
+        assert_eq!(
+            paths(&secs),
+            vec![
+                "version",
+                "routes",
+                "routes > itemType: payout, settleCode: STL-0042",
+                "routes > itemType: refund, settleCode: STL-0107"
+            ]
+        );
         let refund = chunks.iter().find(|c| c.content.contains("STL-0107")).unwrap();
         assert!(refund.content.starts_with("    {"), "{refund:?}");
         assert_eq!(refund.path, "routes > itemType: refund, settleCode: STL-0107");
@@ -929,10 +1006,19 @@ mod tests {
         let (secs, chunks) = run(toml, "toml");
         assert_eq!(
             paths(&secs),
-            vec!["title", "defaults", "routes", "routes > item_type: payout, settle_code: STL-0042", "routes > item_type: refund, settle_code: STL-0107"]
+            vec![
+                "title",
+                "defaults",
+                "routes",
+                "routes > item_type: payout, settle_code: STL-0042",
+                "routes > item_type: refund, settle_code: STL-0107"
+            ]
         );
         let payout = chunks.iter().find(|c| c.content.contains("STL-0042")).unwrap();
-        assert!(payout.content.contains("[routes.match]\ncountry = \"DE\""), "sub-table stays in its entry: {payout:?}");
+        assert!(
+            payout.content.contains("[routes.match]\ncountry = \"DE\""),
+            "sub-table stays in its entry: {payout:?}"
+        );
         let refund = chunks.iter().find(|c| c.content.contains("STL-0107")).unwrap();
         assert!(refund.content.contains("  \"retail\","), "multi-line array is content");
         assert_lossless(toml, &chunks);
@@ -991,7 +1077,10 @@ mod tests {
             let n = c.content.chars().count();
             assert!((TARGET_MIN - 60..=TARGET_MAX).contains(&n), "chunk of {n} chars");
         }
-        assert!(chunks.windows(2).all(|w| w[0].line_end < w[1].line_start), "chunk line ranges are disjoint and ordered");
+        assert!(
+            chunks.windows(2).all(|w| w[0].line_end < w[1].line_start),
+            "chunk line ranges are disjoint and ordered"
+        );
         assert_eq!(chunks[0].line_start, 1);
         assert_lossless(&yaml, &chunks);
     }

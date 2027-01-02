@@ -23,10 +23,7 @@ struct FileFp {
 }
 
 fn snapshot_from_listing(files: &[crate::connectors::folder::ListedFile]) -> FileSnapshot {
-    files
-        .iter()
-        .map(|f| (PathBuf::from(&f.rel), FileFp { mtime_ms: f.mtime_ms, len: f.len }))
-        .collect()
+    files.iter().map(|f| (PathBuf::from(&f.rel), FileFp { mtime_ms: f.mtime_ms, len: f.len })).collect()
 }
 
 /// Spawn the watcher thread (`main.rs` skips it under `cfg(test)`).
@@ -43,10 +40,7 @@ const DISCOVER_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn fallback_interval(raw: Option<&str>) -> std::time::Duration {
-    let secs = raw
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(FALLBACK_SECS_DEFAULT)
-        .max(FALLBACK_SECS_MIN);
+    let secs = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(FALLBACK_SECS_DEFAULT).max(FALLBACK_SECS_MIN);
     std::time::Duration::from_secs(secs)
 }
 
@@ -60,9 +54,7 @@ fn discover_folder_sources(data_dir: &str) -> Vec<(i64, serde_json::Value)> {
     let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) else {
         return vec![];
     };
-    rows.flatten()
-        .filter_map(|(id, cfg)| serde_json::from_str(&cfg).ok().map(|v| (id, v)))
-        .collect()
+    rows.flatten().filter_map(|(id, cfg)| serde_json::from_str(&cfg).ok().map(|v| (id, v))).collect()
 }
 
 /// Stat-only listing of a folder source — never reads file content.
@@ -302,10 +294,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         write(dir.path(), "a.md", "bbbb");
         let after = list_snapshot(dir.path());
-        assert_ne!(
-            before, after,
-            "same-length edit must change mtime fingerprint"
-        );
+        assert_ne!(before, after, "same-length edit must change mtime fingerprint");
     }
 
     #[test]

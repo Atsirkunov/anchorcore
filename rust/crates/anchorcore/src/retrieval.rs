@@ -26,12 +26,11 @@ fn is_stopword(w: &str) -> bool {
     static STOPWORDS: OnceLock<HashSet<&str>> = OnceLock::new();
     let stopwords = STOPWORDS.get_or_init(|| {
         [
-            "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with",
-            "about", "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
-            "have", "has", "had", "will", "would", "can", "could", "should", "shall", "may",
-            "might", "must", "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
-            "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then", "than",
-            "too", "very", "s", "t", "you", "your", "we", "our", "they", "their", "i", "me", "my",
+            "a", "an", "the", "and", "or", "but", "of", "in", "on", "at", "to", "for", "with", "about", "is", "are",
+            "was", "were", "be", "been", "being", "am", "do", "does", "did", "have", "has", "had", "will", "would",
+            "can", "could", "should", "shall", "may", "might", "must", "what", "which", "who", "whom", "whose", "when",
+            "where", "why", "how", "this", "that", "these", "those", "it", "its", "not", "no", "so", "if", "then",
+            "than", "too", "very", "s", "t", "you", "your", "we", "our", "they", "their", "i", "me", "my",
         ]
         .into()
     });
@@ -146,8 +145,19 @@ pub const SYNONYM_CLUSTERS: &[&[&str]] = &[
     // Pair `rfp-reversal-01` (1.0.29 field case): the RFP says "reversal",
     // users ask about "cancellation". Both directions expand.
     &[
-        "cancel", "cancelled", "cancelling", "cancellation", "cancellations", "reverse",
-        "reversed", "reversing", "reversal", "reversals", "withdraw", "withdrawal", "withdrawals",
+        "cancel",
+        "cancelled",
+        "cancelling",
+        "cancellation",
+        "cancellations",
+        "reverse",
+        "reversed",
+        "reversing",
+        "reversal",
+        "reversals",
+        "withdraw",
+        "withdrawal",
+        "withdrawals",
     ],
     // Pair `rfp-reversal-01`: the query's "DD" is the doc's "Direct
     // Debit". Phrased as one unit so a loose "direct" never matches —
@@ -213,7 +223,11 @@ thread_local! {
 /// `public_only`, eliminating the `/qa/public` keyword existence oracle) and
 /// Sensitive-source/item vocabulary expansion (for gated callers / public
 /// scopes) to one synchronous retrieval call. Panic-safe via `Drop`.
-pub fn with_retrieval_gate<T>(exclude_sensitive_items: bool, exclude_sensitive_vocab: bool, f: impl FnOnce() -> T) -> T {
+pub fn with_retrieval_gate<T>(
+    exclude_sensitive_items: bool,
+    exclude_sensitive_vocab: bool,
+    f: impl FnOnce() -> T,
+) -> T {
     struct Reset(RetrievalGate);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -234,7 +248,11 @@ fn exclude_sensitive_items() -> bool {
 }
 
 fn sensitive_items_clause() -> &'static str {
-    if exclude_sensitive_items() { " AND COALESCE(i.sensitive_override, 0) != 1" } else { "" }
+    if exclude_sensitive_items() {
+        " AND COALESCE(i.sensitive_override, 0) != 1"
+    } else {
+        ""
+    }
 }
 
 fn exclude_sensitive_vocab() -> bool {
@@ -319,7 +337,10 @@ fn append_path_prefix_filter(
             }
             Some(r) => {
                 let pat = format!("{}%", escape_like(&r.to_lowercase()));
-                parts.push("(i.source_id = ? AND replace(lower(COALESCE(i.external_id, '')), '\\', '/') LIKE ? ESCAPE '\\')".to_string());
+                parts.push(
+                    "(i.source_id = ? AND replace(lower(COALESCE(i.external_id, '')), '\\', '/') LIKE ? ESCAPE '\\')"
+                        .to_string(),
+                );
                 params.push(rusqlite::types::Value::Integer(sid));
                 params.push(rusqlite::types::Value::Text(pat));
             }
@@ -331,20 +352,12 @@ fn append_path_prefix_filter(
 /// R51.9: push leaf `kind` filter into SQL on alias `c` (`chunks`).
 /// Summary coarse-stage keeps its summary kinds so TOC still works when
 /// filtering leaf kinds (e.g. `kind=document`).
-fn append_leaf_kind_filter(
-    sql: &mut String,
-    params: &mut Vec<rusqlite::types::Value>,
-    kinds: Option<&[String]>,
-) {
+fn append_leaf_kind_filter(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, kinds: Option<&[String]>) {
     let Some(ks) = kinds else {
         sql.push_str(KindScope::Leaf.kind_clause());
         return;
     };
-    let leaf: Vec<&str> = ks
-        .iter()
-        .map(String::as_str)
-        .filter(|k| matches!(*k, "document" | "caption"))
-        .collect();
+    let leaf: Vec<&str> = ks.iter().map(String::as_str).filter(|k| matches!(*k, "document" | "caption")).collect();
     if leaf.is_empty() {
         sql.push_str(" AND 0");
         return;
@@ -356,11 +369,7 @@ fn append_leaf_kind_filter(
 }
 
 /// R51.9: push `symbol` filter into SQL on alias `s` (`sections`).
-fn append_symbol_filter(
-    sql: &mut String,
-    params: &mut Vec<rusqlite::types::Value>,
-    symbol: Option<&str>,
-) {
+fn append_symbol_filter(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, symbol: Option<&str>) {
     let Some(sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) else { return };
     let lower = sym.to_lowercase();
     sql.push_str(" AND (instr(lower(COALESCE(s.title, '')), ?) > 0 OR instr(lower(COALESCE(s.path, '')), ?) > 0)");
@@ -370,11 +379,7 @@ fn append_symbol_filter(
 
 /// Expand one original query term with curated synonyms and scoped vocab
 /// expansions, deduped with the original term first.
-fn expand_one_term(
-    conn: &Connection,
-    term: &str,
-    source_ids: Option<&HashSet<i64>>,
-) -> Vec<String> {
+fn expand_one_term(conn: &Connection, term: &str, source_ids: Option<&HashSet<i64>>) -> Vec<String> {
     let mut group = vec![term.to_string()];
     if term.len() >= 4 && !term.ends_with("ss") {
         if let Some(stem) = term.strip_suffix('s') {
@@ -425,11 +430,7 @@ fn push_plural_stem(out: &mut Vec<String>, term: &str) {
 /// preserving order). Compound code identifiers keep their original intact and
 /// also expand into split sub-parts (`("orig" OR ("p1" AND "p2"))` on strict
 /// AND; non-stopword parts on OR fallback).
-fn fts_term_groups(
-    conn: &Connection,
-    question: &str,
-    source_ids: Option<&HashSet<i64>>,
-) -> Vec<FtsTermGroup> {
+fn fts_term_groups(conn: &Connection, question: &str, source_ids: Option<&HashSet<i64>>) -> Vec<FtsTermGroup> {
     let mut seen = HashSet::new();
     let mut groups = Vec::new();
     for (term, parts, is_code_ident) in raw_query_tokens(question) {
@@ -506,30 +507,30 @@ fn effective_query_terms(groups: &[FtsTermGroup]) -> usize {
     }
 }
 
-/// R51.7: quorum keyword match for the relevance gate — filters out thin
-/// single-word `OR`-flood noise on multi-term queries while keeping 1- and
-/// 2-term queries (exact codes, short lookups) and strong rare-term pairs
-/// (e.g. synonym-expanded `rfp-reversal-01`) passing.
-fn quorum_keyword_match(marked: &str, bm25mag: f64, q_terms: usize) -> bool {
+/// R51.7 / R53.9: corpus-scaled asymmetric specificity gate for `keyword_matched` —
+/// filters out partial-overlap generic domain-word collisions (`billing` + `invoices`,
+/// `production` + `deploy`) on longer queries by scaling the rare-pair BM25 floor
+/// logarithmically with `ln(total_chunks)` (matching FTS5 IDF growth), while keeping
+/// 1–2 term lookups, 3–4 term pairs, ≥50% term-coverage matches, and genuinely rare
+/// high-IDF pairs (like `rfp-reversal-01`) passing at every corpus size.
+fn quorum_keyword_match(marked: &str, bm25mag: f64, q_terms: usize, total_chunks: usize) -> bool {
     let matched = marked_terms(marked).len();
     if q_terms <= 2 {
         matched >= 1
-    } else if q_terms <= 5 {
+    } else if q_terms <= 4 {
         matched >= 2
     } else {
-        let min_terms = (q_terms + 1) / 2;
-        matched >= min_terms || (matched >= 2 && bm25mag >= pierce_min_bm25().max(5.0))
+        let min_terms = q_terms.div_ceil(2).max(3);
+        let n = (total_chunks.max(16)) as f64;
+        let rare_pair_floor = (1.80 * n.ln()).max(pierce_min_bm25().max(4.5));
+        matched >= min_terms || (matched >= 2 && bm25mag >= rare_pair_floor)
     }
 }
 
 /// R40.7/R45.13: FTS query with vocabulary expansion — curated synonyms
 /// (R40.6) plus project-scoped glossary/initialism pairs, deduped. Multiword
 /// expansions quote as FTS phrases.
-pub fn fts_match_query_scoped(
-    conn: &Connection,
-    question: &str,
-    source_ids: Option<&HashSet<i64>>,
-) -> Option<String> {
+pub fn fts_match_query_scoped(conn: &Connection, question: &str, source_ids: Option<&HashSet<i64>>) -> Option<String> {
     let groups = fts_term_groups(conn, question, source_ids);
     if groups.is_empty() {
         return None;
@@ -553,7 +554,11 @@ pub fn fts_match_query_scoped(
 /// thin-max ≈ 2.3 and rich-min ≈ 7.4 (seed repro plus live-index probe2
 /// magnitudes; pessimistic big-corpus projections clear it with margin).
 pub fn pierce_min_terms() -> usize {
-    std::env::var("ANCHOR_PIERCE_MIN_TERMS").ok().and_then(|v| v.parse::<isize>().ok()).map(|v| v.max(0) as usize).unwrap_or(3)
+    std::env::var("ANCHOR_PIERCE_MIN_TERMS")
+        .ok()
+        .and_then(|v| v.parse::<isize>().ok())
+        .map(|v| v.max(0) as usize)
+        .unwrap_or(3)
 }
 
 /// R47.1 magnitude bar half of the tier pierce (see [`pierce_min_terms`]).
@@ -607,10 +612,7 @@ fn rich_keyword_match(marked: &str, bm25mag: f64) -> bool {
 
 /// Earliest query-term occurrence in lowercased `hay`: byte offset + term char len.
 fn earliest_term_pos(hay: &str, terms: &[String]) -> Option<(usize, usize)> {
-    terms
-        .iter()
-        .filter_map(|t| hay.find(t.as_str()).map(|b| (b, t.chars().count())))
-        .min_by_key(|(b, _)| *b)
+    terms.iter().filter_map(|t| hay.find(t.as_str()).map(|b| (b, t.chars().count()))).min_by_key(|(b, _)| *b)
 }
 
 /// Match-centered preview: the `n`-char window around the first query-term
@@ -630,11 +632,8 @@ pub fn match_snippet(content: &str, query: &str, n: usize) -> String {
     let lower = content.to_lowercase();
     let terms = query_terms(query);
     let pos = earliest_term_pos(&lower, &terms).or_else(|| {
-        let sub: Vec<String> = raw_query_tokens(query)
-            .into_iter()
-            .flat_map(|(_, parts, _)| parts)
-            .filter(|p| !is_stopword(p))
-            .collect();
+        let sub: Vec<String> =
+            raw_query_tokens(query).into_iter().flat_map(|(_, parts, _)| parts).filter(|p| !is_stopword(p)).collect();
         earliest_term_pos(&lower, &sub)
     });
     let Some((byte, term_len)) = pos else {
@@ -764,9 +763,7 @@ fn parse_created_at(v: &str) -> Option<DateTime<Utc>> {
     if let Ok(d) = DateTime::parse_from_rfc3339(v) {
         return Some(d.with_timezone(&Utc));
     }
-    chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|n| n.and_utc())
+    chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S").ok().map(|n| n.and_utc())
 }
 
 /// R39.6: age-decay floor — `ANCHOR_DECAY_FLOOR`, default 0.8, clamped to
@@ -890,11 +887,7 @@ impl KindScope {
 
 use crate::common::placeholders;
 
-fn append_source_filter(
-    sql: &mut String,
-    params: &mut Vec<rusqlite::types::Value>,
-    source_ids: Option<&HashSet<i64>>,
-) {
+fn append_source_filter(sql: &mut String, params: &mut Vec<rusqlite::types::Value>, source_ids: Option<&HashSet<i64>>) {
     // R50.11: an empty scope admits nothing (never "no filter"); `IN (…)`
     // already drops source-less rows (NULL never matches).
     if let Some(ids) = source_ids {
@@ -1004,11 +997,13 @@ fn hits_from_ranks(
     if rows.is_empty() {
         return vec![];
     }
+    let total_chunks: usize =
+        conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0)).unwrap_or(16).max(16) as usize;
     let by_id: HashMap<i64, (f64, bool, bool)> = rows
         .into_iter()
         .map(|(id, rank, marked)| {
             let rich = rich_keyword_match(&marked, -rank);
-            let kw_ok = quorum_keyword_match(&marked, -rank, q_terms);
+            let kw_ok = quorum_keyword_match(&marked, -rank, q_terms, total_chunks);
             (id, (rank, rich, kw_ok))
         })
         .collect();
@@ -1206,7 +1201,8 @@ fn build_vector_scan_sql(
 ) -> (String, Vec<rusqlite::types::Value>) {
     let filters = active_search_filters();
     let needs_item_join = source_ids.is_some() || exclude_sensitive_items() || filters.path_prefix.is_some();
-    let needs_chunk_join = needs_item_join || section_ids.is_some() || filters.kinds.is_some() || filters.symbol.is_some();
+    let needs_chunk_join =
+        needs_item_join || section_ids.is_some() || filters.kinds.is_some() || filters.symbol.is_some();
     let mut sql = String::from("SELECT cv.chunk_id, cv.embedding FROM chunk_vectors cv");
     if needs_chunk_join {
         sql.push_str(" JOIN chunks c ON c.id = cv.chunk_id");
@@ -1344,9 +1340,26 @@ fn hydrate_ranked(
     out
 }
 
-type HitRow10 = (i64, Option<i64>, Option<i64>, String, String, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, String);
+type HitRow10 = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
 
-fn hit_from_row10(row: HitRow10, source_ids: Option<&HashSet<i64>>, section_ids: Option<&HashSet<i64>>, qa_exclude_disputed: bool) -> Option<Hit> {
+fn hit_from_row10(
+    row: HitRow10,
+    source_ids: Option<&HashSet<i64>>,
+    section_ids: Option<&HashSet<i64>>,
+    qa_exclude_disputed: bool,
+) -> Option<Hit> {
     // R32.2: entity chunks store item_id NULL (they key off entity_id) — the
     // hit carries the effective item so every hit drills into GET /items/:id.
     let (cid, eid, _iid, content, source_ref, _created, status, eff, sid, sec, path) = row;
@@ -1407,7 +1420,12 @@ fn load_hits_filtered(
 /// family (`embed_fp::comparable_fingerprints`) — mixed vector spaces are
 /// never compared. Out-of-family and unstamped vectors drop out (keyword-only)
 /// until the backfill re-embeds them. No active fingerprint = no filter.
-fn append_vector_family_filter(conn: &Connection, alias: &str, sql: &mut String, params: &mut Vec<rusqlite::types::Value>) {
+fn append_vector_family_filter(
+    conn: &Connection,
+    alias: &str,
+    sql: &mut String,
+    params: &mut Vec<rusqlite::types::Value>,
+) {
     let Some(fps) = crate::embed_fp::comparable_fingerprints(conn) else { return };
     if fps.is_empty() {
         sql.push_str(" AND 0");
@@ -1482,13 +1500,11 @@ pub fn exact_search(
         Ok(s) => s,
         Err(e) => return crate::common::query_failed(e),
     };
-    let ids: Vec<i64> = match stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| r.get(0))
-        .and_then(|m| m.collect())
-    {
-        Ok(v) => v,
-        Err(e) => return crate::common::query_failed(e),
-    };
+    let ids: Vec<i64> =
+        match stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get(0)).and_then(|m| m.collect()) {
+            Ok(v) => v,
+            Err(e) => return crate::common::query_failed(e),
+        };
     hits_from_ordered_ids(conn, ids, source_ids, qa_exclude_disputed)
 }
 
@@ -1517,10 +1533,7 @@ fn hits_from_ordered_ids(
     out
 }
 
-fn matching_tag_sections(
-    conn: &Connection,
-    query: &str,
-) -> Option<HashSet<i64>> {
+fn matching_tag_sections(conn: &Connection, query: &str) -> Option<HashSet<i64>> {
     let tokens: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -1592,20 +1605,12 @@ fn item_for_section_hit(conn: &Connection, h: &Hit, sec: i64) -> Option<i64> {
     if h.item_id.is_some() {
         return h.item_id;
     }
-    conn.query_row("SELECT item_id FROM sections WHERE id=?1", [sec], |r| {
-        r.get(0)
-    })
-    .ok()
+    conn.query_row("SELECT item_id FROM sections WHERE id=?1", [sec], |r| r.get(0)).ok()
 }
 
 /// Admit one section under the per-item and total caps (dup-safe: a repeat
 /// hit for an admitted section consumes no quota).
-fn admit_section(
-    per_item: &mut HashMap<Option<i64>, usize>,
-    out: &mut HashSet<i64>,
-    item: Option<i64>,
-    sec: i64,
-) {
+fn admit_section(per_item: &mut HashMap<Option<i64>, usize>, out: &mut HashSet<i64>, item: Option<i64>, sec: i64) {
     if out.len() >= TOC_SECTION_TOTAL {
         return;
     }
@@ -1622,10 +1627,7 @@ fn extract_top_sections(conn: &Connection, summary_hits: &[Hit]) -> HashSet<i64>
     let mut out = HashSet::new();
     let mut per_item: HashMap<Option<i64>, usize> = HashMap::new();
     // Pass 1: section hits claim evidence-backed slots in rank order.
-    for (h, sec) in summary_hits
-        .iter()
-        .filter_map(|h| h.section_id.map(|sec| (h, sec)))
-    {
+    for (h, sec) in summary_hits.iter().filter_map(|h| h.section_id.map(|sec| (h, sec))) {
         admit_section(&mut per_item, &mut out, item_for_section_hit(conn, h, sec), sec);
     }
     // Pass 2: section-less (doc) hits fill remaining capacity in doc order.
@@ -1860,22 +1862,17 @@ pub fn fuse_and_rank(
     query: &str,
 ) -> Vec<Hit> {
     // R8.1: preserve single-list scores (was 1/61 constant, discarding BM25/cosine)
-    let mut fused = if vector_hits.is_none() && keyword_hits.is_none() {
-        vec![]
-    } else if vector_hits.is_none() {
-        let mut v = keyword_hits.unwrap();
-        stamp_single_leg(&mut v, "keyword");
-        v
-    } else if keyword_hits.is_none() {
-        let mut v = vector_hits.unwrap();
-        stamp_single_leg(&mut v, "vector");
-        v
-    } else {
-        rrf_fuse_multi_named(
-            vec![vector_hits.unwrap(), keyword_hits.unwrap()],
-            vec![1.0, keyword_weight],
-            &["vector", "keyword"],
-        )
+    let mut fused = match (vector_hits, keyword_hits) {
+        (None, None) => vec![],
+        (None, Some(mut v)) => {
+            stamp_single_leg(&mut v, "keyword");
+            v
+        }
+        (Some(mut v), None) => {
+            stamp_single_leg(&mut v, "vector");
+            v
+        }
+        (Some(vh), Some(kh)) => rrf_fuse_multi_named(vec![vh, kh], vec![1.0, keyword_weight], &["vector", "keyword"]),
     };
     apply_age_decay(conn, &mut fused, halflife_days);
     // R33.3: no score demotion — the R32.3 ×0.5 multiplier retired with the
@@ -1884,15 +1881,17 @@ pub fn fuse_and_rank(
     // cut below.
     sort_hits(&mut fused);
     // diversity cap per item
-    if max_per_source>0 {
+    if max_per_source > 0 {
         let distinct: std::collections::HashSet<Option<i64>> = fused.iter().map(|h| h.item_id).collect();
-        let effective_cap = if distinct.len()>=3 { max_per_source } else { top_k };
+        let effective_cap = if distinct.len() >= 3 { max_per_source } else { top_k };
         let mut per_item: std::collections::HashMap<Option<i64>, usize> = HashMap::new();
         let mut capped = Vec::new();
         for h in fused {
             let c = per_item.entry(h.item_id).or_insert(0);
-            if *c >= effective_cap { continue; }
-            *c+=1;
+            if *c >= effective_cap {
+                continue;
+            }
+            *c += 1;
             capped.push(h);
         }
         fused = capped;
@@ -1971,7 +1970,11 @@ fn shingle_jaccard(a: &[u64], b: &[u64]) -> f64 {
         }
     }
     let union = a.len() + b.len() - inter;
-    if union == 0 { 0.0 } else { inter as f64 / union as f64 }
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
 }
 
 const NEAR_DUP_JACCARD: f64 = 0.60;
@@ -2039,7 +2042,11 @@ fn append_continuation(hit: &mut Hit, extra: Vec<String>) {
 const EXPAND_MAX_CHARS: usize = 8000;
 
 fn expand_max_chars() -> usize {
-    std::env::var("ANCHOR_EXPAND_MAX_CHARS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(EXPAND_MAX_CHARS)
+    std::env::var("ANCHOR_EXPAND_MAX_CHARS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(EXPAND_MAX_CHARS)
 }
 
 /// One ancestor candidate: identity + breadcrumb for the returned hit.
@@ -2060,9 +2067,7 @@ fn ancestor_chain(conn: &Connection, section_id: i64) -> Vec<SectionScope> {
             break;
         }
         let row: Option<(Option<i64>, String)> = conn
-            .query_row("SELECT parent_id, path FROM sections WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row("SELECT parent_id, path FROM sections WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
             .ok();
         let Some((parent, path)) = row else { break };
         out.push(SectionScope { id, path });
@@ -2072,7 +2077,8 @@ fn ancestor_chain(conn: &Connection, section_id: i64) -> Vec<SectionScope> {
 }
 
 /// Section-subtree membership: the section itself plus all descendants.
-const SUBTREE_CTE: &str = "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT s.id FROM sections s JOIN sub ON s.parent_id = sub.id)";
+const SUBTREE_CTE: &str =
+    "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT s.id FROM sections s JOIN sub ON s.parent_id = sub.id)";
 
 /// Leaf-chunk bytes of a section subtree (own + descendants'), document
 /// order. Document chunks only — parents return evidence, never extracts
@@ -2214,10 +2220,7 @@ enum HitScope {
 }
 
 fn plan_scope(conn: &Connection, hit: &Hit, cap: usize) -> HitScope {
-    match hit
-        .section_id
-        .and_then(|sec| smallest_fitting_scope(conn, sec, hit.chunk_id, cap))
-    {
+    match hit.section_id.and_then(|sec| smallest_fitting_scope(conn, sec, hit.chunk_id, cap)) {
         Some(scope) => HitScope::Parent(scope),
         None => HitScope::Fallback,
     }
@@ -2349,7 +2352,10 @@ pub fn parent_return(conn: &Connection, hits: Vec<Hit>) -> Vec<Hit> {
 
 /// Test-env markers matched as whole path segments — a substring match
 /// would demote "latest" or "contest" for containing "test".
-const TEST_ENV_MARKERS: &[&str] = &["test", "tests", "testdata", "sandbox", "staging", "mock", "mocks", "fixture", "fixtures", "example", "examples", "sample", "samples", "dev"];
+const TEST_ENV_MARKERS: &[&str] = &[
+    "test", "tests", "testdata", "sandbox", "staging", "mock", "mocks", "fixture", "fixtures", "example", "examples",
+    "sample", "samples", "dev",
+];
 
 /// Header markers, strong tier: fixture-grade vocabulary that one occurrence
 /// in the file head is enough to flag. Whole words like "test", "sample" or
@@ -2459,7 +2465,10 @@ pub fn env_for_item(path: &str, text_head: &str) -> &'static str {
 /// Test-env classifier for chunks — `pub` so the golden eval (an integration
 /// test) can drive the production leg the same way the unit tests do.
 pub fn envs_for_chunks(conn: &Connection, chunk_ids: &[i64]) -> HashMap<i64, String> {
-    chunk_item_env(conn, chunk_ids).into_iter().map(|(id, (p, head))| (id, env_for_item(&p, &head).to_string())).collect()
+    chunk_item_env(conn, chunk_ids)
+        .into_iter()
+        .map(|(id, (p, head))| (id, env_for_item(&p, &head).to_string()))
+        .collect()
 }
 
 /// R39.7: source-authority tiers — a file-class prior as an ORDERING
@@ -2495,9 +2504,25 @@ pub enum AuthorityTier {
 /// output — overlaps `folder.rs::SKIP_DIRS`, which prunes most of these at
 /// ingest; the tier catches the rest: Drive sources, pre-skip rows).
 const GENERATED_DIR_MARKERS: &[&str] = &[
-    "node_modules", "bower_components", "vendor", "vendored", "third_party", "third-party",
-    "generated", "dist", "build", "out", "target", "__pycache__", ".venv", "venv",
-    "coverage", ".next", ".nuxt", "pods", "deriveddata",
+    "node_modules",
+    "bower_components",
+    "vendor",
+    "vendored",
+    "third_party",
+    "third-party",
+    "generated",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "coverage",
+    ".next",
+    ".nuxt",
+    "pods",
+    "deriveddata",
 ];
 
 /// R39.7: dir segments that promote to `Spec` (bare `spec/` is NOT here —
@@ -2523,23 +2548,48 @@ const PROSE_EXTENSIONS: &[&str] = &["md", "markdown", "rst", "txt", "adoc"];
 /// compiles this module standalone via `#[path]`, so `extract.rs` helpers
 /// are out of reach — keep this list in sync by shape, not by import).
 const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "go", "java", "kt", "kts",
-    "scala", "c", "h", "cc", "hh", "cpp", "hpp", "cxx", "hxx", "cs", "rb", "php", "swift",
-    "m", "mm", "sh", "bash", "zsh", "fish", "ps1", "sql", "r", "lua", "pl", "pm", "ex",
-    "exs", "erl", "hrl", "hs", "ml", "mli", "clj", "cljs", "dart", "vue", "svelte", "ipynb",
-    "html", "htm", "css", "scss", "less", "sass", "proto", "graphql", "gql",
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "go", "java", "kt", "kts", "scala", "c", "h",
+    "cc", "hh", "cpp", "hpp", "cxx", "hxx", "cs", "rb", "php", "swift", "m", "mm", "sh", "bash", "zsh", "fish", "ps1",
+    "sql", "r", "lua", "pl", "pm", "ex", "exs", "erl", "hrl", "hs", "ml", "mli", "clj", "cljs", "dart", "vue",
+    "svelte", "ipynb", "html", "htm", "css", "scss", "less", "sass", "proto", "graphql", "gql",
 ];
 
 /// R39.7: config/data extensions.
 const CONFIG_EXTENSIONS: &[&str] = &[
-    "yml", "yaml", "json", "jsonc", "json5", "toml", "ini", "cfg", "conf", "config", "env",
-    "properties", "xml", "csv", "tsv", "hcl", "tf", "tfvars", "nix",
+    "yml",
+    "yaml",
+    "json",
+    "jsonc",
+    "json5",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "config",
+    "env",
+    "properties",
+    "xml",
+    "csv",
+    "tsv",
+    "hcl",
+    "tf",
+    "tfvars",
+    "nix",
 ];
 
 /// R39.7: extensionless operational filenames (compared against the stem,
 /// so `CMakeLists.txt` matches too) — build recipes, not implementation.
-const CONFIG_NAME_MARKERS: &[&str] =
-    &["dockerfile", "containerfile", "makefile", "gnumakefile", "justfile", "gemfile", "vagrantfile", "brewfile", "cmakelists"];
+const CONFIG_NAME_MARKERS: &[&str] = &[
+    "dockerfile",
+    "containerfile",
+    "makefile",
+    "gnumakefile",
+    "justfile",
+    "gemfile",
+    "vagrantfile",
+    "brewfile",
+    "cmakelists",
+];
 
 /// R39.7: last path segment (both separators — folder `external_id`s use
 /// `/`, Drive titles and Windows rows may carry `\`).
@@ -2580,7 +2630,10 @@ fn is_generated_path(dir_segments: &[&str], basename: &str) -> bool {
     if LINT_NAME_MARKERS.iter().any(|m| basename.contains(m)) {
         return true;
     }
-    basename.contains(".min.") || basename.contains(".bundle.") || basename.ends_with(".lock") || basename.contains("-lock.")
+    basename.contains(".min.")
+        || basename.contains(".bundle.")
+        || basename.ends_with(".lock")
+        || basename.contains("-lock.")
 }
 
 /// R39.7: `Spec` — decision/spec dirs and names. Runs after the generated
@@ -2589,7 +2642,11 @@ fn is_spec_path(dir_segments: &[&str], basename: &str, ext: &str) -> bool {
     if dir_segments.iter().any(|s| SPEC_DIR_MARKERS.contains(s)) {
         return true;
     }
-    if basename.starts_with("adr-") || basename.starts_with("adr_") || basename.starts_with("rfc-") || basename.starts_with("rfc_") {
+    if basename.starts_with("adr-")
+        || basename.starts_with("adr_")
+        || basename.starts_with("rfc-")
+        || basename.starts_with("rfc_")
+    {
         return true;
     }
     if !PROSE_EXTENSIONS.contains(&ext) {
@@ -2658,9 +2715,7 @@ pub fn prefer_authority_tiers(conn: &Connection, hits: &mut [Hit], query: &str) 
         // R51.7: weak vector-only noise (no quorum keyword match and cosine
         // below the relevance floor) must not use a higher authority tier
         // (e.g. Spec) to bury an actual keyword/semantic match at 500× scale.
-        let weak_vec_only = u8::from(
-            !h.keyword_matched && !h.boosted && h.cosine.is_some_and(|c| c < cos_floor),
-        );
+        let weak_vec_only = u8::from(!h.keyword_matched && !h.boosted && h.cosine.is_some_and(|c| c < cos_floor));
         let pierced = u8::from(!h.rich_match);
         match env.get(&h.chunk_id) {
             Some((path, head)) => {
@@ -2690,7 +2745,10 @@ fn filename_tokens(query: &str) -> Vec<String> {
 /// too (the letter rule already drops them; this is explicit).
 fn is_version_token(t: &str) -> bool {
     let core = t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t);
-    !core.is_empty() && core.contains('.') && core.chars().any(|c| c.is_ascii_digit()) && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+    !core.is_empty()
+        && core.contains('.')
+        && core.chars().any(|c| c.is_ascii_digit())
+        && core.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 fn escape_like(s: &str) -> String {
@@ -2717,7 +2775,7 @@ fn named_item_ids(conn: &Connection, names: &[String], scope: Option<&HashSet<i6
 
 /// R39.4: last path segment — the unit whole-token filename matching compares.
 fn item_basename(external_id: &str) -> &str {
-    external_id.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(external_id)
+    external_id.rsplit(['/', '\\']).next().unwrap_or(external_id)
 }
 
 /// R39.4: match tier for one candidate — exact basename first (exact case,
@@ -2751,10 +2809,8 @@ fn best_item_for_name(conn: &Connection, name: &str, scope: Option<&HashSet<i64>
         "SELECT i.id, i.external_id, i.title, i.source_id FROM ingested_items i \
          WHERE (i.external_id LIKE ? ESCAPE '\\' OR i.title LIKE ? ESCAPE '\\')",
     );
-    let mut params: Vec<rusqlite::types::Value> = vec![
-        rusqlite::types::Value::Text(pat.clone()),
-        rusqlite::types::Value::Text(pat),
-    ];
+    let mut params: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Text(pat.clone()), rusqlite::types::Value::Text(pat)];
     append_source_filter(&mut sql, &mut params, scope);
     if exclude_sensitive_items() {
         sql.push_str(" AND COALESCE(i.sensitive_override, 0) != 1");
@@ -2786,7 +2842,7 @@ fn best_item_for_name(conn: &Connection, name: &str, scope: Option<&HashSet<i64>
         .filter_map(crate::common::row_ok)
         .collect();
     rows.into_iter()
-        .filter(|(_, _, _, sid)| scope.map_or(true, |s| s.contains(sid)))
+        .filter(|(_, _, _, sid)| scope.is_none_or(|s| s.contains(sid)))
         .map(|(id, ext, title, _)| {
             let tier = name_match_tier(name, item_basename(&ext), title.as_deref());
             (tier, ext.len(), id)
@@ -2885,9 +2941,7 @@ pub fn filename_boost_filtered(
 /// default exclude). Only the legacy 3-arg wrapper resolves it here;
 /// `orchestrate` threads its cfg explicitly.
 fn boost_exclude_disputed_default() -> bool {
-    std::env::var("ANCHOR_QA_EXCLUDE_DISPUTED")
-        .map(|v| v != "0" && v.to_lowercase() != "false")
-        .unwrap_or(true)
+    std::env::var("ANCHOR_QA_EXCLUDE_DISPUTED").map(|v| v != "0" && v.to_lowercase() != "false").unwrap_or(true)
 }
 
 /// Legacy 3-arg entry — unit tests call this; it resolves the production
@@ -3002,8 +3056,7 @@ fn doc_types_for_items(conn: &Connection, item_ids: &[i64]) -> HashMap<i64, Stri
         Ok(s) => s,
         Err(_) => return HashMap::new(),
     };
-    let params: Vec<rusqlite::types::Value> =
-        item_ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
+    let params: Vec<rusqlite::types::Value> = item_ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
     stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
     })
@@ -3038,8 +3091,7 @@ pub fn apply_type_slots(conn: &Connection, cut: &mut Vec<Hit>, pool: &[Hit], top
     if slots == 0 || pool.is_empty() || top_k == 0 {
         return;
     }
-    let ids: Vec<i64> =
-        cut.iter().filter_map(|h| h.item_id).chain(pool.iter().filter_map(|h| h.item_id)).collect();
+    let ids: Vec<i64> = cut.iter().filter_map(|h| h.item_id).chain(pool.iter().filter_map(|h| h.item_id)).collect();
     let kinds = doc_types_for_items(conn, &ids);
     let present: HashSet<String> = cut.iter().map(|h| slot_kind(h, &kinds)).collect();
     let mut pulled: HashSet<String> = HashSet::new();
@@ -3235,7 +3287,11 @@ pub fn orchestrate_fusion(
     // R14.5: TOC coarse-to-fine — try toc_search first (prunes to ~200 candidates)
     let toc_opt = {
         let toc = toc_search_with_flat(conn, query, scope, top_k, qa_exclude_disputed, Some(&flat_kw));
-        if toc.is_empty() { None } else { Some(toc) }
+        if toc.is_empty() {
+            None
+        } else {
+            Some(toc)
+        }
     };
     let hits = if let Some(toc) = toc_opt {
         // Flat recall floor (R36.7 funnel follow-up): TOC fences leaf search
@@ -3248,7 +3304,11 @@ pub fn orchestrate_fusion(
         // keeps all downstream behavior (dedupe/live-first/cut).
         let floor_vec = query_embedding.and_then(|emb| {
             let hits = vector_search(conn, emb, scope, top_k, qa_exclude_disputed);
-            if hits.is_empty() { None } else { Some(hits) }
+            if hits.is_empty() {
+                None
+            } else {
+                Some(hits)
+            }
         });
         let vec_slot_pool = floor_vec.clone().unwrap_or_default();
         let floor_kw = flat_kw;
@@ -3280,7 +3340,11 @@ pub fn orchestrate_fusion(
         // R8.1: hybrid search — vector + keyword
         let vector_hits = query_embedding.and_then(|emb| {
             let hits = vector_search(conn, emb, scope, top_k, qa_exclude_disputed);
-            if hits.is_empty() { None } else { Some(hits) }
+            if hits.is_empty() {
+                None
+            } else {
+                Some(hits)
+            }
         });
         let keyword_hits = flat_kw;
         // F-07: no newest-documents fallback — a no-match query must surface as
@@ -3326,10 +3390,8 @@ pub fn orchestrate_fusion(
 /// collapsed multi-version copies never sneak back in via reserved slots.
 fn select_slot_hits_for_leg(hits: &[Hit], floor: &[Hit], leg: &str, slots: usize) -> Vec<Hit> {
     let present: HashSet<i64> = hits.iter().map(|h| h.chunk_id).collect();
-    let mut kept: Vec<(String, Vec<u64>)> = hits
-        .iter()
-        .map(|h| (content_signature(&h.content), content_shingles(&h.content)))
-        .collect();
+    let mut kept: Vec<(String, Vec<u64>)> =
+        hits.iter().map(|h| (content_signature(&h.content), content_shingles(&h.content))).collect();
     let mut take = Vec::new();
     for (i, h) in floor.iter().enumerate() {
         if take.len() >= slots {
@@ -3400,10 +3462,7 @@ mod tests {
     #[test]
     fn synonym_expansion_leaves_other_queries_alone() {
         // R40.6 immune check at the unit level: no cluster member, no change.
-        assert_eq!(
-            fts_match_query("who knows about Phoenix?"),
-            Some("\"knows\" OR \"phoenix\"".to_string())
-        );
+        assert_eq!(fts_match_query("who knows about Phoenix?"), Some("\"knows\" OR \"phoenix\"".to_string()));
         assert_eq!(fts_match_query("the and or"), None);
     }
 
@@ -3442,13 +3501,21 @@ mod tests {
         // with no ACME text — previews must center on the match instead.
         let content = format!("{}ACME_TENANT_ID{}", "ab ".repeat(500), " cd".repeat(500));
         let s = match_snippet(&content, "ACME_TENANT_ID", 100);
-        assert!(s.contains("ACME_TENANT_ID"), "centered window must hold the match: {}", &s.chars().take(40).collect::<String>());
+        assert!(
+            s.contains("ACME_TENANT_ID"),
+            "centered window must hold the match: {}",
+            &s.chars().take(40).collect::<String>()
+        );
         assert!(s.starts_with('…') && s.ends_with('…'), "cut on both sides must be marked");
         assert_eq!(s.chars().count(), 102, "100-char window plus two markers");
         // Head match: no leading marker, trailing cut still marked.
         let head = format!("acme leads{}", " xy".repeat(300));
         let h = match_snippet(&head, "acme", 100);
-        assert!(h.contains("acme") && !h.starts_with('…') && h.ends_with('…'), "head: {}", &h.chars().take(40).collect::<String>());
+        assert!(
+            h.contains("acme") && !h.starts_with('…') && h.ends_with('…'),
+            "head: {}",
+            &h.chars().take(40).collect::<String>()
+        );
     }
 
     #[test]
@@ -3472,8 +3539,44 @@ mod tests {
 
     #[test]
     fn rrf() {
-        let h1 = vec![Hit { chunk_id: 1, entity_id: None, item_id: None, source_id: None, section_id: None, path: String::new(), score: 0.0, content: "".into(), source_ref: "".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false }];
-        let h2 = vec![Hit { chunk_id: 1, entity_id: None, item_id: None, source_id: None, section_id: None, path: String::new(), score: 0.0, content: "".into(), source_ref: "".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false }];
+        let h1 = vec![Hit {
+            chunk_id: 1,
+            entity_id: None,
+            item_id: None,
+            source_id: None,
+            section_id: None,
+            path: String::new(),
+            score: 0.0,
+            content: "".into(),
+            source_ref: "".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        }];
+        let h2 = vec![Hit {
+            chunk_id: 1,
+            entity_id: None,
+            item_id: None,
+            source_id: None,
+            section_id: None,
+            path: String::new(),
+            score: 0.0,
+            content: "".into(),
+            source_ref: "".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        }];
         let fused = rrf_fuse_multi(vec![h1, h2], vec![1.0, 1.0]);
         assert_eq!(fused.len(), 1);
         assert!(fused[0].score > 0.0);
@@ -3513,8 +3616,16 @@ mod tests {
         let fused = vec![blank_hit(1)];
         let out = select_slot_hits(&fused, &[kw1, kw2], 2);
         assert_eq!(out.len(), 2);
-        assert!((out[0].score - 0.5 / (RRF_K + 1.0)).abs() < 1e-9, "rank-1 slot scores its floor RRF share, got {}", out[0].score);
-        assert!((out[1].score - 0.5 / (RRF_K + 2.0)).abs() < 1e-9, "rank-2 slot scores its floor RRF share, got {}", out[1].score);
+        assert!(
+            (out[0].score - 0.5 / (RRF_K + 1.0)).abs() < 1e-9,
+            "rank-1 slot scores its floor RRF share, got {}",
+            out[0].score
+        );
+        assert!(
+            (out[1].score - 0.5 / (RRF_K + 2.0)).abs() < 1e-9,
+            "rank-2 slot scores its floor RRF share, got {}",
+            out[1].score
+        );
         assert!(out.iter().all(|h| h.score < 1.0), "no BM25-scale survivor");
     }
 
@@ -3541,10 +3652,22 @@ mod tests {
 
     fn slot_hit(cid: i64, iid: i64, sid: i64, score: f64, content: &str) -> Hit {
         Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: content.into(), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: content.into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         }
     }
@@ -3571,14 +3694,26 @@ status: Some("unverified".into()), content_truncated: false,
                 &format!("adr {name} billing routes ledger entry"),
             ));
         }
-        let (tst_iid, tst_cid) =
-            insert_typed_item(&conn, sid, "dup", "record", "test/adr-dup.md", "adr duplicate billing routes ledger entry");
+        let (tst_iid, tst_cid) = insert_typed_item(
+            &conn,
+            sid,
+            "dup",
+            "record",
+            "test/adr-dup.md",
+            "adr duplicate billing routes ledger entry",
+        );
         let (pdf_iid, pdf_cid) =
             insert_typed_item(&conn, sid, "rfp", "reference", "docs/rfp.pdf", "rfp reversal direct debit schedule");
         // Scores: the test-env ADR outranks everything raw, the PDF trails.
         let mut hits = vec![slot_hit(tst_cid, tst_iid, sid, 9.0, "adr duplicate billing routes ledger entry")];
         for (rank, (iid, cid)) in adr.iter().enumerate() {
-            hits.push(slot_hit(*cid, *iid, sid, 8.0 - rank as f64, &format!("adr {} billing routes ledger entry", names[rank])));
+            hits.push(slot_hit(
+                *cid,
+                *iid,
+                sid,
+                8.0 - rank as f64,
+                &format!("adr {} billing routes ledger entry", names[rank]),
+            ));
         }
         hits.push(slot_hit(pdf_cid, pdf_iid, sid, 3.0, "rfp reversal direct debit schedule"));
         let out = fuse_and_rank(&conn, None, Some(hits), 1.0, 365.0, 3, 5, true, "billing routes");
@@ -3601,7 +3736,10 @@ status: Some("unverified".into()), content_truncated: false,
         let mut hits = Vec::new();
         for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
             let (iid, cid) = insert_typed_item(
-                &conn, sid, name, "record",
+                &conn,
+                sid,
+                name,
+                "record",
                 &format!("decisions/adr-{:03}.md", i + 1),
                 &format!("adr {name} billing routes ledger entry"),
             );
@@ -3631,11 +3769,20 @@ status: Some("unverified".into()), content_truncated: false,
         let mut tst = Vec::new();
         for i in 0..4 {
             let (iid, cid) = insert_typed_item(
-                &conn, sid, &format!("t{i}"), "record",
+                &conn,
+                sid,
+                &format!("t{i}"),
+                "record",
                 &format!("test/adr-dup-{i}.md"),
                 &format!("adr duplicate {i} billing routes ledger entry"),
             );
-            hits.push(slot_hit(cid, iid, sid, 9.0 - i as f64, &format!("adr duplicate {i} billing routes ledger entry")));
+            hits.push(slot_hit(
+                cid,
+                iid,
+                sid,
+                9.0 - i as f64,
+                &format!("adr duplicate {i} billing routes ledger entry"),
+            ));
             tst.push(cid);
         }
         let out = fuse_and_rank(&conn, None, Some(hits), 1.0, 365.0, 3, 3, true, "billing routes");
@@ -3648,7 +3795,10 @@ status: Some("unverified".into()), content_truncated: false,
         let mut cids = Vec::new();
         for (i, name) in ["alpha", "beta", "gamma", "delta", "epsilon"].iter().enumerate() {
             let (iid, cid) = insert_typed_item(
-                &conn2, sid2, name, "record",
+                &conn2,
+                sid2,
+                name,
+                "record",
                 &format!("decisions/adr-{:03}.md", i + 1),
                 &format!("adr {name} billing routes ledger entry"),
             );
@@ -3672,7 +3822,10 @@ status: Some("unverified".into()), content_truncated: false,
         let mut cut = Vec::new();
         for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
             let (iid, cid) = insert_typed_item(
-                &conn, sid, name, "record",
+                &conn,
+                sid,
+                name,
+                "record",
                 &format!("decisions/adr-{:03}.md", i + 1),
                 &format!("adr {name} billing routes ledger entry"),
             );
@@ -3703,7 +3856,10 @@ status: Some("unverified".into()), content_truncated: false,
         let mut cut = Vec::new();
         for (i, name) in ["alpha", "beta", "gamma", "delta"].iter().enumerate() {
             let (iid, cid) = insert_typed_item(
-                &conn, sid, name, "record",
+                &conn,
+                sid,
+                name,
+                "record",
                 &format!("decisions/adr-{:03}.md", i + 1),
                 &format!("adr {name} billing routes ledger entry"),
             );
@@ -3715,11 +3871,15 @@ status: Some("unverified".into()), content_truncated: false,
         let mut floor = Vec::new();
         for (i, name) in ["one", "two"].iter().enumerate() {
             let (iid, cid) = insert_typed_item(
-                &conn, sid, name, "record",
+                &conn,
+                sid,
+                name,
+                "record",
                 &format!("docs/note-{name}.md"),
                 &format!("note {name} billing routes keyword lockout"),
             );
-            let mut h = slot_hit(cid, iid, sid, 14.0 - i as f64, &format!("note {name} billing routes keyword lockout"));
+            let mut h =
+                slot_hit(cid, iid, sid, 14.0 - i as f64, &format!("note {name} billing routes keyword lockout"));
             h.keyword_matched = true;
             floor.push(h);
         }
@@ -3727,7 +3887,10 @@ status: Some("unverified".into()), content_truncated: false,
         assert_eq!(cut.len(), 5);
         let order: Vec<i64> = cut.iter().map(|h| h.chunk_id).collect();
         assert!(order.contains(&pdf_cid), "singleton type pull survives: {order:?}");
-        assert!(order.contains(&floor[0].chunk_id) && order.contains(&floor[1].chunk_id), "keyword pulls land: {order:?}");
+        assert!(
+            order.contains(&floor[0].chunk_id) && order.contains(&floor[1].chunk_id),
+            "keyword pulls land: {order:?}"
+        );
     }
 
     #[test]
@@ -3741,7 +3904,10 @@ status: Some("unverified".into()), content_truncated: false,
         assert_eq!(fused.len(), 3);
         let prov = |cid: i64| fused.iter().find(|h| h.chunk_id == cid).unwrap().provenance.clone();
         assert_eq!(prov(1), vec![LegMatch { leg: "vector".into(), rank: 1 }]);
-        assert_eq!(prov(2), vec![LegMatch { leg: "vector".into(), rank: 2 }, LegMatch { leg: "keyword".into(), rank: 1 }]);
+        assert_eq!(
+            prov(2),
+            vec![LegMatch { leg: "vector".into(), rank: 2 }, LegMatch { leg: "keyword".into(), rank: 1 }]
+        );
         assert_eq!(prov(3), vec![LegMatch { leg: "keyword".into(), rank: 2 }]);
         // Unnamed lists (toc_search internals) read as list{index}.
         let unnamed = rrf_fuse_multi(vec![vec![blank_hit(7)]], vec![1.0]);
@@ -3772,13 +3938,35 @@ status: Some("unverified".into()), content_truncated: false,
         let c1 = insert_chunk(&conn, Some(iid), None, "treasury routes alpha content here");
         let c2 = insert_chunk(&conn, Some(iid), None, "treasury routes beta content here");
         let mk = |cid: i64, score: f64| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: format!("distinct content {cid}"), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: format!("distinct content {cid}"),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
-        let out = fuse_and_rank(&conn, None, Some(vec![mk(c1, 9.0), mk(c2, 4.0)]), 1.0, 365.0, 3, 10, true, "treasury routes");
+        let out = fuse_and_rank(
+            &conn,
+            None,
+            Some(vec![mk(c1, 9.0), mk(c2, 4.0)]),
+            1.0,
+            365.0,
+            3,
+            10,
+            true,
+            "treasury routes",
+        );
         assert_eq!(out.len(), 2);
         for h in &out {
             assert_eq!(h.provenance.len(), 1, "single-list hit carries one leg");
@@ -3832,6 +4020,22 @@ status: Some("unverified".into()), content_truncated: false,
         strong2.cosine = Some(0.99);
         assert!(!passes_relevance_gate(&[strong2]));
         std::env::remove_var("ANCHOR_MIN_RELEVANCE_COSINE");
+    }
+
+    #[test]
+    fn r53_9_corpus_scaled_quorum_rejects_partial_overlap_domain_collisions() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ANCHOR_PIERCE_MIN_BM25");
+        // Small 16-chunk corpus: 2 rare terms with bm25=5.2 pass (e.g. rfp-reversal-01).
+        assert!(quorum_keyword_match("\x01direct\x02 \x01reversal\x02", 5.2, 6, 16));
+        // 1,600-chunk corpus: generic 2-word domain collision (bm25=7.5) is gated out.
+        assert!(!quorum_keyword_match("\x01billing\x02 \x01invoices\x02", 7.5, 6, 1600));
+        // Full quorum (>=3 of 6 terms) or truly rare pair (bm25=15.0) still passes at scale.
+        assert!(quorum_keyword_match("\x01billing\x02 \x01invoices\x02 \x01jct\x02", 7.5, 6, 1600));
+        assert!(quorum_keyword_match("\x01obscure\x02 \x01sentinel\x02", 15.0, 6, 1600));
+        // Short 1–4 term queries keep original permissive thresholds.
+        assert!(quorum_keyword_match("\x01stl4090\x02", 2.0, 1, 1600));
+        assert!(quorum_keyword_match("\x01billing\x02 \x01rollback\x02", 4.0, 4, 1600));
     }
 
     #[test]
@@ -3899,8 +4103,6 @@ status: Some("unverified".into()), content_truncated: false,
         conn.last_insert_rowid()
     }
 
-
-
     // --- R33.5: exact-string search ---
 
     fn insert_chunk_kind(conn: &rusqlite::Connection, item_id: Option<i64>, kind: &str, content: &str) -> i64 {
@@ -3938,7 +4140,10 @@ status: Some("unverified".into()), content_truncated: false,
         let iid = insert_item(&conn, sid, "doc1");
         insert_chunk(&conn, Some(iid), None, "some ordinary content here");
         assert!(exact_search(&conn, "zzz-no-such-token", None, 8, true).is_empty());
-        assert!(exact_search(&conn, "", None, 8, true).is_empty(), "empty needle must match nothing (instr(x,'') matches all)");
+        assert!(
+            exact_search(&conn, "", None, 8, true).is_empty(),
+            "empty needle must match nothing (instr(x,'') matches all)"
+        );
     }
 
     #[test]
@@ -3977,7 +4182,10 @@ status: Some("unverified".into()), content_truncated: false,
         let scoped = exact_search(&conn, "shared marker", Some(&only_s1), 8, true);
         assert_eq!(scoped.iter().map(|h| h.chunk_id).collect::<Vec<_>>(), vec![c1]);
         let empty: HashSet<i64> = HashSet::new();
-        assert!(exact_search(&conn, "shared marker", Some(&empty), 8, true).is_empty(), "empty scope matches nothing (project/public parity)");
+        assert!(
+            exact_search(&conn, "shared marker", Some(&empty), 8, true).is_empty(),
+            "empty scope matches nothing (project/public parity)"
+        );
         let all = exact_search(&conn, "shared marker", None, 8, true);
         assert_eq!(all.len(), 2, "unscoped search sees both sources ({c1}, {c2})");
         // A document chunk linked to a disputed entity honors the gate.
@@ -4016,8 +4224,44 @@ status: Some("unverified".into()), content_truncated: false,
         let c1 = insert_chunk(&conn, Some(iid), Some(e1), "content Phoenix decision");
         let c2 = insert_chunk(&conn, Some(iid), None, "document chunk Phoenix billing is stable");
         // need created_at for age decay; ensure chunks have timestamps via init_db
-        let h1 = Hit { chunk_id: c1, entity_id: Some(e1), item_id: Some(iid), source_id: Some(sid), section_id: None, path: String::new(), score: 1.0, content: "c1".into(), source_ref: "ref".into(), status: Some("unverified".into()), content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
-        let h2 = Hit { chunk_id: c2, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None, path: String::new(), score: 0.5, content: "c2".into(), source_ref: "ref".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
+        let h1 = Hit {
+            chunk_id: c1,
+            entity_id: Some(e1),
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 1.0,
+            content: "c1".into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
+        let h2 = Hit {
+            chunk_id: c2,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 0.5,
+            content: "c2".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
         let fused = fuse_and_rank(&conn, Some(vec![h1]), Some(vec![h2]), 1.0, 365.0, 3, 5, true, "phoenix billing");
         assert!(!fused.is_empty());
         // RRF should have merged both; diversity cap per item should keep both since distinct chunk_ids
@@ -4031,7 +4275,25 @@ status: Some("unverified".into()), content_truncated: false,
     }
 
     fn summary_hit(chunk_id: i64, sid: i64, item: i64, sec: Option<i64>) -> Hit {
-        Hit { chunk_id, entity_id: None, item_id: Some(item), source_id: Some(sid), section_id: sec, path: String::new(), score: 1.0, content: String::new(), source_ref: String::new(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false }
+        Hit {
+            chunk_id,
+            entity_id: None,
+            item_id: Some(item),
+            source_id: Some(sid),
+            section_id: sec,
+            path: String::new(),
+            score: 1.0,
+            content: String::new(),
+            source_ref: String::new(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        }
     }
 
     #[test]
@@ -4042,16 +4304,12 @@ status: Some("unverified".into()), content_truncated: false,
         let sid = insert_source(&conn, "s-div", "internal");
         let a = insert_item(&conn, sid, "a.md");
         let b = insert_item(&conn, sid, "b.md");
-        let a_secs: Vec<i64> = (0..4)
-            .map(|i| insert_section(&conn, a, None, 1, &format!("a{i}"), &format!("a > a{i}")))
-            .collect();
+        let a_secs: Vec<i64> =
+            (0..4).map(|i| insert_section(&conn, a, None, 1, &format!("a{i}"), &format!("a > a{i}"))).collect();
         let b_sec = insert_section(&conn, b, None, 1, "b0", "b > b0");
         // rank order: all of A's sections outrank B's
-        let mut hits: Vec<Hit> = a_secs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| summary_hit(100 + i as i64, sid, a, Some(*s)))
-            .collect();
+        let mut hits: Vec<Hit> =
+            a_secs.iter().enumerate().map(|(i, s)| summary_hit(100 + i as i64, sid, a, Some(*s))).collect();
         hits.push(summary_hit(200, sid, b, Some(b_sec)));
         let top = extract_top_sections(&conn, &hits);
         assert!(top.contains(&b_sec), "B's section survives A's sweep");
@@ -4065,21 +4323,24 @@ status: Some("unverified".into()), content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s-div2", "internal");
         let a = insert_item(&conn, sid, "a.md");
-        let secs: Vec<i64> = (0..3)
-            .map(|i| insert_section(&conn, a, None, 1, &format!("s{i}"), &format!("a > s{i}")))
-            .collect();
+        let secs: Vec<i64> =
+            (0..3).map(|i| insert_section(&conn, a, None, 1, &format!("s{i}"), &format!("a > s{i}"))).collect();
         // doc hit ranked above the item's own section hit for secs[2]
-        let hits = vec![
-            summary_hit(300, sid, a, None),
-            summary_hit(301, sid, a, Some(secs[2])),
-        ];
+        let hits = vec![summary_hit(300, sid, a, None), summary_hit(301, sid, a, Some(secs[2]))];
         let top = extract_top_sections(&conn, &hits);
         assert!(top.contains(&secs[2]), "ranked section keeps its slot");
         assert!(top.contains(&secs[0]), "doc expansion fills in doc order");
         assert_eq!(top.len(), 2, "per-item cap holds across passes");
     }
 
-    fn insert_section(conn: &rusqlite::Connection, item_id: i64, parent: Option<i64>, level: i64, title: &str, path: &str) -> i64 {
+    fn insert_section(
+        conn: &rusqlite::Connection,
+        item_id: i64,
+        parent: Option<i64>,
+        level: i64,
+        title: &str,
+        path: &str,
+    ) -> i64 {
         conn.execute(
             "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,?2,?3,?4,?5)",
             rusqlite::params![item_id, parent, level, title, path],
@@ -4087,7 +4348,13 @@ status: Some("unverified".into()), content_truncated: false,
         .unwrap();
         conn.last_insert_rowid()
     }
-    fn insert_section_chunk(conn: &rusqlite::Connection, item_id: i64, section_id: i64, path: &str, content: &str) -> i64 {
+    fn insert_section_chunk(
+        conn: &rusqlite::Connection,
+        item_id: i64,
+        section_id: i64,
+        path: &str,
+        content: &str,
+    ) -> i64 {
         conn.execute(
             "INSERT INTO chunks (item_id, section_id, level, path, content, source_ref, created_at) VALUES (?1,?2,1,?3,?4,'ref',datetime('now'))",
             rusqlite::params![item_id, section_id, path, content],
@@ -4174,7 +4441,11 @@ status: Some("unverified".into()), content_truncated: false,
         let _ = ca;
         let out2 = parent_return(&conn, vec![mk_hit(cb, iid, sid, None, "", "item-level chunk B win", 1.0)]);
         assert_eq!(out2.len(), 1);
-        assert!(out2[0].content.contains("item-level chunk A"), "fallback must include neighbor, got: {}", out2[0].content);
+        assert!(
+            out2[0].content.contains("item-level chunk A"),
+            "fallback must include neighbor, got: {}",
+            out2[0].content
+        );
         assert!(out2[0].content.contains("[continued]"), "fallback keeps the continued form");
     }
 
@@ -4282,14 +4553,27 @@ status: Some("unverified".into()), content_truncated: false,
         .unwrap();
         let leaf_auth = conn.last_insert_rowid();
         // tags: billing tag linked to billing summary and leaf
-        conn.execute("INSERT INTO tags (name, description, embedding, count) VALUES (?1,'',NULL,0)", ["billing"]).unwrap();
+        conn.execute("INSERT INTO tags (name, description, embedding, count) VALUES (?1,'',NULL,0)", ["billing"])
+            .unwrap();
         let tag_billing = conn.last_insert_rowid();
         // link tag to billing chunks via chunk_tags
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![sum_billing, tag_billing]).unwrap();
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![leaf_billing, tag_billing]).unwrap();
+        conn.execute(
+            "INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)",
+            rusqlite::params![sum_billing, tag_billing],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)",
+            rusqlite::params![leaf_billing, tag_billing],
+        )
+        .unwrap();
         conn.execute("INSERT INTO tags (name, description, embedding, count) VALUES (?1,'',NULL,0)", ["auth"]).unwrap();
         let tag_auth = conn.last_insert_rowid();
-        conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![leaf_auth, tag_auth]).unwrap();
+        conn.execute(
+            "INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)",
+            rusqlite::params![leaf_auth, tag_auth],
+        )
+        .unwrap();
         // ensure FTS index populated (triggers)
         // toc_search with query "billing" should coarse to billing section and return billing leaf, not auth
         let hits = toc_search(&conn, "billing", None, None, 5, true);
@@ -4346,7 +4630,11 @@ status: Some("unverified".into()), content_truncated: false,
             (pdf, "quarterly planning notes nothing matching", "quasarion refund policy details"),
             (md, "quasarion overview notes", "quasarion overview body text"),
         ] {
-            conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,1,'S','S')", [iid]).unwrap();
+            conn.execute(
+                "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,1,'S','S')",
+                [iid],
+            )
+            .unwrap();
             let sec = conn.last_insert_rowid();
             conn.execute(
                 "INSERT INTO chunks (item_id, section_id, kind, source_ref, content) VALUES (?1,?2,'section_summary','ref',?3)",
@@ -4382,7 +4670,10 @@ status: Some("unverified".into()), content_truncated: false,
         item("unscored.pdf", &shredded_pdf_text(), 0);
         item("n.md", &shredded_pdf_text(), 0);
         assert_eq!(suspect_pdf_items(&conn, None), HashSet::from([marked]));
-        assert!(suspect_pdf_items(&conn, Some(&HashSet::from([sid + 999]))).is_empty(), "source scope must bound the lookup");
+        assert!(
+            suspect_pdf_items(&conn, Some(&HashSet::from([sid + 999]))).is_empty(),
+            "source scope must bound the lookup"
+        );
         assert!(suspect_pdf_items(&conn, Some(&HashSet::new())).is_empty(), "an empty scope admits nothing");
     }
 
@@ -4400,7 +4691,10 @@ status: Some("unverified".into()), content_truncated: false,
         };
         let (n, ids) = runs("quasarion");
         assert_eq!(n, 1, "TOC path: one flat keyword leg per query");
-        assert!(ids.contains(&pdf_leaf) && ids.contains(&md_leaf), "the shared leg still rescues the suspect leaf: {ids:?}");
+        assert!(
+            ids.contains(&pdf_leaf) && ids.contains(&md_leaf),
+            "the shared leg still rescues the suspect leaf: {ids:?}"
+        );
         let (n, _) = runs("refund");
         assert_eq!(n, 1, "flat path: one flat keyword leg per query");
         // The public `toc_search` (eval, tests) runs its own leg only when
@@ -4420,7 +4714,11 @@ status: Some("unverified".into()), content_truncated: false,
         // The fence is real: the md summary admits only its own section, so
         // the flat leg sees the pdf leaf but the summary stage cannot.
         let flat = keyword_search(&conn, "quasarion", None, 8, true);
-        assert!(flat.iter().any(|h| h.chunk_id == pdf_leaf), "flat leg must see the pdf leaf: {:?}", flat.iter().map(|h| h.chunk_id).collect::<Vec<_>>());
+        assert!(
+            flat.iter().any(|h| h.chunk_id == pdf_leaf),
+            "flat leg must see the pdf leaf: {:?}",
+            flat.iter().map(|h| h.chunk_id).collect::<Vec<_>>()
+        );
         let hits = toc_search(&conn, "quasarion", None, None, 8, true);
         let ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
         assert!(ids.contains(&md_leaf), "fenced md leaf kept: {ids:?}");
@@ -4460,11 +4758,13 @@ status: Some("unverified".into()), content_truncated: false,
             ("unstamped vector", None),
         ] {
             let cid = insert_chunk(&conn, Some(iid), None, text);
-            conn.execute("UPDATE chunks SET embedding=?1, embed_fp=?2 WHERE id=?3", rusqlite::params![blob, fp, cid]).unwrap();
+            conn.execute("UPDATE chunks SET embedding=?1, embed_fp=?2 WHERE id=?3", rusqlite::params![blob, fp, cid])
+                .unwrap();
             ids.push(cid);
         }
         let found = |conn: &Connection| {
-            let mut got: Vec<i64> = vector_search_filtered(conn, &v, None, None, 8, false).iter().map(|h| h.chunk_id).collect();
+            let mut got: Vec<i64> =
+                vector_search_filtered(conn, &v, None, None, 8, false).iter().map(|h| h.chunk_id).collect();
             got.sort();
             got
         };
@@ -4579,7 +4879,11 @@ status: Some("unverified".into()), content_truncated: false,
         assert_eq!(out[0].chunk_id, s1);
         assert!(out[0].content.contains("small two"));
         assert_eq!(out[1].chunk_id, tids[0]);
-        assert!(!out[1].content.contains("small two"), "claimed bytes must be skipped, got: {}", out[1].content.chars().take(200).collect::<String>());
+        assert!(
+            !out[1].content.contains("small two"),
+            "claimed bytes must be skipped, got: {}",
+            out[1].content.chars().take(200).collect::<String>()
+        );
         assert!(out[1].content_truncated, "skipped-as-claimed must be flagged");
         let _ = s2;
     }
@@ -4601,7 +4905,8 @@ status: Some("unverified".into()), content_truncated: false,
         insert_section_chunk(&conn, iid, leaf, "Doc > Mid > Leaf", "leaf sibling bytes");
         insert_section_chunk(&conn, iid, other, "Doc > Other", "other branch bytes");
         let _ = mid;
-        let out = parent_return(&conn, vec![mk_hit(l1, iid, sid, Some(leaf), "Doc > Mid > Leaf", "leaf match bytes", 5.0)]);
+        let out =
+            parent_return(&conn, vec![mk_hit(l1, iid, sid, Some(leaf), "Doc > Mid > Leaf", "leaf match bytes", 5.0)]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].section_id, Some(leaf), "tightest fitting scope wins");
         assert_eq!(out[0].path, "Doc > Mid > Leaf");
@@ -4633,7 +4938,10 @@ status: Some("unverified".into()), content_truncated: false,
         let body = &out[0].content;
         assert!(body.contains("leaf descendant bytes"), "descendants included, got:\n{body}");
         assert!(!body.contains("mid summary extract"), "summaries excluded, got:\n{body}");
-        assert!(body.find("mid match bytes").unwrap() < body.find("leaf descendant bytes").unwrap(), "document order, got:\n{body}");
+        assert!(
+            body.find("mid match bytes").unwrap() < body.find("leaf descendant bytes").unwrap(),
+            "document order, got:\n{body}"
+        );
     }
 
     #[test]
@@ -4730,7 +5038,11 @@ status: Some("unverified".into()), content_truncated: false,
         conn.execute("DELETE FROM sections WHERE id = ?1", [sec]).unwrap();
         let out2 = parent_return(&conn, vec![mk_hit(g1, iid, sid, Some(sec), "Gone", "orphan match bytes", 1.0)]);
         assert_eq!(out2.len(), 1);
-        assert!(out2[0].content.contains("orphan neighbor bytes"), "orphan falls back to neighbors, got: {}", out2[0].content);
+        assert!(
+            out2[0].content.contains("orphan neighbor bytes"),
+            "orphan falls back to neighbors, got: {}",
+            out2[0].content
+        );
         assert!(!out2[0].content.contains("[match "), "orphan fallback carries no marks");
         let _ = (g2, ecid);
     }
@@ -4768,7 +5080,25 @@ status: Some("unverified".into()), content_truncated: false,
         conn.execute("UPDATE ingested_items SET external_id='cfg/payment-routes.test.yml' WHERE id=?1", [tst]).unwrap();
         let c_live = insert_chunk(&conn, Some(live), None, "live treasury routes content");
         let c_test = insert_chunk(&conn, Some(tst), None, "test treasury routes content");
-        let mk = |cid: i64, iid: i64| Hit { chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None, path: String::new(), score: 10.0, content: "x".into(), source_ref: "ref".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
+        let mk = |cid: i64, iid: i64| Hit {
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 10.0,
+            content: "x".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
         // Default: the test file sinks below the live file, scores untouched.
         let mut hits = vec![mk(c_test, tst), mk(c_live, live)];
         prefer_live_envs(&conn, &mut hits, "which treasury routes are supported");
@@ -4819,16 +5149,42 @@ status: Some("unverified".into()), content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_fm", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1",
+            [iid],
+        )
+        .unwrap();
         let head = insert_chunk(&conn, Some(iid), None, "file head bytes with nothing relevant");
         let matched = insert_chunk(&conn, Some(iid), None, "ACME_FEE routing table content here");
         let other = insert_item(&conn, sid, "other");
         let c_other = insert_chunk(&conn, Some(other), None, "unrelated notes");
-        let mk_other = || Hit { chunk_id: c_other, entity_id: None, item_id: Some(other), source_id: Some(sid), section_id: None, path: String::new(), score: 15.0, content: "unrelated".into(), source_ref: "ref".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
+        let mk_other = || Hit {
+            chunk_id: c_other,
+            entity_id: None,
+            item_id: Some(other),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 15.0,
+            content: "unrelated".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
         let mut hits = vec![mk_other()];
         filename_boost(&conn, &mut hits, "routing-config.yml ACME_FEE");
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].chunk_id, matched, "named file must surface its matching chunk, not the head (head={} match={})", head, matched);
+        assert_eq!(
+            hits[0].chunk_id, matched,
+            "named file must surface its matching chunk, not the head (head={} match={})",
+            head, matched
+        );
         assert_eq!(hits[0].item_id, Some(iid), "boosted whole-file hit must drill into its item");
     }
 
@@ -4858,7 +5214,11 @@ status: Some("unverified".into()), content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_fbs", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1",
+            [iid],
+        )
+        .unwrap();
         let _head = insert_chunk(&conn, Some(iid), None, "file head bytes with nothing relevant");
         conn.execute(
             "INSERT INTO chunks (item_id, kind, source_ref, content, created_at) VALUES (?1,'doc_summary','ref','ACME_FEE',datetime('now'))",
@@ -4868,7 +5228,25 @@ status: Some("unverified".into()), content_truncated: false,
         let matched = insert_chunk(&conn, Some(iid), None, "ACME_FEE routing table content here with padding words");
         let other = insert_item(&conn, sid, "other");
         let c_other = insert_chunk(&conn, Some(other), None, "unrelated notes");
-        let mut hits = vec![Hit { chunk_id: c_other, entity_id: None, item_id: Some(other), source_id: Some(sid), section_id: None, path: String::new(), score: 15.0, content: "unrelated".into(), source_ref: "ref".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false }];
+        let mut hits = vec![Hit {
+            chunk_id: c_other,
+            entity_id: None,
+            item_id: Some(other),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 15.0,
+            content: "unrelated".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        }];
         filename_boost(&conn, &mut hits, "routing-config.yml ACME_FEE");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].chunk_id, matched, "named file must surface leaf bytes, not its summary");
@@ -4898,10 +5276,32 @@ status: Some("unverified".into()), content_truncated: false,
         };
         let (c_live, e_live) = mk_ent_chunk(live, "live direction supported");
         let (c_test, e_test) = mk_ent_chunk(tst, "test direction supported");
-        let mk = |cid: i64, eid: i64| Hit { chunk_id: cid, entity_id: Some(eid), item_id: None, source_id: Some(sid), section_id: None, path: String::new(), score: 10.0, content: "x".into(), source_ref: "ref".into(), status: Some("unverified".into()), content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
+        let mk = |cid: i64, eid: i64| Hit {
+            chunk_id: cid,
+            entity_id: Some(eid),
+            item_id: None,
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 10.0,
+            content: "x".into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
         let mut hits = vec![mk(c_test, e_test), mk(c_live, e_live)];
         prefer_live_envs(&conn, &mut hits, "which treasury routes are supported");
-        assert_eq!(hits.iter().map(|h| h.chunk_id).collect::<Vec<_>>(), vec![c_live, c_test], "test entity row must sink like a document chunk");
+        assert_eq!(
+            hits.iter().map(|h| h.chunk_id).collect::<Vec<_>>(),
+            vec![c_live, c_test],
+            "test entity row must sink like a document chunk"
+        );
     }
 
     #[test]
@@ -4923,7 +5323,11 @@ status: Some("unverified".into()), content_truncated: false,
         assert!(!keyword_search(&conn, "alpha", None, 1, true).is_empty());
         // project scope: the small source's only match must surface
         let scoped = keyword_search(&conn, "alpha", Some(&HashSet::from([small])), 1, true);
-        assert!(scoped.iter().any(|h| h.chunk_id == target), "scoped hit missing: {:?}", scoped.iter().map(|h| h.chunk_id).collect::<Vec<_>>());
+        assert!(
+            scoped.iter().any(|h| h.chunk_id == target),
+            "scoped hit missing: {:?}",
+            scoped.iter().map(|h| h.chunk_id).collect::<Vec<_>>()
+        );
         // section fence (TOC leaf shape): same guarantee via section_ids
         conn.execute("INSERT INTO sections (item_id) VALUES (?1)", [small_item]).unwrap();
         let sec: i64 = conn.last_insert_rowid();
@@ -4952,17 +5356,43 @@ status: Some("unverified".into()), content_truncated: false,
         let c_fresh = insert_chunk(&conn, Some(fresh), None, "fresh treasury routes beta content");
         conn.execute("UPDATE chunks SET created_at = datetime('now','-365 days') WHERE id=?1", [c_old]).unwrap();
         let mk = |cid: i64, iid: i64, content: &str| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score: 10.0, content: content.into(), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 10.0,
+            content: content.into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
-        let out = fuse_and_rank(&conn, None, Some(vec![mk(c_old, old, "old treasury"), mk(c_fresh, fresh, "fresh treasury")]), 1.0, 365.0, 3, 10, true, "treasury routes");
+        let out = fuse_and_rank(
+            &conn,
+            None,
+            Some(vec![mk(c_old, old, "old treasury"), mk(c_fresh, fresh, "fresh treasury")]),
+            1.0,
+            365.0,
+            3,
+            10,
+            true,
+            "treasury routes",
+        );
         assert_eq!(out.len(), 2);
         let h_old = out.iter().find(|h| h.chunk_id == c_old).unwrap();
         let s_fresh = out.iter().find(|h| h.chunk_id == c_fresh).unwrap().score;
-        assert!((h_old.score - 8.0).abs() < 0.05, "year-old chunk must floor at ~x0.8 at 365d halflife, got {}", h_old.score);
+        assert!(
+            (h_old.score - 8.0).abs() < 0.05,
+            "year-old chunk must floor at ~x0.8 at 365d halflife, got {}",
+            h_old.score
+        );
         assert!((h_old.decay - 0.8).abs() < 0.01, "applied factor recorded, got {}", h_old.decay);
         assert!((s_fresh - 10.0).abs() < 0.05, "fresh chunk must keep full score, got {}", s_fresh);
     }
@@ -4983,17 +5413,32 @@ status: Some("unverified".into()), content_truncated: false,
         let c_fresh = insert_chunk(&conn, Some(fresh), None, "fresh treasury routes beta content");
         conn.execute("UPDATE chunks SET created_at = datetime('now','-365 days') WHERE id=?1", [c_old]).unwrap();
         let mk = |cid: i64, iid: i64, score: f64, content: &str| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: content.into(), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: content.into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
         let run = || {
             fuse_and_rank(
                 &conn,
                 None,
-                Some(vec![mk(c_old, old, 10.0, "old treasury routes alfa"), mk(c_fresh, fresh, 7.0, "fresh treasury routes beta")]),
+                Some(vec![
+                    mk(c_old, old, 10.0, "old treasury routes alfa"),
+                    mk(c_fresh, fresh, 7.0, "fresh treasury routes beta"),
+                ]),
                 1.0,
                 365.0,
                 3,
@@ -5026,16 +5471,34 @@ status: Some("unverified".into()), content_truncated: false,
         let c_live = insert_chunk(&conn, Some(live), None, "live treasury routes acme content here");
         let c_test = insert_chunk(&conn, Some(tst), None, "test treasury routes content here");
         let mk = |cid: i64, iid: i64, score: f64, content: &str| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: content.into(), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: content.into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
         let lists = || {
             (
-                vec![mk(c_test, tst, 9.0, "test treasury routes content here"), mk(c_live, live, 5.0, "live treasury routes acme content here")],
-                vec![mk(c_test, tst, 8.0, "test treasury routes content here"), mk(c_live, live, 4.0, "live treasury routes acme content here")],
+                vec![
+                    mk(c_test, tst, 9.0, "test treasury routes content here"),
+                    mk(c_live, live, 5.0, "live treasury routes acme content here"),
+                ],
+                vec![
+                    mk(c_test, tst, 8.0, "test treasury routes content here"),
+                    mk(c_live, live, 4.0, "live treasury routes acme content here"),
+                ],
             )
         };
         let (v, k) = lists();
@@ -5211,17 +5674,30 @@ status: Some("unverified".into()), content_truncated: false,
         let adr = insert_item(&conn, sid, "adr");
         let lint = insert_item(&conn, sid, "lint");
         let gen = insert_item(&conn, sid, "gen");
-        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-007-pagination.md' WHERE id=?1", [adr]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-007-pagination.md' WHERE id=?1", [adr])
+            .unwrap();
         conn.execute("UPDATE ingested_items SET external_id='config/api-lint.yml' WHERE id=?1", [lint]).unwrap();
         conn.execute("UPDATE ingested_items SET external_id='gen/pagination.generated.ts' WHERE id=?1", [gen]).unwrap();
         let c_adr = insert_chunk(&conn, Some(adr), None, "adr cursor pagination decision record content");
         let c_lint = insert_chunk(&conn, Some(lint), None, "lint cursor pagination rule enforcement content");
         let c_gen = insert_chunk(&conn, Some(gen), None, "generated cursor pagination client stub content");
         let mk = |cid: i64, iid: i64, score: f64, content: &str| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: content.into(), source_ref: "ref".into(),
-status: Some("unverified".into()), content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: content.into(),
+            source_ref: "ref".into(),
+            status: Some("unverified".into()),
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
         let bodies = |cid: i64| match cid {
@@ -5231,7 +5707,13 @@ status: Some("unverified".into()), content_truncated: false,
         };
         let lists = || {
             let one = |scores: [(i64, f64); 3]| {
-                scores.into_iter().map(|(cid, s)| { let (iid, body) = bodies(cid); mk(cid, iid, s, body) }).collect::<Vec<_>>()
+                scores
+                    .into_iter()
+                    .map(|(cid, s)| {
+                        let (iid, body) = bodies(cid);
+                        mk(cid, iid, s, body)
+                    })
+                    .collect::<Vec<_>>()
             };
             (one([(c_lint, 9.0), (c_gen, 8.0), (c_adr, 5.0)]), one([(c_lint, 9.0), (c_gen, 8.0), (c_adr, 5.0)]))
         };
@@ -5242,7 +5724,13 @@ status: Some("unverified".into()), content_truncated: false,
         // Same-score pin from both input orders (ties sort unstably — only
         // the partition makes the ADR win deterministic).
         for order in [vec![c_lint, c_gen, c_adr], vec![c_adr, c_gen, c_lint]] {
-            let single: Vec<Hit> = order.into_iter().map(|cid| { let (iid, body) = bodies(cid); mk(cid, iid, 10.0, body) }).collect();
+            let single: Vec<Hit> = order
+                .into_iter()
+                .map(|cid| {
+                    let (iid, body) = bodies(cid);
+                    mk(cid, iid, 10.0, body)
+                })
+                .collect();
             let tied = fuse_and_rank(&conn, None, Some(single), 1.0, 365.0, 3, 3, true, "cursor pagination enforced");
             assert_eq!(tied.len(), 3);
             assert_eq!(tied[0].chunk_id, c_adr, "generated/lint must never beat a same-score ADR");
@@ -5262,28 +5750,9 @@ status: Some("unverified".into()), content_truncated: false,
             insert_chunk(&conn, Some(item), None, "process the request queue");
         }
         let prose = insert_item(&conn, src, "field-manual.md");
-        insert_chunk(
-            &conn,
-            Some(prose),
-            None,
-            "quasar flux capacitor requirements for the warp drive process",
-        );
-        let hits = orchestrate_fusion(
-            &conn,
-            "quasar flux requirements process",
-            None,
-            None,
-            20,
-            1.0,
-            365.0,
-            3,
-            true,
-        );
-        assert!(
-            hits.iter().any(|h| h.item_id == Some(prose)),
-            "rich prose buried below {} code hits",
-            hits.len()
-        );
+        insert_chunk(&conn, Some(prose), None, "quasar flux capacitor requirements for the warp drive process");
+        let hits = orchestrate_fusion(&conn, "quasar flux requirements process", None, None, 20, 1.0, 365.0, 3, true);
+        assert!(hits.iter().any(|h| h.item_id == Some(prose)), "rich prose buried below {} code hits", hits.len());
         // Mechanism pin: the 4-term prose hit is flagged rich, the 1-term
         // code hits are not.
         let leg = keyword_search(&conn, "quasar flux requirements process", None, 100, true);
@@ -5314,21 +5783,10 @@ status: Some("unverified".into()), content_truncated: false,
             let item = insert_item(&conn, src, &format!("note{i}.md"));
             insert_chunk(&conn, Some(item), None, "notes about the cache");
         }
-        let hits = orchestrate_fusion(
-            &conn,
-            "cache key tenant identifier settle",
-            None,
-            None,
-            20,
-            1.0,
-            365.0,
-            3,
-            true,
-        );
+        let hits = orchestrate_fusion(&conn, "cache key tenant identifier settle", None, None, 20, 1.0, 365.0, 3, true);
         let pos = |iid: i64| hits.iter().position(|h| h.item_id == Some(iid));
         let config_pos = pos(config).expect("exact config must surface");
-        let thin_best =
-            hits.iter().enumerate().filter(|(_, h)| h.item_id != Some(config)).map(|(i, _)| i).min();
+        let thin_best = hits.iter().enumerate().filter(|(_, h)| h.item_id != Some(config)).map(|(i, _)| i).min();
         if let Some(thin) = thin_best {
             assert!(config_pos < thin, "exact config must lead thin prose");
         }
@@ -5347,24 +5805,42 @@ status: Some("unverified".into()), content_truncated: false,
         let live_adr = insert_item(&conn, sid, "live-adr");
         let live_lint = insert_item(&conn, sid, "live-lint");
         let test_adr = insert_item(&conn, sid, "test-adr");
-        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-011-cursor.md' WHERE id=?1", [live_adr]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-011-cursor.md' WHERE id=?1", [live_adr])
+            .unwrap();
         conn.execute("UPDATE ingested_items SET external_id='config/api-lint.yml' WHERE id=?1", [live_lint]).unwrap();
-        conn.execute("UPDATE ingested_items SET external_id='tests/adr-009-legacy.md' WHERE id=?1", [test_adr]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='tests/adr-009-legacy.md' WHERE id=?1", [test_adr])
+            .unwrap();
         let c_live_adr = insert_chunk(&conn, Some(live_adr), None, "live adr cursor content");
         let c_live_lint = insert_chunk(&conn, Some(live_lint), None, "live lint cursor content");
         let c_test_adr = insert_chunk(&conn, Some(test_adr), None, "test adr cursor content");
         let mk = |cid: i64, iid: i64, score: f64| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: "x".into(), source_ref: "ref".into(),
-status: None, content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: "x".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
-        let mut hits = vec![mk(c_test_adr, test_adr, 9.0), mk(c_live_lint, live_lint, 8.0), mk(c_live_adr, live_adr, 7.0)];
+        let mut hits =
+            vec![mk(c_test_adr, test_adr, 9.0), mk(c_live_lint, live_lint, 8.0), mk(c_live_adr, live_adr, 7.0)];
         prefer_authority_tiers(&conn, &mut hits, "cursor pagination enforced");
         let ids: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
         assert_eq!(ids, vec![c_live_adr, c_live_lint, c_test_adr], "live ADR > live lint > test ADR");
-        assert!(hits.iter().all(|h| h.score == 9.0 || h.score == 8.0 || h.score == 7.0), "partition orders, never rescores");
+        assert!(
+            hits.iter().all(|h| h.score == 9.0 || h.score == 8.0 || h.score == 7.0),
+            "partition orders, never rescores"
+        );
     }
 
     #[test]
@@ -5379,15 +5855,28 @@ status: None, content_truncated: false,
         let sid = insert_source(&conn, "s_tierex", "internal");
         let adr = insert_item(&conn, sid, "adr");
         let lint = insert_item(&conn, sid, "lint");
-        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-007-pagination.md' WHERE id=?1", [adr]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='decisions/adr-007-pagination.md' WHERE id=?1", [adr])
+            .unwrap();
         conn.execute("UPDATE ingested_items SET external_id='config/api-lint.yml' WHERE id=?1", [lint]).unwrap();
         let c_adr = insert_chunk(&conn, Some(adr), None, "adr cursor pagination decision record");
         let c_lint = insert_chunk(&conn, Some(lint), None, "lint cursor pagination rule enforcement");
         let mk = |cid: i64, iid: i64, score: f64| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: "x".into(), source_ref: "ref".into(),
-status: None, content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: "x".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
         // Default: the ADR leads despite trailing on score.
@@ -5429,10 +5918,22 @@ status: None, content_truncated: false,
         let c_cfg = insert_chunk(&conn, Some(cfg), None, "config flags content");
         let c_prose = insert_chunk(&conn, Some(prose), None, "prose glossary content");
         let mk = |cid: i64, iid: i64, score: f64| Hit {
-            chunk_id: cid, entity_id: None, item_id: Some(iid), source_id: Some(sid), section_id: None,
-            path: String::new(), score, content: "x".into(), source_ref: "ref".into(),
-status: None, content_truncated: false,
-            provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None,
+            chunk_id: cid,
+            entity_id: None,
+            item_id: Some(iid),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score,
+            content: "x".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
             rich_match: false,
         };
         let mut hits = vec![mk(c_prose, prose, 10.0), mk(c_cfg, cfg, 9.5), mk(c_code, code, 9.0)];
@@ -5446,11 +5947,33 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_fn", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1",
+            [iid],
+        )
+        .unwrap();
         let cid = insert_chunk(&conn, Some(iid), None, "ACME_FEE routing table content here");
         let other = insert_item(&conn, sid, "other");
         let c_other = insert_chunk(&conn, Some(other), None, "unrelated notes");
-        let mk_other = || Hit { chunk_id: c_other, entity_id: None, item_id: Some(other), source_id: Some(sid), section_id: None, path: String::new(), score: 15.0, content: "unrelated".into(), source_ref: "ref".into(), status: None, content_truncated: false, provenance: Vec::new(), decay: 1.0, boosted: false, keyword_matched: false, cosine: None, rich_match: false };
+        let mk_other = || Hit {
+            chunk_id: c_other,
+            entity_id: None,
+            item_id: Some(other),
+            source_id: Some(sid),
+            section_id: None,
+            path: String::new(),
+            score: 15.0,
+            content: "unrelated".into(),
+            source_ref: "ref".into(),
+            status: None,
+            content_truncated: false,
+            provenance: Vec::new(),
+            decay: 1.0,
+            boosted: false,
+            keyword_matched: false,
+            cosine: None,
+            rich_match: false,
+        };
         let mut hits = vec![mk_other()];
         filename_boost(&conn, &mut hits, "what is in routing-config.yml?");
         assert_eq!(hits.len(), 2);
@@ -5486,7 +6009,11 @@ status: None, content_truncated: false,
         let dist = conn.last_insert_rowid();
         let kw = keyword_search_filtered(&conn, "tungsten ledger alpha", None, None, 8, true);
         let ids: Vec<i64> = kw.iter().map(|h| h.chunk_id).collect();
-        assert_eq!(ids, vec![doc], "leaf pool must hold only the document chunk, got {ids:?} (entity={ent} distilled={dist})");
+        assert_eq!(
+            ids,
+            vec![doc],
+            "leaf pool must hold only the document chunk, got {ids:?} (entity={ent} distilled={dist})"
+        );
     }
 
     #[test]
@@ -5509,7 +6036,11 @@ status: None, content_truncated: false,
         let ent = conn.last_insert_rowid();
         let kw = keyword_search_filtered(&conn, "tungsten ledger beta", None, Some(&HashSet::from([sec])), 8, true);
         let ids: Vec<i64> = kw.iter().map(|h| h.chunk_id).collect();
-        assert_eq!(ids, vec![inside], "fenced leaf must hold only the in-section document chunk, got {ids:?} (entity={ent})");
+        assert_eq!(
+            ids,
+            vec![inside],
+            "fenced leaf must hold only the in-section document chunk, got {ids:?} (entity={ent})"
+        );
     }
 
     #[test]
@@ -5570,7 +6101,8 @@ status: None, content_truncated: false,
         .unwrap();
         let c_ent = conn.last_insert_rowid();
         // Sanity: the entity row matches every query term (pre-fix winner).
-        let ent_content: String = conn.query_row("SELECT content FROM chunks WHERE id=?1", [c_ent], |r| r.get(0)).unwrap();
+        let ent_content: String =
+            conn.query_row("SELECT content FROM chunks WHERE id=?1", [c_ent], |r| r.get(0)).unwrap();
         assert!(["treasury", "routes", "acme"].iter().all(|t| ent_content.contains(t)));
         let kw = keyword_search_filtered(&conn, "treasury routes acme", None, None, 8, true);
         let ids: Vec<i64> = kw.iter().map(|h| h.chunk_id).collect();
@@ -5589,7 +6121,11 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_ver", "internal");
         let iid = insert_item(&conn, sid, "rel");
-        conn.execute("UPDATE ingested_items SET external_id='docs/release-v1.2.md', title='release-v1.2.md' WHERE id=?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='docs/release-v1.2.md', title='release-v1.2.md' WHERE id=?1",
+            [iid],
+        )
+        .unwrap();
         insert_chunk(&conn, Some(iid), None, "ship the release candidate notes");
         let other = insert_item(&conn, sid, "other");
         let c_other = insert_chunk(&conn, Some(other), None, "unrelated notes");
@@ -5610,10 +6146,12 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_ex", "internal");
         let mine = insert_item(&conn, sid, "mine");
-        conn.execute("UPDATE ingested_items SET external_id='myservice.go', title='myservice.go' WHERE id=?1", [mine]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='myservice.go', title='myservice.go' WHERE id=?1", [mine])
+            .unwrap();
         insert_chunk(&conn, Some(mine), None, "myservice legacy work routines");
         let svc = insert_item(&conn, sid, "svc");
-        conn.execute("UPDATE ingested_items SET external_id='src/service.go', title='service.go' WHERE id=?1", [svc]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='src/service.go', title='service.go' WHERE id=?1", [svc])
+            .unwrap();
         let c_svc = insert_chunk(&conn, Some(svc), None, "service bootstrap work routines");
         assert!(mine < svc, "regression shape needs the substring match at the lower id");
         let other = insert_item(&conn, sid, "other");
@@ -5652,7 +6190,11 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_top", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='cfg/routing-config.yml', title='routing-config.yml' WHERE id=?1",
+            [iid],
+        )
+        .unwrap();
         let cid = insert_chunk(&conn, Some(iid), None, "ACME_FEE routing table content here");
         let other = insert_item(&conn, sid, "other");
         let c_other = insert_chunk(&conn, Some(other), None, "unrelated notes");
@@ -5686,7 +6228,12 @@ status: None, content_truncated: false,
         let out = fuse_and_rank(
             &conn,
             None,
-            Some(vec![mk(1, 9.0, Some("stale")), mk(2, 8.0, Some("disputed")), mk(3, 7.0, None), mk(4, 6.0, Some("unverified"))]),
+            Some(vec![
+                mk(1, 9.0, Some("stale")),
+                mk(2, 8.0, Some("disputed")),
+                mk(3, 7.0, None),
+                mk(4, 6.0, Some("unverified")),
+            ]),
             1.0,
             365.0,
             3,
@@ -5694,12 +6241,21 @@ status: None, content_truncated: false,
             true,
             "plain query",
         );
-        assert_eq!(out.iter().map(|h| h.chunk_id).collect::<Vec<_>>(), vec![3, 4], "excluded hits must not eat the cut");
+        assert_eq!(
+            out.iter().map(|h| h.chunk_id).collect::<Vec<_>>(),
+            vec![3, 4],
+            "excluded hits must not eat the cut"
+        );
         // The flag still flows: disputed survives when exclusion is off.
         let out2 = fuse_and_rank(
             &conn,
             None,
-            Some(vec![mk(1, 9.0, Some("stale")), mk(2, 8.0, Some("disputed")), mk(3, 7.0, None), mk(4, 6.0, Some("unverified"))]),
+            Some(vec![
+                mk(1, 9.0, Some("stale")),
+                mk(2, 8.0, Some("disputed")),
+                mk(3, 7.0, None),
+                mk(4, 6.0, Some("unverified")),
+            ]),
             1.0,
             365.0,
             3,
@@ -5717,7 +6273,8 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_bd", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='docs/config.yml', title='config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='docs/config.yml', title='config.yml' WHERE id=?1", [iid])
+            .unwrap();
         let eid = insert_entity(&conn, iid, "config treasury decision", "disputed", "");
         insert_chunk(&conn, Some(iid), Some(eid), "config treasury content here");
         let other = insert_item(&conn, sid, "other");
@@ -5743,7 +6300,8 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_bs", "internal");
         let iid = insert_item(&conn, sid, "legacy");
-        conn.execute("UPDATE ingested_items SET external_id='docs/legacy.yml', title='legacy.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='docs/legacy.yml', title='legacy.yml' WHERE id=?1", [iid])
+            .unwrap();
         let eid = insert_entity(&conn, iid, "legacy treasury decision", "stale", "");
         insert_chunk(&conn, Some(iid), Some(eid), "legacy treasury content here");
         let other = insert_item(&conn, sid, "other");
@@ -5764,7 +6322,11 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let pub_sid = insert_source(&conn, "s_pub", "public");
         let pub_iid = insert_item(&conn, pub_sid, "faq");
-        conn.execute("UPDATE ingested_items SET external_id='docs/public-faq.md', title='public-faq.md' WHERE id=?1", [pub_iid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET external_id='docs/public-faq.md', title='public-faq.md' WHERE id=?1",
+            [pub_iid],
+        )
+        .unwrap();
         let pub_seed = insert_chunk(&conn, Some(pub_iid), None, "public launch faq details here");
         let pub_match = insert_chunk(&conn, Some(pub_iid), None, "refund policy details for customers");
         let int_sid = insert_source(&conn, "s_int", "internal");
@@ -5813,13 +6375,33 @@ status: None, content_truncated: false,
         insert_chunk(&conn, Some(int_iid), None, "secret launch timeline details here");
         let scope_pub: HashSet<i64> = [pub_sid].into_iter().collect();
         let scope_int: HashSet<i64> = [int_sid].into_iter().collect();
-        let out = orchestrate_fusion(&conn, "what is in internal-launch-plan.md", None, Some(&scope_pub), 5, 1.0, 365.0, 3, true);
+        let out = orchestrate_fusion(
+            &conn,
+            "what is in internal-launch-plan.md",
+            None,
+            Some(&scope_pub),
+            5,
+            1.0,
+            365.0,
+            3,
+            true,
+        );
         assert!(
             out.iter().all(|h| h.source_id.is_some_and(|sid| scope_pub.contains(&sid))),
             "public-only scope must yield zero out-of-scope hits"
         );
         assert!(out.is_empty(), "nothing in scope matches, so the answer is empty — not a leak");
-        let proj = orchestrate_fusion(&conn, "what is in internal-launch-plan.md", None, Some(&scope_int), 5, 1.0, 365.0, 3, true);
+        let proj = orchestrate_fusion(
+            &conn,
+            "what is in internal-launch-plan.md",
+            None,
+            Some(&scope_int),
+            5,
+            1.0,
+            365.0,
+            3,
+            true,
+        );
         assert_eq!(proj.len(), 1, "in-scope project search must surface the named file");
         assert_eq!(proj[0].item_id, Some(int_iid));
         assert!(proj[0].boosted, "the surfaced hit arrives via the filename boost");
@@ -5846,7 +6428,10 @@ status: None, content_truncated: false,
         assert!(ids(&unscoped).contains(&orphan), "unscoped keeps today's behaviour: {:?}", ids(&unscoped));
         let fused = orchestrate_fusion(&conn, "zephyrine", None, Some(&scope), 5, 1.0, 365.0, 3, true);
         assert_eq!(ids(&fused), [scoped].into_iter().collect(), "scoped fusion drops the source-less hit");
-        assert!(orchestrate_fusion(&conn, "zephyrine", None, Some(&empty), 5, 1.0, 365.0, 3, true).is_empty(), "an empty scope admits nothing");
+        assert!(
+            orchestrate_fusion(&conn, "zephyrine", None, Some(&empty), 5, 1.0, 365.0, 3, true).is_empty(),
+            "an empty scope admits nothing"
+        );
         assert!(ids(&exact_search(&conn, "zephyrine", None, 10, true)).contains(&orphan));
         assert_eq!(ids(&exact_search(&conn, "zephyrine", Some(&scope), 10, true)), [scoped].into_iter().collect());
         assert!(exact_search(&conn, "zephyrine", Some(&empty), 10, true).is_empty());
@@ -5864,7 +6449,8 @@ status: None, content_truncated: false,
         let (_dir, conn) = harness_db();
         let sid = insert_source(&conn, "s_bw", "internal");
         let iid = insert_item(&conn, sid, "cfg");
-        conn.execute("UPDATE ingested_items SET external_id='docs/config.yml', title='config.yml' WHERE id=?1", [iid]).unwrap();
+        conn.execute("UPDATE ingested_items SET external_id='docs/config.yml', title='config.yml' WHERE id=?1", [iid])
+            .unwrap();
         let eid = insert_entity(&conn, iid, "config treasury decision", "disputed", "");
         insert_chunk(&conn, Some(iid), Some(eid), "config treasury content here");
         let other = insert_item(&conn, sid, "other");
@@ -5880,7 +6466,6 @@ status: None, content_truncated: false,
         assert_eq!(hits.len(), 2, "opt-out restores the legacy include-disputed boost");
         std::env::remove_var("ANCHOR_QA_EXCLUDE_DISPUTED");
     }
-
 
     // --- R43.9: the pre-slim scan, kept verbatim as the equivalence reference ---
 
@@ -5982,7 +6567,20 @@ status: None, content_truncated: false,
                     _ => continue,
                 }
             }
-            if let Some(h) = make_hit(cid, eid, iid, content, source_ref, status, sid, sec, path, None, section_ids, qa_exclude_disputed) {
+            if let Some(h) = make_hit(
+                cid,
+                eid,
+                iid,
+                content,
+                source_ref,
+                status,
+                sid,
+                sec,
+                path,
+                None,
+                section_ids,
+                qa_exclude_disputed,
+            ) {
                 out.push(h);
             }
         }
@@ -6014,7 +6612,8 @@ status: None, content_truncated: false,
         let (dir, conn) = harness_db();
         let s1 = insert_source(&conn, "perf-a", "internal");
         let s2 = insert_source(&conn, "perf-b", "internal");
-        let items: Vec<i64> = (0..50).map(|i| insert_item(&conn, if i % 2 == 0 { s1 } else { s2 }, &format!("perf{i}"))).collect();
+        let items: Vec<i64> =
+            (0..50).map(|i| insert_item(&conn, if i % 2 == 0 { s1 } else { s2 }, &format!("perf{i}"))).collect();
         let body = "lorem ipsum dolor sit amet routing config ".repeat(14);
         conn.execute_batch("BEGIN").unwrap();
         {
@@ -6105,7 +6704,11 @@ status: None, content_truncated: false,
         let items: Vec<i64> = (0..9).map(|i| insert_item(&conn, sources[i % 3], &format!("mix{i}"))).collect();
         let mut sections = Vec::new();
         for (n, iid) in items.iter().enumerate() {
-            conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,1,?2,?2)", rusqlite::params![iid, format!("S{n}")]).unwrap();
+            conn.execute(
+                "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,1,?2,?2)",
+                rusqlite::params![iid, format!("S{n}")],
+            )
+            .unwrap();
             sections.push(conn.last_insert_rowid());
         }
         let statuses = ["active", "stale", "disputed", "superseded"];
@@ -6115,9 +6718,21 @@ status: None, content_truncated: false,
             if i % 4 != 0 {
                 v.iter_mut().zip(q).for_each(|(x, qv)| *x = *x * 0.8 + qv);
             }
-            let blob = if i % 53 == 0 { crate::embedder::pack_normalized(&v[..384]) } else { crate::embedder::pack_normalized(&v) };
-            let kind = match i % 17 { 0 => "section_summary", 5 => "caption", _ => "document" };
-            let fp: Option<&str> = match i % 11 { 0 => Some("ollama:mxbai-embed-large:768"), 1 => None, _ => Some("builtin:nomic-embed-text-v1.5:768") };
+            let blob = if i % 53 == 0 {
+                crate::embedder::pack_normalized(&v[..384])
+            } else {
+                crate::embedder::pack_normalized(&v)
+            };
+            let kind = match i % 17 {
+                0 => "section_summary",
+                5 => "caption",
+                _ => "document",
+            };
+            let fp: Option<&str> = match i % 11 {
+                0 => Some("ollama:mxbai-embed-large:768"),
+                1 => None,
+                _ => Some("builtin:nomic-embed-text-v1.5:768"),
+            };
             let (item, entity) = if i % 7 == 0 {
                 (None, Some(insert_entity(&conn, iid, &format!("e{i}"), statuses[i % 4], "")))
             } else {
@@ -6150,7 +6765,11 @@ status: None, content_truncated: false,
                         for excl in [true, false] {
                             let slim = vector_search_scan_filtered(conn, &q, src, sec, top_k, excl);
                             let legacy = legacy_vector_scan(conn, &q, src, sec, top_k, excl);
-                            assert_hits_match(&slim, &legacy, &format!("{label} src={src:?} sec={sec:?} k={top_k} excl={excl}"));
+                            assert_hits_match(
+                                &slim,
+                                &legacy,
+                                &format!("{label} src={src:?} sec={sec:?} k={top_k} excl={excl}"),
+                            );
                         }
                     }
                 }
@@ -6270,16 +6889,9 @@ status: None, content_truncated: false,
         let sid = insert_source(&conn, "s_age", "internal");
         let iid_old = insert_item(&conn, sid, "old-doc");
         let iid_new = insert_item(&conn, sid, "new-doc");
-        conn.execute(
-            "UPDATE ingested_items SET doc_updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
-            [iid_old],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE ingested_items SET doc_updated_at = datetime('now') WHERE id = ?1",
-            [iid_new],
-        )
-        .unwrap();
+        conn.execute("UPDATE ingested_items SET doc_updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1", [iid_old])
+            .unwrap();
+        conn.execute("UPDATE ingested_items SET doc_updated_at = datetime('now') WHERE id = ?1", [iid_new]).unwrap();
         // Both chunks have fresh chunks.created_at = datetime('now')
         let c_old = insert_chunk(&conn, Some(iid_old), None, "old document body");
         let c_new = insert_chunk(&conn, Some(iid_new), None, "new document body");
@@ -6287,7 +6899,11 @@ status: None, content_truncated: false,
         hits[0].score = 1.0;
         hits[1].score = 1.0;
         apply_age_decay(&conn, &mut hits, 365.0);
-        assert!(hits[0].decay < 0.2, "old doc_updated_at must decay even with fresh chunk.created_at, got {}", hits[0].decay);
+        assert!(
+            hits[0].decay < 0.2,
+            "old doc_updated_at must decay even with fresh chunk.created_at, got {}",
+            hits[0].decay
+        );
         assert!(hits[1].decay > 0.99, "fresh doc_updated_at must stay near 1.0, got {}", hits[1].decay);
         std::env::remove_var("ANCHOR_DECAY_FLOOR");
     }
@@ -6351,10 +6967,7 @@ status: None, content_truncated: false,
                 "Overnight settlement variance ledger reconciliation overnight settlement variance ledger reconciliation.",
             );
         }
-        let filter = SqlSearchFilter {
-            path_prefix: Some("org/payments/ledger/".to_string()),
-            ..Default::default()
-        };
+        let filter = SqlSearchFilter { path_prefix: Some("org/payments/ledger/".to_string()), ..Default::default() };
         let hits = orchestrate_fusion_filtered(
             &conn,
             "overnight settlement variance ledger reconciliation",
@@ -6393,7 +7006,9 @@ status: None, content_truncated: false,
         // Prose content emits empty ident_tokens (zero overhead).
         assert_eq!(ident_tokens_for_content("The billing provider migration was approved in Q3."), "");
         assert_eq!(
-            ident_tokens_for_content("pub fn billingProviderMigration(auth_token_hours: u64) { billingProviderMigration(); }"),
+            ident_tokens_for_content(
+                "pub fn billingProviderMigration(auth_token_hours: u64) { billingProviderMigration(); }"
+            ),
             "billing provider migration auth token hours"
         );
     }
@@ -6424,10 +7039,8 @@ status: None, content_truncated: false,
             rust_iid,
             "const DEFAULT_AUTH_TOKEN_HOURS: u64 = 24; fn load_auth_token_hours() -> u64 { DEFAULT_AUTH_TOKEN_HOURS }",
         );
-        let prose_cid = insert_with_ident(
-            prose_iid,
-            "The billing provider migration rolls out over two weeks with zero downtime.",
-        );
+        let prose_cid =
+            insert_with_ident(prose_iid, "The billing provider migration rolls out over two weeks with zero downtime.");
 
         // Prose query ("billing provider") finds camelCase identifier AND marks keyword_matched.
         let hits = keyword_search(&conn, "billing provider", None, 5, true);

@@ -184,7 +184,9 @@ const NODE_SIZES_SELECT: &str = "SELECT s.id, s.item_id, s.parent_id, s.level, s
 /// Whole item's sections with sizes, ordered for tree rendering (`level`,
 /// then insertion order — same as the list handler).
 fn item_sections(conn: &rusqlite::Connection, item_id: i64) -> Vec<SectionNode> {
-    let mut stmt = match conn.prepare(&format!("{NODE_SIZES_SELECT} WHERE s.item_id = ?1 GROUP BY s.id ORDER BY s.level ASC, s.id ASC")) {
+    let mut stmt = match conn
+        .prepare(&format!("{NODE_SIZES_SELECT} WHERE s.item_id = ?1 GROUP BY s.id ORDER BY s.level ASC, s.id ASC"))
+    {
         Ok(s) => s,
         Err(_) => return vec![],
     };
@@ -208,7 +210,12 @@ pub struct OutlineQuery {
 /// no byte gate — but an effective-Sensitive item reads as not found, like
 /// any out-of-scope item). Returns the item's effective inputs for the
 /// byte gate when the caller goes on to read text.
-fn scope_item(conn: &rusqlite::Connection, item_id: i64, public_only: bool, not_found: &'static str) -> Result<(String, bool), ReadRefusal> {
+fn scope_item(
+    conn: &rusqlite::Connection,
+    item_id: i64,
+    public_only: bool,
+    not_found: &'static str,
+) -> Result<(String, bool), ReadRefusal> {
     let (label, marked) = crate::read_gate::item_sensitivity(conn, item_id).ok_or(ReadRefusal::NotFound(not_found))?;
     crate::read_gate::check_public(&label, marked, public_only, not_found)?;
     Ok((label, marked))
@@ -228,11 +235,8 @@ pub async fn outline_handler(
             return Err((StatusCode::NOT_FOUND, Json(json!({"detail": d}))));
         }
         let nodes = item_sections(&conn, item_id);
-        let sections: Vec<Value> = nodes
-            .iter()
-            .filter(|n| depth.map(|d| n.level <= d).unwrap_or(true))
-            .map(node_json)
-            .collect();
+        let sections: Vec<Value> =
+            nodes.iter().filter(|n| depth.map(|d| n.level <= d).unwrap_or(true)).map(node_json).collect();
         let count = sections.len();
         Ok(json!({"item_id": item_id, "section_count": count, "sections": sections}))
     })
@@ -270,7 +274,9 @@ const NODE_SUBTREE_LEAVES: &str = "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION AL
 
 fn subtree_texts(conn: &rusqlite::Connection, section_id: i64) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare(NODE_SUBTREE_LEAVES) else { return vec![] };
-    stmt.query_map([section_id], |r| r.get::<_, String>(0)).map(|m| m.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    stmt.query_map([section_id], |r| r.get::<_, String>(0))
+        .map(|m| m.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
 }
 
 /// R36.15: the section's ordered leaf text, joined like a parent-return
@@ -309,7 +315,13 @@ fn parse_node_include(include: Option<&str>) -> (bool, bool, bool) {
     (parent, children, siblings)
 }
 
-fn node_links(node: &SectionNode, all: &[SectionNode], want_parent: bool, want_children: bool, want_siblings: bool) -> Value {
+fn node_links(
+    node: &SectionNode,
+    all: &[SectionNode],
+    want_parent: bool,
+    want_children: bool,
+    want_siblings: bool,
+) -> Value {
     let mut out = json!({"node": node_json(node)});
     if want_parent {
         let p = node.parent_id.and_then(|pid| all.iter().find(|s| s.id == pid));
@@ -320,7 +332,8 @@ fn node_links(node: &SectionNode, all: &[SectionNode], want_parent: bool, want_c
         out["children"] = Value::Array(kids);
     }
     if want_siblings {
-        let sibs: Vec<Value> = all.iter().filter(|s| s.id != node.id && s.parent_id == node.parent_id).map(node_json).collect();
+        let sibs: Vec<Value> =
+            all.iter().filter(|s| s.id != node.id && s.parent_id == node.parent_id).map(node_json).collect();
         out["siblings"] = Value::Array(sibs);
     }
     out
@@ -347,7 +360,12 @@ pub async fn node_handler(
 }
 
 /// One node read: scope first (404), then links, then the byte-gated text.
-fn read_node(conn: &rusqlite::Connection, node_id: i64, q: &NodeQuery, gate: &crate::read_gate::Gate) -> Result<Value, ReadRefusal> {
+fn read_node(
+    conn: &rusqlite::Connection,
+    node_id: i64,
+    q: &NodeQuery,
+    gate: &crate::read_gate::Gate,
+) -> Result<Value, ReadRefusal> {
     const NOT_FOUND: &str = "Node not found";
     let node = one_section(conn, node_id).ok_or(ReadRefusal::NotFound(NOT_FOUND))?;
     let (label, marked) = scope_item(conn, node.item_id, q.public_only.unwrap_or(false), NOT_FOUND)?;
@@ -436,9 +454,17 @@ mod tests {
         )
         .unwrap();
         let iid = conn.last_insert_rowid();
-        conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,0,'Intro','Intro')", [iid]).unwrap();
+        conn.execute(
+            "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,0,'Intro','Intro')",
+            [iid],
+        )
+        .unwrap();
         let intro = conn.last_insert_rowid();
-        conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,0,'API','API')", [iid]).unwrap();
+        conn.execute(
+            "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,NULL,0,'API','API')",
+            [iid],
+        )
+        .unwrap();
         let api = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (?1,?2,1,'get_user','API › get_user')",
@@ -446,9 +472,21 @@ mod tests {
         )
         .unwrap();
         let sym = conn.last_insert_rowid();
-        conn.execute("INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','hello world')", rusqlite::params![iid, intro]).unwrap();
-        conn.execute("INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','aaa')", rusqlite::params![iid, sym]).unwrap();
-        conn.execute("INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','bbbbb')", rusqlite::params![iid, sym]).unwrap();
+        conn.execute(
+            "INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','hello world')",
+            rusqlite::params![iid, intro],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','aaa')",
+            rusqlite::params![iid, sym],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks (item_id, section_id, source_ref, content) VALUES (?1,?2,'api.md','bbbbb')",
+            rusqlite::params![iid, sym],
+        )
+        .unwrap();
         (dir, conn, iid, intro, api, sym)
     }
 
@@ -490,11 +528,21 @@ mod tests {
         assert_eq!(parse_node_include(Some("")), (false, false, false));
         assert_eq!(parse_node_include(Some("parent,children,siblings")), (true, true, true));
         assert_eq!(parse_node_include(Some("children")), (false, true, false));
-        assert_eq!(parse_node_include(Some(" Parent , BOGUS ")), (true, false, false), "case/space tolerant, unknown ignored");
+        assert_eq!(
+            parse_node_include(Some(" Parent , BOGUS ")),
+            (true, false, false),
+            "case/space tolerant, unknown ignored"
+        );
     }
 
     fn ids(v: &Value, key: &str) -> Vec<i64> {
-        v.get(key).and_then(|a| a.as_array()).cloned().unwrap_or_default().iter().filter_map(|n| n.get("id").and_then(|i| i.as_i64())).collect()
+        v.get(key)
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|n| n.get("id").and_then(|i| i.as_i64()))
+            .collect()
     }
 
     #[tokio::test]
@@ -502,14 +550,19 @@ mod tests {
         let (dir, conn, iid, intro, _api, _sym) = seed_tree();
         drop(conn);
         let state = app_state(&dir);
-        let Json(v) = outline_handler(State(state.clone()), Path(iid), Query(OutlineQuery { depth: None, public_only: None })).await.expect("outline must succeed");
+        let Json(v) =
+            outline_handler(State(state.clone()), Path(iid), Query(OutlineQuery { depth: None, public_only: None }))
+                .await
+                .expect("outline must succeed");
         assert_eq!(v.get("item_id").and_then(|i| i.as_i64()), Some(iid));
         assert_eq!(v.get("section_count").and_then(|c| c.as_i64()), Some(3));
         let sections = v.get("sections").and_then(|s| s.as_array()).cloned().unwrap_or_default();
         assert_eq!(sections.len(), 3);
         assert_eq!(sections[0].get("id").and_then(|i| i.as_i64()), Some(intro));
         assert_eq!(sections[0].get("chunk_count").and_then(|c| c.as_i64()), Some(1));
-        match outline_handler(State(state), Path(iid + 99), Query(OutlineQuery { depth: None, public_only: None })).await {
+        match outline_handler(State(state), Path(iid + 99), Query(OutlineQuery { depth: None, public_only: None }))
+            .await
+        {
             Err((s, _)) => assert_eq!(s, StatusCode::NOT_FOUND),
             Ok(_) => panic!("outline on missing item must 404"),
         }
@@ -522,7 +575,10 @@ mod tests {
         let (dir, conn, iid, intro, api, _sym) = seed_tree();
         drop(conn);
         let state = app_state(&dir);
-        let Json(v) = outline_handler(State(state.clone()), Path(iid), Query(OutlineQuery { depth: Some(0), public_only: None })).await.expect("outline must succeed");
+        let Json(v) =
+            outline_handler(State(state.clone()), Path(iid), Query(OutlineQuery { depth: Some(0), public_only: None }))
+                .await
+                .expect("outline must succeed");
         assert_eq!(v.get("section_count").and_then(|c| c.as_i64()), Some(2));
         assert_eq!(ids(&v, "sections"), vec![intro, api]);
     }
@@ -533,22 +589,40 @@ mod tests {
         drop(conn);
         let state = app_state(&dir);
         // Bare lookup carries the node only (JSON:API-style include).
-        let Json(v) = node_handler(State(state.clone()), Path(sym), Query(NodeQuery::default()), HeaderMap::default()).await.expect("node must succeed");
+        let Json(v) = node_handler(State(state.clone()), Path(sym), Query(NodeQuery::default()), HeaderMap::default())
+            .await
+            .expect("node must succeed");
         assert_eq!(v.get("node").and_then(|n| n.get("id")).and_then(|i| i.as_i64()), Some(sym));
         assert!(v.get("parent").is_none() && v.get("children").is_none() && v.get("siblings").is_none());
         // Full include on the leaf: parent up, no children, no siblings.
         let full = NodeQuery { include: Some("parent,children,siblings".to_string()), ..Default::default() };
-        let Json(v) = node_handler(State(state.clone()), Path(sym), Query(full), HeaderMap::default()).await.expect("node must succeed");
+        let Json(v) = node_handler(State(state.clone()), Path(sym), Query(full), HeaderMap::default())
+            .await
+            .expect("node must succeed");
         assert_eq!(v.get("parent").and_then(|n| n.get("id")).and_then(|i| i.as_i64()), Some(api));
         assert_eq!(ids(&v, "children"), Vec::<i64>::new());
         assert_eq!(ids(&v, "siblings"), Vec::<i64>::new());
         // Mid-tree: explicit null parent for roots, children + siblings lateral.
-        let Json(v) = node_handler(State(state.clone()), Path(api), Query(NodeQuery { include: Some("parent,children,siblings".to_string()), ..Default::default() }), HeaderMap::default()).await.expect("node must succeed");
+        let Json(v) = node_handler(
+            State(state.clone()),
+            Path(api),
+            Query(NodeQuery { include: Some("parent,children,siblings".to_string()), ..Default::default() }),
+            HeaderMap::default(),
+        )
+        .await
+        .expect("node must succeed");
         assert!(v.get("parent").is_some_and(|p| p.is_null()), "root parent is explicit null");
         assert_eq!(ids(&v, "children"), vec![sym]);
         assert_eq!(ids(&v, "siblings"), vec![intro]);
         // Partial include embeds only what was asked.
-        let Json(v) = node_handler(State(state.clone()), Path(intro), Query(NodeQuery { include: Some("siblings".to_string()), ..Default::default() }), HeaderMap::default()).await.expect("node must succeed");
+        let Json(v) = node_handler(
+            State(state.clone()),
+            Path(intro),
+            Query(NodeQuery { include: Some("siblings".to_string()), ..Default::default() }),
+            HeaderMap::default(),
+        )
+        .await
+        .expect("node must succeed");
         assert!(v.get("parent").is_none() && v.get("children").is_none());
         assert_eq!(ids(&v, "siblings"), vec![api]);
         match node_handler(State(state), Path(sym + 99), Query(NodeQuery::default()), HeaderMap::default()).await {
@@ -562,9 +636,15 @@ mod tests {
         let (_dir, conn, _iid, intro, api, sym) = seed_tree();
         let v = node_text_fields(&conn, api, 1000);
         assert_eq!(v["text"], "aaa\n\nbbbbb", "childless parent reads its descendants' leaves");
-        assert_eq!((v["text_truncated"].as_bool(), v["text_chars"].as_u64(), v["text_chunk_count"].as_u64()), (Some(false), Some(10), Some(2)));
+        assert_eq!(
+            (v["text_truncated"].as_bool(), v["text_chars"].as_u64(), v["text_chunk_count"].as_u64()),
+            (Some(false), Some(10), Some(2))
+        );
         let v = node_text_fields(&conn, sym, 4);
-        assert_eq!((v["text"].as_str(), v["text_truncated"].as_bool(), v["text_chars"].as_u64()), (Some("aaa\n"), Some(true), Some(10)));
+        assert_eq!(
+            (v["text"].as_str(), v["text_truncated"].as_bool(), v["text_chars"].as_u64()),
+            (Some("aaa\n"), Some(true), Some(10))
+        );
         assert_eq!(node_text_fields(&conn, intro, 1000)["text"], "hello world");
         assert!(wants_text(Some("parent, TEXT")) && !wants_text(Some("parent,texts")) && !wants_text(None));
     }
@@ -576,13 +656,23 @@ mod tests {
         let agent = Gate { ui_caller: false, agents_allowed: false };
         let trusted = Gate { ui_caller: false, agents_allowed: true };
         let ui = Gate { ui_caller: true, agents_allowed: false };
-        let q = |include: &str, public_only: Option<bool>| NodeQuery { include: Some(include.to_string()), max_chars: None, public_only };
+        let q = |include: &str, public_only: Option<bool>| NodeQuery {
+            include: Some(include.to_string()),
+            max_chars: None,
+            public_only,
+        };
         let v = read_node(&conn, api, &q("text,children", None), &agent).ok().expect("internal source reads");
         assert_eq!(v["text"], "aaa\n\nbbbbb");
         assert_eq!(ids(&v, "children").len(), 1, "links and text combine");
-        assert!(matches!(read_node(&conn, api, &q("text", Some(true)), &agent), Err(ReadRefusal::NotFound(_))), "internal is not public");
+        assert!(
+            matches!(read_node(&conn, api, &q("text", Some(true)), &agent), Err(ReadRefusal::NotFound(_))),
+            "internal is not public"
+        );
         conn.execute("UPDATE sources SET label = 'sensitive'", []).unwrap();
-        assert!(matches!(read_node(&conn, api, &q("text", None), &agent), Err(ReadRefusal::Gated(_))), "untrusted text gated");
+        assert!(
+            matches!(read_node(&conn, api, &q("text", None), &agent), Err(ReadRefusal::Gated(_))),
+            "untrusted text gated"
+        );
         assert!(read_node(&conn, api, &q("children", None), &agent).is_ok(), "metadata stays readable");
         assert!(read_node(&conn, api, &q("text", None), &trusted).is_ok(), "trusted provider reads");
         assert!(read_node(&conn, api, &q("text", None), &ui).is_ok(), "UI reads everything");
@@ -600,12 +690,17 @@ mod tests {
         let state = app_state(&dir);
         let Json(agent) = list_handler(State(state.clone()), Query(ListQuery::default()), HeaderMap::default()).await;
         assert!(agent.as_array().unwrap().is_empty(), "agent must not see Sensitive section summaries: {agent}");
-        let Json(ui_rows) = list_handler(State(state.clone()), Query(ListQuery::default()), crate::read_gate::ui_headers()).await;
+        let Json(ui_rows) =
+            list_handler(State(state.clone()), Query(ListQuery::default()), crate::read_gate::ui_headers()).await;
         assert_eq!(ui_rows.as_array().unwrap().len(), 3);
         // R51.1: orphan section (missing owning item) fails closed on chunks_handler.
         let conn = crate::common::open_data_db(&state.data_dir);
         conn.execute("PRAGMA foreign_keys=OFF", []).unwrap();
-        conn.execute("INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (999999,NULL,0,'Orphan','Orphan')", []).unwrap();
+        conn.execute(
+            "INSERT INTO sections (item_id, parent_id, level, title, path) VALUES (999999,NULL,0,'Orphan','Orphan')",
+            [],
+        )
+        .unwrap();
         let orphan = conn.last_insert_rowid();
         drop(conn);
         match chunks_handler(State(state), Path(orphan), HeaderMap::default()).await {

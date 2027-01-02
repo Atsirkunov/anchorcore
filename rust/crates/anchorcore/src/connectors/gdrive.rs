@@ -88,7 +88,11 @@ impl GDriveConnector {
     pub fn new(config: &serde_json::Value) -> Result<Self, ConnectorError> {
         let folder_id = {
             let f = config_str(config, "folder_id");
-            if f.is_empty() { config_str(config, "folder") } else { f }
+            if f.is_empty() {
+                config_str(config, "folder")
+            } else {
+                f
+            }
         };
         if folder_id.is_empty() {
             return Err(ConnectorError("gdrive connector requires folder_id".to_string()));
@@ -117,9 +121,7 @@ impl GDriveConnector {
         }
         let drive_id = config_str(config, "drive_id");
         let base_raw = config_str(config, "base_url");
-        let base = if base_raw.is_empty() { DEFAULT_BASE } else { &base_raw }
-            .trim_end_matches('/')
-            .to_string();
+        let base = if base_raw.is_empty() { DEFAULT_BASE } else { &base_raw }.trim_end_matches('/').to_string();
         Ok(Self {
             folder_id,
             tokens: Mutex::new(TokenState { access_token, refresh_token }),
@@ -209,10 +211,8 @@ impl GDriveConnector {
             let snippet = crate::common::truncate(&body, MAX_ERROR_BODY_BYTES);
             return Err(ConnectorError(format!("Drive token refresh failed ({status}): {snippet}")));
         }
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| ConnectorError(format!("Drive token refresh invalid JSON: {e}")))?;
+        let data: Value =
+            resp.json().await.map_err(|e| ConnectorError(format!("Drive token refresh invalid JSON: {e}")))?;
         let new_token = data
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -264,7 +264,13 @@ impl GDriveConnector {
         Ok(resp)
     }
 
-    fn retain_package(&self, name: &str, text: &str, bytes: Vec<u8>, package_bytes: &mut usize) -> Option<std::sync::Arc<Vec<u8>>> {
+    fn retain_package(
+        &self,
+        name: &str,
+        text: &str,
+        bytes: Vec<u8>,
+        package_bytes: &mut usize,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
         if !text.contains(crate::assets::EMBEDDED_SCHEME) {
             return None;
         }
@@ -298,7 +304,12 @@ impl GDriveConnector {
         };
         if let Some(size) = f.get("size").and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok()) {
             if size > self.max_download_bytes {
-                tracing::warn!("gdrive file skipped (size {} exceeds {} byte limit): {}", size, self.max_download_bytes, name);
+                tracing::warn!(
+                    "gdrive file skipped (size {} exceeds {} byte limit): {}",
+                    size,
+                    self.max_download_bytes,
+                    name
+                );
                 batch.skipped.push(id);
                 return;
             }
@@ -330,12 +341,23 @@ impl GDriveConnector {
         // R46.15: no file on disk to re-read, so Office images resolve from
         // the bytes already downloaded (never a second download), bounded per batch.
         let package = self.retain_package(&name, &text, bytes, &mut batch.package_bytes);
-        batch.docs.push(IngestionDoc { external_id: id, title: name, text, author: String::new(), updated_at: updated, source_ref, package });
+        batch.docs.push(IngestionDoc {
+            external_id: id,
+            title: name,
+            text,
+            author: String::new(),
+            updated_at: updated,
+            source_ref,
+            package,
+        });
     }
 
     /// B57/B28: like the folder connector, report files that failed to
     /// download/decode so a sync never hard-deletes them.
-    pub async fn fetch_with_skipped(&self, since_cursor: &str) -> Result<(Vec<IngestionDoc>, Vec<String>, String), ConnectorError> {
+    pub async fn fetch_with_skipped(
+        &self,
+        since_cursor: &str,
+    ) -> Result<(Vec<IngestionDoc>, Vec<String>, String), ConnectorError> {
         let client = super::http_client(60)?;
         self.ensure_token(&client).await?;
         let mut batch = SyncBatch {
@@ -358,7 +380,9 @@ impl GDriveConnector {
                 ("includeItemsFromAllDrives", all_drives.to_string()),
                 ("supportsAllDrives", all_drives.to_string()),
             ];
-            if let Some(t) = &page_token { params.push(("pageToken", t.clone())); }
+            if let Some(t) = &page_token {
+                params.push(("pageToken", t.clone()));
+            }
             let resp = self.send_authed_get(&client, &list_url, Some(&params)).await?;
             if resp.status().as_u16() == 401 {
                 return Err(ConnectorError("Drive auth failed (401) — token expired".to_string()));
@@ -374,7 +398,9 @@ impl GDriveConnector {
                 self.parse_file(&client, f, &mut batch).await;
             }
             page_token = data.get("nextPageToken").and_then(|v| v.as_str()).map(|s| s.to_string());
-            if page_token.is_none() { break; }
+            if page_token.is_none() {
+                break;
+            }
         }
         Ok((batch.docs, batch.skipped, batch.next_cursor))
     }
@@ -384,7 +410,12 @@ impl GDriveConnector {
         Ok((docs, cursor))
     }
 
-    async fn download_bytes(&self, client: &Client, file_id: &str, export_mime: Option<&str>) -> Result<Vec<u8>, ConnectorError> {
+    async fn download_bytes(
+        &self,
+        client: &Client,
+        file_id: &str,
+        export_mime: Option<&str>,
+    ) -> Result<Vec<u8>, ConnectorError> {
         let url = match export_mime {
             Some(m) => format!("{}/files/{}/export?mimeType={}", self.base, file_id, m),
             None => format!("{}/files/{}?alt=media", self.base, file_id),
@@ -398,7 +429,10 @@ impl GDriveConnector {
         }
         if let Some(len) = resp.content_length() {
             if len > self.max_download_bytes {
-                return Err(ConnectorError(format!("download too large ({len} bytes, limit {})", self.max_download_bytes)));
+                return Err(ConnectorError(format!(
+                    "download too large ({len} bytes, limit {})",
+                    self.max_download_bytes
+                )));
             }
         }
         let mut buf = Vec::new();
@@ -423,12 +457,20 @@ enum FilePlan {
 fn plan_for(mime: &str, name: &str) -> FilePlan {
     match mime {
         "application/vnd.google-apps.folder" => FilePlan::Folder,
-        "application/vnd.google-apps.document" => FilePlan::Extract { kind: "txt".to_string(), export_mime: Some("text/plain") },
-        "application/vnd.google-apps.spreadsheet" => FilePlan::Extract { kind: "csv".to_string(), export_mime: Some("text/csv") },
-        "application/vnd.google-apps.presentation" => FilePlan::Extract { kind: "txt".to_string(), export_mime: Some("text/plain") },
+        "application/vnd.google-apps.document" => {
+            FilePlan::Extract { kind: "txt".to_string(), export_mime: Some("text/plain") }
+        }
+        "application/vnd.google-apps.spreadsheet" => {
+            FilePlan::Extract { kind: "csv".to_string(), export_mime: Some("text/csv") }
+        }
+        "application/vnd.google-apps.presentation" => {
+            FilePlan::Extract { kind: "txt".to_string(), export_mime: Some("text/plain") }
+        }
         // drawings/forms/scripts and other native types export as PDF;
         // pdf-extract pulls the text out (was lossy mojibake)
-        m if m.starts_with("application/vnd.google-apps.") => FilePlan::Extract { kind: "pdf".to_string(), export_mime: Some("application/pdf") },
+        m if m.starts_with("application/vnd.google-apps.") => {
+            FilePlan::Extract { kind: "pdf".to_string(), export_mime: Some("application/pdf") }
+        }
         m => match crate::extract::kind_for(m, name) {
             Some(kind) => FilePlan::Extract { kind, export_mime: None },
             None => FilePlan::Unsupported(m.to_string()),
@@ -482,7 +524,10 @@ pub(crate) mod tests {
                     None => (404, b"{}".to_vec()),
                 };
                 let reason = if status == 200 { "OK" } else { "Not Found" };
-                let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = s.write_all(resp.as_bytes()).await;
                 let _ = s.write_all(&body).await;
             }
@@ -502,15 +547,20 @@ pub(crate) mod tests {
             zip.write_all(body.as_bytes()).unwrap();
             if media {
                 zip.start_file("word/_rels/document.xml.rels", opts).unwrap();
-                zip.write_all(br#"<Relationships><Relationship Id="r1" Target="media/a.png"/></Relationships>"#).unwrap();
+                zip.write_all(br#"<Relationships><Relationship Id="r1" Target="media/a.png"/></Relationships>"#)
+                    .unwrap();
             }
             zip.finish().unwrap().into_inner()
         };
         let pic = r#"<w:document xmlns:w="w" xmlns:wp="wp" xmlns:a="a" xmlns:r="r"><w:body><w:p><w:r><w:t>Flow.</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:docPr id="1" descr="Map"/><a:blip r:embed="r1"/></w:drawing></w:r></w:p></w:body></w:document>"#;
-        let plain = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Just text.</w:t></w:r></w:p></w:body></w:document>"#;
+        let plain =
+            r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Just text.</w:t></w:r></w:p></w:body></w:document>"#;
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-        let mock = spawn_mock(vec![("d1", "pic.docx", mime, docx(pic, true)), ("d2", "plain.docx", mime, docx(plain, false))]).await;
-        let gc = GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
+        let mock =
+            spawn_mock(vec![("d1", "pic.docx", mime, docx(pic, true)), ("d2", "plain.docx", mime, docx(plain, false))])
+                .await;
+        let gc =
+            GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
         let (docs, skipped, _) = gc.fetch_with_skipped("").await.unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         let by_id = |id: &str| docs.iter().find(|d| d.external_id == id).unwrap();
@@ -578,10 +628,7 @@ pub(crate) mod tests {
     fn drive_q_escapes_quotes_and_backslashes() {
         assert_eq!(escape_drive_q(r"abc'def\ghi"), r"abc\'def\\ghi");
         let q = build_drive_query("f' or '1'='1", "2026-01-01'\\");
-        assert_eq!(
-            q,
-            r"'f\' or \'1\'=\'1' in parents and trashed = false and modifiedTime > '2026-01-01\'\\'"
-        );
+        assert_eq!(q, r"'f\' or \'1\'=\'1' in parents and trashed = false and modifiedTime > '2026-01-01\'\\'");
     }
 
     #[tokio::test]
@@ -591,7 +638,8 @@ pub(crate) mod tests {
             ("big", "huge.txt", "text/plain", vec![b'x'; 256]),
         ])
         .await;
-        let mut gc = GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
+        let mut gc =
+            GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
         gc.max_download_bytes = 64;
         let (docs, skipped, _) = gc.fetch_with_skipped("").await.unwrap();
         assert_eq!(docs.len(), 1);
@@ -615,12 +663,9 @@ pub(crate) mod tests {
         let bytes = make_docx();
         let one_len = bytes.len();
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-        let mock = spawn_mock(vec![
-            ("d1", "p1.docx", mime, bytes.clone()),
-            ("d2", "p2.docx", mime, bytes),
-        ])
-        .await;
-        let mut gc = GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
+        let mock = spawn_mock(vec![("d1", "p1.docx", mime, bytes.clone()), ("d2", "p2.docx", mime, bytes)]).await;
+        let mut gc =
+            GDriveConnector::new(&serde_json::json!({"folder_id": "f", "token": "t", "base_url": mock.base})).unwrap();
         gc.max_batch_package_bytes = one_len;
         let (docs, skipped, _) = gc.fetch_with_skipped("").await.unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
@@ -637,7 +682,9 @@ pub(crate) mod tests {
         let mut content_len = 0usize;
         loop {
             let n = s.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             raw.extend_from_slice(&chunk[..n]);
             if header_end.is_none() {
                 if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -653,7 +700,9 @@ pub(crate) mod tests {
                 }
             }
             if let Some(end) = header_end {
-                if raw.len() >= end + content_len { break; }
+                if raw.len() >= end + content_len {
+                    break;
+                }
             }
         }
         let end = header_end.unwrap_or(raw.len());
@@ -670,7 +719,10 @@ pub(crate) mod tests {
         (target, auth, body)
     }
 
-    async fn spawn_oauth_mock(expected_token: &'static str, new_refresh: Option<&'static str>) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    async fn spawn_oauth_mock(
+        expected_token: &'static str,
+        new_refresh: Option<&'static str>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -707,7 +759,10 @@ pub(crate) mod tests {
                 } else {
                     (404, "Not Found", b"{}".to_vec())
                 };
-                let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = s.write_all(resp.as_bytes()).await;
                 let _ = s.write_all(&body).await;
             }
@@ -738,7 +793,11 @@ pub(crate) mod tests {
         assert_eq!(docs[0].text, "refreshed content");
         let recorded = hits.lock().unwrap().clone();
         assert_eq!(recorded.iter().filter(|h| h.as_str() == "/token").count(), 1, "{recorded:?}");
-        assert_eq!(recorded.iter().filter(|h| h.starts_with("/files?")).count(), 2, "initial 401 + retry: {recorded:?}");
+        assert_eq!(
+            recorded.iter().filter(|h| h.starts_with("/files?")).count(),
+            2,
+            "initial 401 + retry: {recorded:?}"
+        );
 
         let check = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
         assert_eq!(check.get(&crate::secrets::source_secret_key(7, "token")).as_deref(), Some("fresh-tok"));
@@ -767,7 +826,11 @@ pub(crate) mod tests {
         assert_eq!(docs[0].text, "refreshed content");
         let recorded = hits.lock().unwrap().clone();
         assert_eq!(recorded.iter().filter(|h| h.as_str() == "/token").count(), 1, "{recorded:?}");
-        assert_eq!(recorded.iter().filter(|h| h.starts_with("/files?")).count(), 1, "refreshed before first list call: {recorded:?}");
+        assert_eq!(
+            recorded.iter().filter(|h| h.starts_with("/files?")).count(),
+            1,
+            "refreshed before first list call: {recorded:?}"
+        );
 
         let check = crate::secrets::SecretStore::new_no_keyring(dir.path().join("secrets.enc"));
         assert_eq!(check.get(&crate::secrets::source_secret_key(9, "access_token")).as_deref(), Some("fresh-tok"));
@@ -784,7 +847,10 @@ pub(crate) mod tests {
             // Multi-byte chars ('é'=2, '中'=3, '🚀'=4 = 9 bytes * 60 = 540 bytes)
             // straddling the 300-byte truncation boundary.
             let body = "é中🚀".repeat(60);
-            let resp = format!("HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = s.write_all(resp.as_bytes()).await;
             let _ = s.write_all(body.as_bytes()).await;
         });

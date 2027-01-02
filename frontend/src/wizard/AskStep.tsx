@@ -36,7 +36,7 @@ export function AskStep({ state, mode }: { state: OnboardingState | null; mode: 
           ? "Ask something about what you just connected. You'll see the ranked, cited passages your agent receives."
           : "Ask a question about what you just connected. The answer cites its sources."}
       </div>
-      {mode === "local" && state && !state.answer_ready && (
+      {mode === "model" && state && !state.answer_ready && (
         <div style={styles.note}>Heads up: no working answer model yet, so this shows matching passages. Go back to Answer model to set one up.</div>
       )}
       <div style={{ display: "flex", gap: 8 }}>

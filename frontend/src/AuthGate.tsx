@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { createFirstAccount, errMsg, onUnauthorized, signIn, signOut } from "./api";
+import { createFirstAccount, errMsg, onUnauthorized, resetPassword, signIn, signOut } from "./api";
 import { AuthContext, resolveAuth, SESSION_ENDED, type AuthInfo, type GateState } from "./authState";
 import { commonStyles, radius, theme } from "./theme";
 
@@ -53,22 +53,28 @@ export function AuthGate({ children, onSignedOut }: { children: ReactNode; onSig
   return <AuthContext.Provider value={info}>{children}</AuthContext.Provider>;
 }
 
-type Mode = "signin" | "create";
+type Mode = "signin" | "create" | "reset";
 
 export function SignInScreen({ notice, onSignedIn }: { notice: string | null; onSignedIn: (email: string, role?: string) => void }) {
   const [mode, setMode] = useState<Mode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const creating = mode === "create";
+  const resetting = mode === "reset";
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const user = await (creating ? createFirstAccount : signIn)(email.trim(), password);
+      const user = resetting
+        ? await resetPassword(email.trim(), code, password)
+        : creating
+          ? await createFirstAccount(email.trim(), password, code || undefined)
+          : await signIn(email.trim(), password);
       onSignedIn(user.email, user.role);
     } catch (err) {
       setError(errMsg(err));
@@ -76,15 +82,18 @@ export function SignInScreen({ notice, onSignedIn }: { notice: string | null; on
     }
   };
 
+  const title = resetting ? "Reset your password" : creating ? "Create the first account" : "Sign in to AnchorCore";
+  const sub = resetting
+    ? "Enter the one-time reset code from your Team admin and choose a new password."
+    : creating
+      ? "Create the first admin account, or enter a Team invite code to join."
+      : "This AnchorCore server requires an account.";
+
   return (
     <div style={styles.page}>
-      <form style={styles.card} onSubmit={submit} aria-label={creating ? "Create the first account" : "Sign in"}>
-        <h1 style={styles.title}>{creating ? "Create the first account" : "Sign in to AnchorCore"}</h1>
-        <p style={styles.muted}>
-          {creating
-            ? "This instance has no account yet. The first account is the only one that can be created here; everyone else signs in with it."
-            : "This AnchorCore server requires an account."}
-        </p>
+      <form style={styles.card} onSubmit={submit} aria-label={title}>
+        <h1 style={styles.title}>{title}</h1>
+        <p style={styles.muted}>{sub}</p>
         {notice && !error && (
           <p role="status" style={styles.notice}>
             {notice}
@@ -106,32 +115,57 @@ export function SignInScreen({ notice, onSignedIn }: { notice: string | null; on
             style={commonStyles.input}
           />
         </label>
+        {(creating || resetting) && (
+          <label style={styles.label}>
+            {resetting ? "Reset code" : "Invite code (optional for first account)"}
+            <input
+              type="text"
+              required={resetting}
+              placeholder={resetting ? "ac_rst_…" : "ac_inv_…"}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              style={commonStyles.input}
+            />
+          </label>
+        )}
         <label style={styles.label}>
-          Password
+          {resetting ? "New password" : "Password"}
           <input
             type="password"
-            autoComplete={creating ? "new-password" : "current-password"}
+            autoComplete={creating || resetting ? "new-password" : "current-password"}
             required
-            minLength={creating ? 8 : undefined}
+            minLength={creating || resetting ? 8 : undefined}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             style={commonStyles.input}
           />
-          {creating && <span style={styles.hint}>At least 8 characters.</span>}
+          {(creating || resetting) && <span style={styles.hint}>At least 8 characters.</span>}
         </label>
         <button type="submit" disabled={busy} style={styles.primary}>
-          {busy ? "Working…" : creating ? "Create account" : "Sign in"}
+          {busy ? "Working…" : resetting ? "Set new password" : creating ? "Create account" : "Sign in"}
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setMode(creating ? "signin" : "create");
-            setError(null);
-          }}
-          style={styles.toggle}
-        >
-          {creating ? "Already have an account? Sign in" : "First time here? Create the first account"}
-        </button>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <button
+            type="button"
+            onClick={() => {
+              setMode(creating ? "signin" : "create");
+              setError(null);
+            }}
+            style={styles.toggle}
+          >
+            {creating ? "Already have an account? Sign in" : "First time here? Create the first account"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode(resetting ? "signin" : "reset");
+              setError(null);
+            }}
+            style={styles.toggle}
+          >
+            {resetting ? "Back to sign in" : "Reset password with code"}
+          </button>
+        </div>
       </form>
     </div>
   );

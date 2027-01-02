@@ -179,10 +179,11 @@ pub fn clean_doc_text(text: &str) -> String {
             continue;
         }
         let trimmed = noctrl.trim();
-        if crate::extract::page_marker_number(trimmed).is_none() && edges[i] {
-            if is_page_number_line(trimmed) || repeated.contains(&repeat_key(trimmed)) {
-                continue;
-            }
+        if crate::extract::page_marker_number(trimmed).is_none()
+            && edges[i]
+            && (is_page_number_line(trimmed) || repeated.contains(&repeat_key(trimmed)))
+        {
+            continue;
         }
         blanks = 0;
         out.push(collapse_ws_rstrip(&noctrl));
@@ -264,13 +265,11 @@ fn collapse_ws_rstrip(line: &str) -> String {
 fn is_page_number_line(s: &str) -> bool {
     static RE_PAGE: OnceLock<Regex> = OnceLock::new();
     static RE_ORPHAN: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PAGE
-        .get_or_init(|| Regex::new(r"(?i)^(?:page\s*)?\d{1,4}(?:\s*of\s*\d{1,4})?\s*$").unwrap());
+    let re = RE_PAGE.get_or_init(|| Regex::new(r"(?i)^(?:page\s*)?\d{1,4}(?:\s*of\s*\d{1,4})?\s*$").unwrap());
     if re.is_match(s) {
         return true;
     }
-    let orphan =
-        RE_ORPHAN.get_or_init(|| Regex::new(r"^[-–—]\s*\d{1,4}\s*[-–—]$").unwrap());
+    let orphan = RE_ORPHAN.get_or_init(|| Regex::new(r"^[-–—]\s*\d{1,4}\s*[-–—]$").unwrap());
     orphan.is_match(s)
 }
 
@@ -305,7 +304,13 @@ fn repeated_lines(text: &str) -> std::collections::HashSet<String> {
 fn repeat_threshold(total: usize) -> usize {
     let q = total / 100;
     let r = total % 100;
-    let rounded = q + if r > 50 { 1 } else if r < 50 { 0 } else { q % 2 };
+    let rounded = q + if r > 50 {
+        1
+    } else if r < 50 {
+        0
+    } else {
+        q % 2
+    };
     rounded.max(3)
 }
 
@@ -372,16 +377,11 @@ fn classify_kind(line: &str) -> Option<(HeadingKind, i32)> {
     // `10.0.0.1 gateway` used to open 1–2 line ghost sections).
     let numbered = re.is_match(s) && !looks_like_non_heading_number(s);
     let caps = RE_CAPS.get_or_init(|| Regex::new(r"^[A-Z][A-Z0-9 &()/\-]{3,80}$").unwrap());
-    let caps_hit =
-        caps.is_match(s) && !s.chars().all(|c| c.is_ascii_digit()) && !is_short_shout(s);
+    let caps_hit = caps.is_match(s) && !s.chars().all(|c| c.is_ascii_digit()) && !is_short_shout(s);
     if !numbered && !caps_hit {
         return None;
     }
-    let kind = if numbered {
-        HeadingKind::Numbered
-    } else {
-        HeadingKind::Caps
-    };
+    let kind = if numbered { HeadingKind::Numbered } else { HeadingKind::Caps };
     Some((kind, numbered_heading_level(s)))
 }
 
@@ -405,27 +405,14 @@ fn looks_like_non_heading_number(s: &str) -> bool {
         return false;
     }
     let lower = s.to_lowercase();
-    for w in [
-        "article ",
-        "annex ",
-        "section ",
-        "schedule ",
-        "rule ",
-        "appendix ",
-    ] {
+    for w in ["article ", "annex ", "section ", "schedule ", "rule ", "appendix "] {
         if lower.starts_with(w) {
             return false;
         }
     }
-    let raw_len: usize = s
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .map(|c| c.len_utf8())
-        .sum();
+    let raw_len: usize = s.chars().take_while(|c| c.is_ascii_digit() || *c == '.').map(|c| c.len_utf8()).sum();
     let token = s[..raw_len].trim_end_matches('.');
-    let rest = s[raw_len..]
-        .trim_start_matches([' ', '\t', ':', ')', '-', '.'])
-        .trim_start();
+    let rest = s[raw_len..].trim_start_matches([' ', '\t', ':', ')', '-', '.']).trim_start();
     if rest.is_empty() {
         return true;
     }
@@ -446,20 +433,14 @@ fn is_date_token(parts: &[&str]) -> bool {
 }
 
 fn is_ipv4_token(parts: &[&str]) -> bool {
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u32>().is_ok_and(|n| n <= 255))
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u32>().is_ok_and(|n| n <= 255))
 }
 
 /// Level for a line already known to be a heading (see `classify_heading`).
 fn numbered_heading_level(s: &str) -> i32 {
     if s.starts_with('§') {
         let after = s.trim_start_matches('§').trim_start();
-        let prefix: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
+        let prefix: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         return 1 + prefix.matches('.').count() as i32;
     }
     let lower = s.to_lowercase();
@@ -507,12 +488,7 @@ const TOC_MAX_WINDOW: usize = 8;
 /// dense-block rule — a dense run is a window with span == size - 1).
 fn toc_suppressed(lines: &[&str]) -> Vec<bool> {
     let mut out = vec![false; lines.len()];
-    let nonblank: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, _)| i)
-        .collect();
+    let nonblank: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, _)| i).collect();
     let entry: Vec<bool> = nonblank.iter().map(|&i| toc_entry_candidate(lines[i])).collect();
     for size in TOC_MIN_ENTRIES..=TOC_MAX_WINDOW.min(nonblank.len()) {
         for start in 0..=nonblank.len() - size {
@@ -591,10 +567,7 @@ fn strip_dot_leaders(s: &str) -> &str {
 /// contents run. Only the ALL-CAPS forms could ghost; matching the rest is
 /// harmless (they were body text anyway).
 fn toc_title_line(line: &str) -> bool {
-    matches!(
-        line.trim().to_lowercase().as_str(),
-        "contents" | "table of contents" | "index"
-    )
+    matches!(line.trim().to_lowercase().as_str(), "contents" | "table of contents" | "index")
 }
 
 /// Split `8.1 Detection ... 23` into `8.1 Detection ...`; bare numbers
@@ -641,17 +614,12 @@ pub fn chunk_document_with_sections(text: &str) -> (Vec<SectionMeta>, Vec<ChunkM
     let mut stack: Vec<usize> = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
-        let classified = if suppressed[idx] {
-            None
-        } else {
-            classify_kind(line)
-        };
+        let classified = if suppressed[idx] { None } else { classify_kind(line) };
         // R43.3: ALL-CAPS headings need set-off context (see below);
         // numbered/marker headings section unconditionally.
         let headed = match classified {
             Some((HeadingKind::Caps, level)) => {
-                caps_section_level(&lines, idx, level, &raw_sections, &stack)
-                    .map(|l| (Some(HeadingKind::Caps), l))
+                caps_section_level(&lines, idx, level, &raw_sections, &stack).map(|l| (Some(HeadingKind::Caps), l))
             }
             Some((kind, level)) => Some((Some(kind), level)),
             None => None,
@@ -732,11 +700,7 @@ pub fn chunk_document_with_sections(text: &str) -> (Vec<SectionMeta>, Vec<ChunkM
     } else {
         raw_sections
     };
-    materialize_opts(
-        assign_line_ranges(raw_sections, lines.len() as i64),
-        max_chars,
-        true,
-    )
+    materialize_opts(assign_line_ranges(raw_sections, lines.len() as i64), max_chars, true)
 }
 
 /// R43.3: ALL-CAPS headings need set-off context — a run-in CAPS line inside
@@ -794,11 +758,7 @@ const FALLBACK_OVERLAP: usize = 500;
 fn fallback_windows(text: &str) -> Vec<RawSection> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"\n\s*\n").unwrap());
-    let paras: Vec<String> = re
-        .split(text)
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let paras: Vec<String> = re.split(text).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
     let total: usize = paras.iter().map(|p| p.chars().count() + 2).sum();
     if paras.len() < 2 || total <= FALLBACK_WINDOW_MAX {
         return vec![root_section(text)];
@@ -993,12 +953,7 @@ fn table_header_len(rows: &[&str], kind: TableKind) -> usize {
 }
 
 fn join_rows(header: &[&str], group: &[&str]) -> String {
-    header
-        .iter()
-        .chain(group.iter())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
+    header.iter().chain(group.iter()).copied().collect::<Vec<_>>().join("\n")
 }
 
 fn split_oversized_para(para: &str, max_chars: usize, tables: bool) -> Vec<String> {
@@ -1028,11 +983,7 @@ fn trim_para_edges(p: &str) -> String {
     while end > start && lines[end - 1].trim().is_empty() {
         end -= 1;
     }
-    lines[start..end]
-        .iter()
-        .map(|l| l.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
+    lines[start..end].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
 }
 fn split_section_opts(section: &str, max_chars: usize, tables: bool) -> Vec<String> {
     static RE_SPLIT: OnceLock<Regex> = OnceLock::new();
@@ -1040,11 +991,7 @@ fn split_section_opts(section: &str, max_chars: usize, tables: bool) -> Vec<Stri
         return vec![section.to_string()];
     }
     let re = RE_SPLIT.get_or_init(|| Regex::new(r"\n\s*\n").unwrap());
-    let paras: Vec<String> = re
-        .split(section)
-        .map(trim_para_edges)
-        .filter(|p| !p.is_empty())
-        .collect();
+    let paras: Vec<String> = re.split(section).map(trim_para_edges).filter(|p| !p.is_empty()).collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     for para in paras {
@@ -1260,9 +1207,9 @@ fn file_ext(filename: &str) -> String {
 fn code_family(filename: &str) -> CodeFamily {
     match file_ext(filename).as_str() {
         "py" | "pyi" | "rb" => CodeFamily::Python,
-        "rs" | "go" | "java" | "kt" | "kts" | "scala" | "groovy" | "cs" | "fs" | "fsx" | "js"
-        | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "astro" | "c" | "h" | "cpp"
-        | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "swift" | "dart" | "php" | "m" | "mm" => CodeFamily::Brace,
+        "rs" | "go" | "java" | "kt" | "kts" | "scala" | "groovy" | "cs" | "fs" | "fsx" | "js" | "jsx" | "mjs"
+        | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "astro" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh"
+        | "hxx" | "swift" | "dart" | "php" | "m" | "mm" => CodeFamily::Brace,
         _ => CodeFamily::Fallback,
     }
 }
@@ -1270,19 +1217,13 @@ fn code_family(filename: &str) -> CodeFamily {
 /// `const name = ... =>` definitions only exist in JS-like languages —
 /// everywhere else that shape is an assignment, not a symbol.
 fn is_js_like(filename: &str) -> bool {
-    matches!(
-        file_ext(filename).as_str(),
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "astro"
-    )
+    matches!(file_ext(filename).as_str(), "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "astro")
 }
 
 /// `type name(` definitions (Java methods, C functions) — gated by extension
 /// so prose-like lines elsewhere can never match.
 fn is_c_style(filename: &str) -> bool {
-    matches!(
-        file_ext(filename).as_str(),
-        "java" | "cs" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
-    )
+    matches!(file_ext(filename).as_str(), "java" | "cs" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx")
 }
 
 /// Minified/generated files: symbol splitting would produce one giant
@@ -1299,11 +1240,7 @@ fn is_minified(text: &str) -> bool {
 /// headings, code by symbols, the rest by headings. The extension is ground
 /// truth for the format — a `.yml` file's structure is keys and a `.md`
 /// file's is blocks whatever their doc_type.
-pub fn chunk_for_doc_type(
-    doc_type: &str,
-    filename: &str,
-    text: &str,
-) -> (Vec<SectionMeta>, Vec<ChunkMeta>) {
+pub fn chunk_for_doc_type(doc_type: &str, filename: &str, text: &str) -> (Vec<SectionMeta>, Vec<ChunkMeta>) {
     if crate::extract::is_config_filename(filename) {
         chunk_config_with_sections(text, filename)
     } else if crate::markdown::is_markdown_filename(filename) {
@@ -1362,17 +1299,13 @@ pub fn chunk_code_with_sections(text: &str, filename: &str) -> (Vec<SectionMeta>
 
 fn split_python_symbols(text: &str) -> Vec<RawSection> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^(\s*)(?:async\s+)?(class|def)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
+    let re = RE.get_or_init(|| Regex::new(r"^(\s*)(?:async\s+)?(class|def)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap());
     let mut raw: Vec<RawSection> = Vec::new();
     let mut stack: Vec<(i64, usize)> = Vec::new();
     for (li, line) in text.split('\n').enumerate() {
         // `#` starts a comment outside strings; detection-only, content intact
         let probe = line.split('#').next().unwrap_or("");
-        let found = re
-            .captures(probe)
-            .map(|cap| (cap[1].len() as i64, format!("{} {}", &cap[2], &cap[3])));
+        let found = re.captures(probe).map(|cap| (cap[1].len() as i64, format!("{} {}", &cap[2], &cap[3])));
         match found {
             Some((indent, title)) => {
                 while stack.last().map(|&(k, _)| k >= indent).unwrap_or(false) {
@@ -1398,11 +1331,7 @@ fn split_brace_symbols(text: &str, filename: &str) -> Vec<RawSection> {
     let mut symbols = 0usize;
     for (li, line) in text.split('\n').enumerate() {
         let probe = strip_brace_comment(line);
-        let found = if symbols >= 500 {
-            None
-        } else {
-            detect_brace_symbol(&probe, js_like, c_style)
-        };
+        let found = if symbols >= 500 { None } else { detect_brace_symbol(&probe, js_like, c_style) };
         match found {
             Some(title) => {
                 symbols += 1;
@@ -1440,11 +1369,7 @@ fn detect_keyword_symbol(probe: &str) -> Option<String> {
         return None;
     }
     let name = brace_symbol_name(&keyword, rest);
-    Some(if name.is_empty() {
-        keyword
-    } else {
-        format!("{keyword} {name}")
-    })
+    Some(if name.is_empty() { keyword } else { format!("{keyword} {name}") })
 }
 
 /// Name following the keyword: skips generics (`impl<T> Foo`) and Go
@@ -1524,9 +1449,8 @@ fn detect_c_style_fn(probe: &str) -> Option<String> {
     Some(cap[2].to_string())
 }
 
-const CONTROL_WORDS: &[&str] = &[
-    "if", "for", "while", "switch", "return", "catch", "foreach", "using", "lock", "else", "do", "case",
-];
+const CONTROL_WORDS: &[&str] =
+    &["if", "for", "while", "switch", "return", "catch", "foreach", "using", "lock", "else", "do", "case"];
 
 /// Detection surface: same-line `//` and `/* */` comments removed (content
 /// keeps the original lines).
@@ -1599,27 +1523,19 @@ mod tests {
     #[test]
     fn caps_heading_context_rules() {
         // R43.3: a run-in CAPS line followed by body prose opens nothing …
-        let run_in = "Intro line one.\nACME CORP\nSupplies precision parts worldwide from three regional plants every quarter.";
+        let run_in =
+            "Intro line one.\nACME CORP\nSupplies precision parts worldwide from three regional plants every quarter.";
         let (sections, _) = chunk_document_with_sections(run_in);
-        assert!(
-            sections.iter().all(|s| s.title != "ACME CORP"),
-            "{sections:?}"
-        );
+        assert!(sections.iter().all(|s| s.title != "ACME CORP"), "{sections:?}");
         // … a set-off CAPS line still sections …
         let set_off = "Intro line one.\n\nACME CORP\n\nSupplies precision parts worldwide.";
         let (sections, _) = chunk_document_with_sections(set_off);
-        assert!(
-            sections.iter().any(|s| s.title == "ACME CORP"),
-            "{sections:?}"
-        );
+        assert!(sections.iter().any(|s| s.title == "ACME CORP"), "{sections:?}");
         // … and a run-in CAPS line inside a numbered section nests under it
         // instead of popping the tree to level 1.
         let nested = "4.2.1 Subsection\nSome body text here.\nFINAL VERDICT\nMore detail text.";
         let (sections, _) = chunk_document_with_sections(nested);
-        let verdict = sections
-            .iter()
-            .find(|s| s.title == "FINAL VERDICT")
-            .expect("nested CAPS section");
+        let verdict = sections.iter().find(|s| s.title == "FINAL VERDICT").expect("nested CAPS section");
         assert_eq!(verdict.level, 4, "{sections:?}");
         assert_eq!(verdict.path, "4.2.1 Subsection > FINAL VERDICT", "{sections:?}");
         // … while a blank line before the CAPS line keeps it top-level.
@@ -1725,10 +1641,7 @@ mod tests {
                 "    def {m}(self, payload):\n        if payload is None:\n            return None\n        return self.store_{m}(payload)"
             ));
         }
-        let src = format!(
-            "{big_fn}\nclass Ledger:\n    \"\"\"Tracks balances.\"\"\"\n{}",
-            methods.join("\n")
-        );
+        let src = format!("{big_fn}\nclass Ledger:\n    \"\"\"Tracks balances.\"\"\"\n{}", methods.join("\n"));
         assert!(src.len() > 2048, "fixture must exceed 2 KB, got {}", src.len());
         let (_, chunks) = chunk_code_with_sections(&src, "ledger.py");
         assert!(chunks.len() > 1);
@@ -1771,7 +1684,9 @@ mod tests {
         assert_eq!(nonblank_lines(&chunks), src_nonblank(&src));
         assert!(chunks.iter().any(|c| c.content.contains("  - host edge-00.example.com")));
         for c in &chunks[..chunks.len() - 1] {
-            if chunks.iter().filter(|o| o.section_idx == c.section_idx).last().map(|l| l.line_start) == Some(c.line_start) {
+            if chunks.iter().filter(|o| o.section_idx == c.section_idx).last().map(|l| l.line_start)
+                == Some(c.line_start)
+            {
                 continue; // a section's tail chunk may be short
             }
             let n = c.content.chars().count();
@@ -1784,13 +1699,9 @@ mod tests {
         // chunks inherit their section's range.
         let doc = "Intro line one.\nIntro line two.\n4.1 Details\nDetail body line.\n4.1.1 Deep Dive\nDeep body line one.\nDeep body line two.\n4.2 Next\nFinal body.";
         let (sections, chunks) = chunk_document_with_sections(doc);
-        let ranges: Vec<(i64, i64)> =
-            sections.iter().map(|s| (s.line_start, s.line_end)).collect();
+        let ranges: Vec<(i64, i64)> = sections.iter().map(|s| (s.line_start, s.line_end)).collect();
         assert_eq!(ranges, vec![(1, 2), (3, 7), (5, 7), (8, 9)], "{sections:?}");
-        let deep = chunks
-            .iter()
-            .find(|c| c.path == "4.1 Details > 4.1.1 Deep Dive")
-            .expect("nested chunk");
+        let deep = chunks.iter().find(|c| c.path == "4.1 Details > 4.1.1 Deep Dive").expect("nested chunk");
         assert_eq!((deep.line_start, deep.line_end), (5, 7));
     }
     #[test]
@@ -1798,8 +1709,7 @@ mod tests {
         // R36.18a: symbols span their bodies (code citations point at lines).
         let src = "class Ledger:\n    \"\"\"Tracks balances.\"\"\"\n    def post(self, payload):\n        return payload\n    def reset(self):\n        pass\ndef helper():\n    return 1";
         let (sections, chunks) = chunk_code_with_sections(src, "ledger.py");
-        let ranges: Vec<(i64, i64)> =
-            sections.iter().map(|s| (s.line_start, s.line_end)).collect();
+        let ranges: Vec<(i64, i64)> = sections.iter().map(|s| (s.line_start, s.line_end)).collect();
         assert_eq!(ranges, vec![(1, 6), (3, 4), (5, 6), (7, 8)], "{sections:?}");
         let post = chunks.iter().find(|c| c.path.contains("def post")).expect("post chunk");
         assert_eq!((post.line_start, post.line_end), (3, 4));
@@ -1978,10 +1888,7 @@ mod tests {
         // page-boundary cleaning. Lives under eval_data but is NOT in the
         // eval manifest — the harness inserts file bytes directly (no
         // cleaning/chunking), so chunking fixes pin at unit level instead.
-        let path = format!(
-            "{}/tests/eval_data/corpus/support/vendor-rebate-statement.txt",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = format!("{}/tests/eval_data/corpus/support/vendor-rebate-statement.txt", env!("CARGO_MANIFEST_DIR"));
         let raw = std::fs::read_to_string(&path).expect("eval fixture readable");
         let cleaned = clean_doc_text(&raw);
         for (cell, want) in [("Yes", 3), ("N/A", 3), ("2024", 3), ("2023", 3)] {
@@ -2121,9 +2028,14 @@ mod tests {
         let (secs, chunks) = chunk_document_with_sections(doc);
         let sec = secs.iter().find(|s| s.title == "8.3 Reversal notifications").expect("section");
         assert_eq!(sec.path, "8.3 Reversal notifications");
-        let chunk = chunks.iter().find(|c| c.section_idx == secs.iter().position(|s| s.title == sec.title)).expect("chunk");
+        let chunk =
+            chunks.iter().find(|c| c.section_idx == secs.iter().position(|s| s.title == sec.title)).expect("chunk");
         assert_eq!(chunk.path, "8.3 Reversal notifications");
-        assert!(secs.iter().all(|s| !s.path.starts_with('>')), "no leading separator: {:?}", secs.iter().map(|s| &s.path).collect::<Vec<_>>());
+        assert!(
+            secs.iter().all(|s| !s.path.starts_with('>')),
+            "no leading separator: {:?}",
+            secs.iter().map(|s| &s.path).collect::<Vec<_>>()
+        );
         // The embed prefix for this chunk is heading + text (production
         // `embed_chunks` calls `markdown::embed_input` with the stored path).
         assert_eq!(
@@ -2152,7 +2064,8 @@ mod tests {
         // the colon guard: `http://x` values and `12:30` lines never open
         // sections; scalar lists, comments and doc markers fold (the leading
         // comment joins the first section — no empty preamble root)
-        let yaml = "# comment\nurl: http://example.com:8080/x\nseen at 12:30\nitems:\n  - alpha\n  - beta\n---\nnext: 1\n";
+        let yaml =
+            "# comment\nurl: http://example.com:8080/x\nseen at 12:30\nitems:\n  - alpha\n  - beta\n---\nnext: 1\n";
         let (secs, chunks) = chunk_config_with_sections(yaml, "c.yml");
         let titles: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["url", "items", "next"]);
@@ -2213,12 +2126,18 @@ mod tests {
                 "routes > item_type: chargeback, settle_code: STL-0311",
             ]
         );
-        let tenant = chunks.iter().find(|c| c.content.contains("tenant_id: 9b1f6c2e-0000-4000-8000-00000000a002")).expect("tenant chunk");
+        let tenant = chunks
+            .iter()
+            .find(|c| c.content.contains("tenant_id: 9b1f6c2e-0000-4000-8000-00000000a002"))
+            .expect("tenant chunk");
         assert_eq!(tenant.path, "routes > item_type: refund, settle_code: STL-0107");
         assert_eq!(secs[tenant.section_idx.unwrap()].parent, Some(2), "rule sits under `routes`");
         assert!(!tenant.content.contains("STL-0042") && !tenant.content.contains("STL-0311"), "one rule per section");
         let payout = chunks.iter().find(|c| c.content.contains("STL-0042")).unwrap();
-        assert!(payout.content.starts_with("routes:\n  # Payouts first.\n  - item_type: payout"), "list key folds into the first rule: {payout:?}");
+        assert!(
+            payout.content.starts_with("routes:\n  # Payouts first.\n  - item_type: payout"),
+            "list key folds into the first rule: {payout:?}"
+        );
         assert!(secs[3].meta.contains("\"settle_code\":\"STL-0042\""), "{}", secs[3].meta);
         assert_eq!(nonblank_lines(&chunks), src_nonblank(yaml));
     }
@@ -2236,10 +2155,7 @@ mod tests {
         let (secs, chunks) = chunk_document_with_sections(doc);
         let titles: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["Report", "Budget", "Notes"]);
-        assert_eq!(
-            secs.iter().map(|s| s.level).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
+        assert_eq!(secs.iter().map(|s| s.level).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(secs[1].parent, Some(0));
         assert_eq!(secs[2].parent, Some(1));
         assert_eq!(secs[2].path, "Report > Budget > Notes");
@@ -2270,23 +2186,18 @@ mod tests {
     fn byte_identical_prose_guards() {
         // No `#` markers, no tables, under the fallback threshold: exact
         // legacy outputs, byte for byte (blank lines fold into sections).
-        let (secs, chunks) =
-            chunk_document_with_sections("§434 Refunds\ncontent a\n\n§437 Dates\njan");
+        let (secs, chunks) = chunk_document_with_sections("§434 Refunds\ncontent a\n\n§437 Dates\njan");
         assert_eq!(secs.len(), 2);
         let bodies: Vec<_> = chunks.iter().map(|c| c.content.as_str()).collect();
         assert_eq!(bodies, vec!["§434 Refunds\ncontent a\n", "§437 Dates\njan"]);
         let (secs_caps, chunks_caps) = chunk_document_with_sections("QUARTERLY PLAN\nbody here");
         assert_eq!(secs_caps[0].title, "QUARTERLY PLAN");
         assert_eq!(chunks_caps[0].content, "QUARTERLY PLAN\nbody here");
-        let (secs_root, chunks_root) =
-            chunk_document_with_sections("plain intro\nno heading\n\n§434 Refunds\ncontent");
+        let (secs_root, chunks_root) = chunk_document_with_sections("plain intro\nno heading\n\n§434 Refunds\ncontent");
         assert_eq!(secs_root.len(), 2);
         assert_eq!(secs_root[0].level, 0);
         let root_bodies: Vec<_> = chunks_root.iter().map(|c| c.content.as_str()).collect();
-        assert_eq!(
-            root_bodies,
-            vec!["plain intro\nno heading\n", "§434 Refunds\ncontent"]
-        );
+        assert_eq!(root_bodies, vec!["plain intro\nno heading\n", "§434 Refunds\ncontent"]);
         // small heading-less docs keep their single root
         let small = "just a note\nsecond line\n";
         let (secs_small, chunks_small) = chunk_document_with_sections(small);
@@ -2298,24 +2209,17 @@ mod tests {
 
     #[test]
     fn fallback_windows_split_headingless_docs() {
-        let paras: Vec<String> = (0..60)
-            .map(|i| format!("Paragraph {i:02} {}", "body text ".repeat(20)))
-            .collect();
+        let paras: Vec<String> = (0..60).map(|i| format!("Paragraph {i:02} {}", "body text ".repeat(20))).collect();
         let doc = paras.join("\n\n");
         assert!(doc.len() > 8000);
         let (secs, chunks) = chunk_document_with_sections(&doc);
         // several untitled level-0 windows, never one whole-file section
         assert!(secs.len() >= 3, "sections: {}", secs.len());
-        assert!(secs
-            .iter()
-            .all(|s| s.title.is_empty() && s.level == 0 && s.parent.is_none()));
+        assert!(secs.iter().all(|s| s.title.is_empty() && s.level == 0 && s.parent.is_none()));
         // every paragraph is covered, chunks stay capped ...
         for i in 0..60 {
             let needle = format!("Paragraph {i:02}");
-            assert!(
-                chunks.iter().any(|c| c.content.contains(&needle)),
-                "{needle} missing"
-            );
+            assert!(chunks.iter().any(|c| c.content.contains(&needle)), "{needle} missing");
         }
         assert!(chunks.iter().all(|c| c.content.chars().count() <= 1600));
         // ... with overlap (shared paragraphs repeat across windows) ...
@@ -2361,9 +2265,8 @@ mod tests {
     fn tables_split_with_header_repeat() {
         let header = "| Name | Cost |";
         let delim = "|---|---|";
-        let rows: Vec<String> = (0..80)
-            .map(|i| format!("| Item {i:02} | description text padded to widen row {i:02} |"))
-            .collect();
+        let rows: Vec<String> =
+            (0..80).map(|i| format!("| Item {i:02} | description text padded to widen row {i:02} |")).collect();
         let md = format!("# Report\n\n{}\n{}\n{}\n", header, delim, rows.join("\n"));
         let (_, chunks) = chunk_document_with_sections(&md);
         assert!(chunks.len() >= 3, "chunks: {}", chunks.len());
@@ -2374,16 +2277,12 @@ mod tests {
             assert!(c.content.contains(delim), "delimiter dropped: {head}");
         }
         for row in &rows {
-            assert!(
-                chunks.iter().any(|c| c.content.contains(row.as_str())),
-                "split row: {row}"
-            );
+            assert!(chunks.iter().any(|c| c.content.contains(row.as_str())), "split row: {row}");
         }
         // tab-separated (docx/odt shape): first row repeats, rows stay whole
         let thead = "Name\tCost";
-        let trows: Vec<String> = (0..80)
-            .map(|i| format!("Item {i:02}\tcost center {i:02} with padding text to widen the row"))
-            .collect();
+        let trows: Vec<String> =
+            (0..80).map(|i| format!("Item {i:02}\tcost center {i:02} with padding text to widen the row")).collect();
         let tsv = format!("# Report\n\n{}\n{}\n", thead, trows.join("\n"));
         let (_, tchunks) = chunk_document_with_sections(&tsv);
         assert!(tchunks.len() >= 3, "chunks: {}", tchunks.len());
@@ -2392,10 +2291,7 @@ mod tests {
             assert!(c.content.contains(thead), "unheadered unit: {head}");
         }
         for row in &trows {
-            assert!(
-                tchunks.iter().any(|c| c.content.contains(row.as_str())),
-                "split row: {row}"
-            );
+            assert!(tchunks.iter().any(|c| c.content.contains(row.as_str())), "split row: {row}");
         }
     }
 
@@ -2403,27 +2299,16 @@ mod tests {
     fn table_with_caption_degrades_without_losing_content() {
         // one non-row line breaks the table shape: the block hard-splits,
         // but every cell's text still lands in some chunk.
-        let mut lines = vec![
-            "# Report".to_string(),
-            String::new(),
-            "Caption: quarterly costs".to_string(),
-        ];
+        let mut lines = vec!["# Report".to_string(), String::new(), "Caption: quarterly costs".to_string()];
         for i in 0..80 {
-            lines.push(format!(
-                "| Item {i:02} | value {i:02} padded to widen the row enough |"
-            ));
+            lines.push(format!("| Item {i:02} | value {i:02} padded to widen the row enough |"));
         }
         let doc = lines.join("\n");
         let (_, chunks) = chunk_document_with_sections(&doc);
-        assert!(chunks
-            .iter()
-            .any(|c| c.content.contains("Caption: quarterly costs")));
+        assert!(chunks.iter().any(|c| c.content.contains("Caption: quarterly costs")));
         for i in 0..80 {
             let needle = format!("Item {i:02}");
-            assert!(
-                chunks.iter().any(|c| c.content.contains(&needle)),
-                "{needle} missing"
-            );
+            assert!(chunks.iter().any(|c| c.content.contains(&needle)), "{needle} missing");
         }
     }
 
@@ -2484,10 +2369,7 @@ mod tests {
         // real numbered sections with body text always split
         let real = "8.1 Detection\nBody text about detection here.\n8.2 Prevention\nMore body text here.\n";
         let (secs3, _) = chunk_document_with_sections(real);
-        assert_eq!(
-            secs3.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
-            vec!["8.1 Detection", "8.2 Prevention"]
-        );
+        assert_eq!(secs3.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), vec!["8.1 Detection", "8.2 Prevention"]);
     }
 
     #[test]
@@ -2513,7 +2395,10 @@ mod tests {
         let text = "Contents\n\n8.1 Detection 23\n\n8.2 Prevention 24\n\n8.3 Response 25\n\nBody text here.\n";
         let (sections, _) = chunk_document_with_sections(text);
         let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
-        assert!(!titles.iter().any(|t| t.contains("23") || t.contains("24") || t.contains("25")), "sparse ghosts: {titles:?}");
+        assert!(
+            !titles.iter().any(|t| t.contains("23") || t.contains("24") || t.contains("25")),
+            "sparse ghosts: {titles:?}"
+        );
     }
 
     #[test]
@@ -2525,7 +2410,10 @@ mod tests {
         assert!(text.lines().nth(1).unwrap().len() > 80, "fixture must exceed the old raw cap");
         let (sections, _) = chunk_document_with_sections(&text);
         let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
-        assert!(!titles.iter().any(|t| t.contains("23") || t.contains("24") || t.contains("25")), "leader ghosts: {titles:?}");
+        assert!(
+            !titles.iter().any(|t| t.contains("23") || t.contains("24") || t.contains("25")),
+            "leader ghosts: {titles:?}"
+        );
     }
 
     #[test]
@@ -2555,5 +2443,4 @@ mod tests {
         let (secs_code, _) = chunk_for_doc_type("code", "lib.rs", code);
         assert!(secs_code.iter().any(|s| s.title == "fn f"));
     }
-
 }

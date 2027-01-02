@@ -105,7 +105,7 @@ export function onUnauthorized(listener: () => void): () => void {
 }
 
 /** The sign-in form's own calls: a 401 there is a wrong password, shown in the form. */
-const AUTH_FORM_PATHS = new Set(["/auth/login", "/auth/signup"]);
+const AUTH_FORM_PATHS = new Set(["/auth/login", "/auth/signup", "/auth/reset-password"]);
 
 function handleUnauthorized(path: string, res: Response): void {
   if (res.status !== 401 || AUTH_FORM_PATHS.has(path)) return;
@@ -137,19 +137,37 @@ export const authStatus = () => request<{ enabled: boolean }>("/auth/status");
 /** The signed-in account; a 401 here means the stored token is gone or expired. */
 export const authMe = () => request<AuthUser>("/auth/me");
 
-async function authForm(path: "/auth/login" | "/auth/signup", email: string, password: string): Promise<AuthUser> {
+async function authForm(
+  path: "/auth/login" | "/auth/signup",
+  email: string,
+  password: string,
+  inviteCode?: string,
+): Promise<AuthUser> {
+  const payload: Record<string, string> = { email, password };
+  if (inviteCode && inviteCode.trim()) payload.invite_code = inviteCode.trim();
   const session = await request<AuthSession>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(payload),
   });
   setAuthToken(session.access_token);
   return session.user;
 }
 
 export const signIn = (email: string, password: string) => authForm("/auth/login", email, password);
-/** Works only while the instance has no account (R50.2); after that a 403 says why. */
-export const createFirstAccount = (email: string, password: string) => authForm("/auth/signup", email, password);
+/** Creates the first admin account (R50.2), or joins with a Team invite code (R43.18). */
+export const createFirstAccount = (email: string, password: string, inviteCode?: string) =>
+  authForm("/auth/signup", email, password, inviteCode);
+/** R53.1: complete an admin-issued one-time password reset (`ac_rst_…`). */
+export async function resetPassword(email: string, resetCode: string, password: string): Promise<AuthUser> {
+  const session = await request<AuthSession>("/auth/reset-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, reset_code: resetCode.trim(), password }),
+  });
+  setAuthToken(session.access_token);
+  return session.user;
+}
 /** Tokens are stateless on the server: signing out forgets this browser's copy. */
 export const signOut = () => setAuthToken(null);
 
@@ -309,7 +327,8 @@ export const api = {
     }),
   revokeApiToken: (id: number) =>
     request<{ revoked: boolean }>(`/auth/tokens/${id}`, { method: "DELETE" }),
-  listInvites: () => request<TeamInvite[]>("/auth/invites"),
+  listInvites: () =>
+    request<{ invites: TeamInvite[] } | TeamInvite[]>("/auth/invites").then((r) => (Array.isArray(r) ? r : r.invites ?? [])),
   createInvite: (payload?: { role?: "member" | "admin"; expires_hours?: number }) =>
     request<CreatedTeamInvite>("/auth/invites", {
       method: "POST",
@@ -318,6 +337,21 @@ export const api = {
     }),
   deleteInvite: (id: number) =>
     request<{ deleted: boolean }>(`/auth/invites/${id}`, { method: "DELETE" }),
+  // R53.1: Team admin user lifecycle (list, role/deactivate, password-reset invite).
+  listUsers: () =>
+    request<{ users: import("./types").TeamUser[] }>("/auth/users").then((r) => r.users ?? []),
+  patchUser: (id: number, payload: { role?: "admin" | "member"; active?: boolean }) =>
+    request<import("./types").TeamUser>(`/auth/users/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  createResetInvite: (id: number, payload?: { expires_hours?: number }) =>
+    request<import("./types").CreatedPasswordReset>(`/auth/users/${id}/reset-invite`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    }),
 
   // R45.9: decision log + action tracker (same contract as the MCP tools).
   listDecisions: (f: DecisionFilters = {}) =>

@@ -18,9 +18,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{TestServer, action_doc, decision_doc};
+use common::{action_doc, decision_doc, TestServer};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// TEST-NET-1: unroutable, never localhost → an untrusted cloud answer URL.
 const CLOUD_URL: &str = "https://192.0.2.1";
@@ -42,7 +42,8 @@ struct Corpus {
 /// Three docs to mark (decision, actions, diagram with an image) and two
 /// plain ones, synced. Nothing is marked yet.
 async fn corpus(srv: &TestServer, name: &str, label: Option<&str>) -> (i64, Vec<(String, i64)>) {
-    let decision = decision_doc("Zorblax vault rotation", "We decided to rotate the zorblax vault keys monthly", "Zara");
+    let decision =
+        decision_doc("Zorblax vault rotation", "We decided to rotate the zorblax vault keys monthly", "Zara");
     let actions = action_doc("rotate the zorblax vault keys", "Zara");
     let diagram = "# Zorblax diagram\n\nThe zorblax rotation diagram: ![Zorblax rotation](img/rotation.png)\n";
     let plain = decision_doc("Quillfeather release", "We decided to ship the quillfeather release on Friday", "Quinn");
@@ -135,12 +136,16 @@ async fn assert_reads_gated(srv: &TestServer, c: &Corpus) {
     assert!(pub_body["refusal"].is_null(), "no oracle refusal on public_only search: {pub_body}");
     assert_eq!(pub_body["blocked"], 0, "no oracle blocked count on public_only search: {pub_body}");
     let pub_exact = post_json(srv, "/qa/search", json!({"query": MARK, "mode": "exact", "public_only": true})).await;
-    assert!(hit_items(&pub_exact, "hits").is_empty() && pub_exact["refusal"].is_null(), "exact public_only: {pub_exact}");
+    assert!(
+        hit_items(&pub_exact, "hits").is_empty() && pub_exact["refusal"].is_null(),
+        "exact public_only: {pub_exact}"
+    );
 
     let qa_body = post_json(srv, "/qa", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
     assert_eq!(qa_body["refusal"], "gated_provider", "/qa: {qa_body}");
     assert!(none_marked(&hit_items(&qa_body, "citations"), c), "/qa: {qa_body}");
-    let pub_qa = post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
+    let pub_qa =
+        post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
     assert!(pub_qa["refusal"].is_null(), "no oracle refusal on /qa/public: {pub_qa}");
     assert!(hit_items(&pub_qa, "citations").is_empty(), "/qa/public: {pub_qa}");
 
@@ -151,7 +156,11 @@ async fn assert_reads_gated(srv: &TestServer, c: &Corpus) {
     let only_marked = srv.get_json("/decisions?q=zorblax").await;
     assert_eq!(only_marked["refusal"], "gated_provider", "{only_marked}");
     let actions = srv.get_json("/actions?q=zorblax").await;
-    assert_eq!((actions["total"].as_u64(), actions["refusal"].as_str()), (Some(0), Some("gated_provider")), "{actions}");
+    assert_eq!(
+        (actions["total"].as_u64(), actions["refusal"].as_str()),
+        (Some(0), Some("gated_provider")),
+        "{actions}"
+    );
     assert!(actions["blocked"].as_u64().unwrap_or(0) >= 1, "{actions}");
     let media = srv.get(&format!("/media/{}", c.asset_uid)).await;
     assert_eq!(media.status(), StatusCode::FORBIDDEN);
@@ -178,7 +187,8 @@ async fn assert_reads_flow(srv: &TestServer, c: &Corpus) {
     let public = post_json(srv, "/qa/search", json!({"query": "zorblax vault rotation", "public_only": true})).await;
     assert!(none_marked(&hit_items(&public, "hits"), c), "{public}");
     assert!(public["refusal"].is_null() && public["blocked"] == 0, "no oracle on public_only search: {public}");
-    let asked = post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
+    let asked =
+        post_json(srv, "/qa/public", json!({"question": "How often are the zorblax vault keys rotated?"})).await;
     assert!(asked["refusal"].is_null(), "no oracle on /qa/public: {asked}");
     assert!(none_marked(&hit_items(&asked, "citations"), c), "{asked}");
     let decisions = srv.get_json("/decisions?q=zorblax").await;
@@ -190,7 +200,11 @@ async fn assert_reads_flow(srv: &TestServer, c: &Corpus) {
 }
 
 async fn events(srv: &TestServer, component: &str) -> Vec<Value> {
-    srv.get_json(&format!("/system/errors?component={component}&limit=200")).await.as_array().cloned().unwrap_or_default()
+    srv.get_json(&format!("/system/errors?component={component}&limit=200"))
+        .await
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[tokio::test]
@@ -362,7 +376,11 @@ async fn sensitive_override_skips_untrusted_embedder_on_backfill_and_ingest() {
     // Ingest: edit both kinds and re-sync — new marked chunks stay pending.
     let root = srv.work.path().join("embed");
     let decision = decision_doc("Zorblax vault rotation", "We decided to rotate the zorblax vault keys weekly", "Zara");
-    std::fs::write(root.join("zorblax-decision.md"), format!("{decision}\nZorblax backup vault follows the same rotation.\n")).unwrap();
+    std::fs::write(
+        root.join("zorblax-decision.md"),
+        format!("{decision}\nZorblax backup vault follows the same rotation.\n"),
+    )
+    .unwrap();
     let plain = decision_doc("Quillfeather release", "We decided to ship the quillfeather release on Monday", "Quinn");
     std::fs::write(root.join("quillfeather.md"), plain).unwrap();
     let calls_before = seen.lock().unwrap().len();

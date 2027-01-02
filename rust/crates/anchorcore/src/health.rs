@@ -19,8 +19,8 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
     // R48.1 + R51.11: read-only DB probe runs off the async executor; an
     // unopenable DB reports nothing (logged) rather than failing /health.
     let data_dir = state.data_dir.clone();
-    let (failing_sources, pending_embeddings) = tokio::task::spawn_blocking(move || {
-        match crate::common::try_open_data_db(&data_dir) {
+    let (failing_sources, pending_embeddings) =
+        tokio::task::spawn_blocking(move || match crate::common::try_open_data_db(&data_dir) {
             Ok(conn) => {
                 let failing = failing_sources(&conn);
                 let pending: i64 = conn
@@ -29,10 +29,9 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
                 (failing, pending)
             }
             Err(_) => (Vec::new(), 0),
-        }
-    })
-    .await
-    .unwrap_or_else(|_| (Vec::new(), 0));
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), 0));
 
     // Mirrors backend/app/status.py:19 ollama_reachable + answer_provider via SettingsService
     let readiness = crate::ollama::model_readiness(&state.settings).await;
@@ -75,9 +74,7 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
 }
 
 fn answer_provider(settings: &SettingsService) -> Value {
-    let base = settings
-        .get("answer_base_url", None)
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let base = settings.get("answer_base_url", None).unwrap_or_else(|| "https://api.openai.com/v1".to_string());
     let key = settings.get("answer_api_key", None).unwrap_or_default();
     if crate::common::provider_is_local(&base) {
         Value::String("ollama".to_string())
@@ -89,9 +86,9 @@ fn answer_provider(settings: &SettingsService) -> Value {
 }
 
 fn failing_sources(conn: &Connection) -> Vec<Value> {
-    let mut stmt = match conn.prepare(
-        "SELECT id, name, last_error, error_count FROM sources WHERE error_count > 0 AND enabled = 1",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT id, name, last_error, error_count FROM sources WHERE error_count > 0 AND enabled = 1")
+    {
         Ok(s) => s,
         Err(_) => return vec![],
     };

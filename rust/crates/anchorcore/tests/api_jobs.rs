@@ -89,10 +89,8 @@ async fn mid_sync_cancel_stops_within_one_call_and_keeps_partial_state() {
     let jid = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
 
     // three docs embed, the fourth embed call hangs in flight
-    wait_for("4th embed call in flight", Duration::from_secs(60), async || {
-        fake.calls.load(Ordering::SeqCst) >= 4
-    })
-    .await;
+    wait_for("4th embed call in flight", Duration::from_secs(60), async || fake.calls.load(Ordering::SeqCst) >= 4)
+        .await;
     let before: Value = srv.get_json(&format!("/sources/jobs/{jid}")).await;
     assert_eq!(before["status"], "running", "{before}");
     assert_eq!(before["processed"], 3, "{before}");
@@ -113,13 +111,21 @@ async fn mid_sync_cancel_stops_within_one_call_and_keeps_partial_state() {
 
     let job: Value = srv.get_json(&format!("/sources/jobs/{jid}")).await;
     assert_eq!(job["status"], "cancelled", "{job}");
-    assert_eq!((job["processed"].as_i64(), job["total"].as_i64()), (Some(3), Some(12)), "processed count preserved: {job}");
+    assert_eq!(
+        (job["processed"].as_i64(), job["total"].as_i64()),
+        (Some(3), Some(12)),
+        "processed count preserved: {job}"
+    );
     assert!(job["finished_at"].is_string(), "{job}");
 
     // partial ingestion is kept: the three finished docs stay processed
     let done: i64 = srv
         .db()
-        .query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND processed_hash IS NOT NULL", [sid], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND processed_hash IS NOT NULL",
+            [sid],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(done, 3);
 
@@ -132,7 +138,11 @@ async fn mid_sync_cancel_stops_within_one_call_and_keeps_partial_state() {
     assert_eq!(next["status"], "done", "{next}");
     let done: i64 = srv
         .db()
-        .query_row("SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND processed_hash IS NOT NULL", [sid], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM ingested_items WHERE source_id=?1 AND processed_hash IS NOT NULL",
+            [sid],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(done, 12);
 }

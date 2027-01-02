@@ -43,10 +43,7 @@ pub const EMBEDDED_SCHEME: &str = "embedded:";
 const CONTEXT_CHARS: usize = 240;
 
 pub fn max_bytes(settings: &crate::settings::SettingsService, conn: &Connection) -> u64 {
-    settings
-        .get("asset_max_bytes", Some(conn))
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MAX_BYTES)
+    settings.get("asset_max_bytes", Some(conn)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_MAX_BYTES)
 }
 
 fn ext_of(path: &Path) -> String {
@@ -223,7 +220,11 @@ fn scan_line(line: &str, offset: usize, out: &mut Vec<ImageRef>) {
         out.push(ImageRef {
             src: src.to_string(),
             alt: c.name("alt").map(|s| s.as_str().trim().to_string()).unwrap_or_default(),
-            caption: c.name("title").or_else(|| c.name("title2")).map(|s| s.as_str().trim().to_string()).unwrap_or_default(),
+            caption: c
+                .name("title")
+                .or_else(|| c.name("title2"))
+                .map(|s| s.as_str().trim().to_string())
+                .unwrap_or_default(),
             span: (offset + m.start(), offset + m.end()),
         });
     }
@@ -252,7 +253,11 @@ fn context_for(chunk_path: &str, text: &str, span: (usize, usize)) -> String {
     let window = md_image_re().replace_all(&window, " ");
     let window = html_img_re().replace_all(&window, " ");
     // A window edge can cut a ref in half; its fragments are not context.
-    let window = window.split_whitespace().filter(|w| !w.contains(EMBEDDED_SCHEME) && !w.contains("](")).collect::<Vec<_>>().join(" ");
+    let window = window
+        .split_whitespace()
+        .filter(|w| !w.contains(EMBEDDED_SCHEME) && !w.contains("]("))
+        .collect::<Vec<_>>()
+        .join(" ");
     match (chunk_path.trim().is_empty(), window.is_empty()) {
         (true, _) => window,
         (false, true) => chunk_path.trim().to_string(),
@@ -316,9 +321,7 @@ fn resolve_data_uri(rest: &str, cap: u64) -> Option<Resolved> {
     if !meta.ends_with(";base64") {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.split_whitespace().collect::<String>())
-        .ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.split_whitespace().collect::<String>()).ok()?;
     let info = sniff(&bytes)?;
     let size = bytes.len() as u64;
     Some(Resolved { bytes: (size <= cap).then_some(bytes), size, ref_path: String::new(), info })
@@ -484,7 +487,14 @@ fn host_chunks(conn: &Connection, item_id: i64) -> Result<Vec<HostChunk>, String
 /// the write transaction opens (single-writer rule). `package` is the
 /// document's Office package when it is held in memory (Drive, R46.15);
 /// otherwise `embedded:` markers read it from `place.doc` (folder).
-pub fn store_embedded(conn: &Connection, source_id: i64, item_id: i64, place: Option<&DocPlace>, package: Option<&[u8]>, cap: u64) -> Result<usize, String> {
+pub fn store_embedded(
+    conn: &Connection,
+    source_id: i64,
+    item_id: i64,
+    place: Option<&DocPlace>,
+    package: Option<&[u8]>,
+    cap: u64,
+) -> Result<usize, String> {
     let item_uid: String = conn
         .query_row("SELECT COALESCE(uid, '') FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
@@ -544,7 +554,8 @@ pub fn store_embedded(conn: &Connection, source_id: i64, item_id: i64, place: Op
 /// overlapping chunk windows must not exceed. Empty when the item keeps no
 /// text (the cap then does not apply).
 fn ref_counts(conn: &Connection, item_id: i64) -> HashMap<String, usize> {
-    let text: String = conn.query_row("SELECT text FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0)).unwrap_or_default();
+    let text: String =
+        conn.query_row("SELECT text FROM ingested_items WHERE id=?1", [item_id], |r| r.get(0)).unwrap_or_default();
     let mut out = HashMap::new();
     for r in scan_refs(&text) {
         *out.entry(r.src).or_default() += 1;
@@ -558,7 +569,11 @@ fn ref_counts(conn: &Connection, item_id: i64) -> HashMap<String, usize> {
 fn pdf_ref_pages(conn: &Connection, item_id: i64) -> HashMap<(String, usize), (u32, bool)> {
     let needle = format!("{EMBEDDED_SCHEME}{}", crate::pdf_images::PART_PREFIX);
     let text: Option<String> = conn
-        .query_row("SELECT text FROM ingested_items WHERE id=?1 AND instr(text, ?2) > 0", params![item_id, needle], |r| r.get(0))
+        .query_row(
+            "SELECT text FROM ingested_items WHERE id=?1 AND instr(text, ?2) > 0",
+            params![item_id, needle],
+            |r| r.get(0),
+        )
         .ok();
     let mut out = HashMap::new();
     let Some(text) = text else { return out };
@@ -566,7 +581,10 @@ fn pdf_ref_pages(conn: &Connection, item_id: i64) -> HashMap<(String, usize), (u
     let mut page = 0u32;
     let mut block = String::new();
     let mut pending: Vec<(String, usize)> = Vec::new();
-    let flush = |page: u32, block: &str, pending: &mut Vec<(String, usize)>, out: &mut HashMap<(String, usize), (u32, bool)>| {
+    let flush = |page: u32,
+                 block: &str,
+                 pending: &mut Vec<(String, usize)>,
+                 out: &mut HashMap<(String, usize), (u32, bool)>| {
         let words = has_words(block, &scan_refs(block));
         for key in pending.drain(..) {
             out.insert(key, (page, words));
@@ -660,9 +678,8 @@ impl Packages<'_> {
 
 fn write_embedded(conn: &Connection, source_id: i64, item_id: i64, rows: &[AssetRow], cap: u64) -> Result<(), String> {
     let keep: HashSet<&str> = rows.iter().map(|r| r.uid.as_str()).collect();
-    let mut stmt = conn
-        .prepare("SELECT id, uid FROM assets WHERE item_id=?1 AND origin='embed'")
-        .map_err(|e| e.to_string())?;
+    let mut stmt =
+        conn.prepare("SELECT id, uid FROM assets WHERE item_id=?1 AND origin='embed'").map_err(|e| e.to_string())?;
     let stale: Vec<i64> = stmt
         .query_map([item_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?
@@ -745,7 +762,8 @@ pub struct AssetRef {
     pub url: Option<String>,
 }
 
-const REF_COLUMNS: &str = "uid, alt, CASE WHEN manual_caption <> '' THEN manual_caption ELSE caption END, mime, w, h, bytes_hash IS NOT NULL";
+const REF_COLUMNS: &str =
+    "uid, alt, CASE WHEN manual_caption <> '' THEN manual_caption ELSE caption END, mime, w, h, bytes_hash IS NOT NULL";
 
 fn ref_row(r: &rusqlite::Row) -> rusqlite::Result<AssetRef> {
     let uid: String = r.get(0)?;
@@ -840,7 +858,8 @@ mod tests {
         let gif = b"GIF89a\x40\x01\xF0\x00rest";
         assert_eq!(sniff(gif), Some(ImageInfo { mime: "image/gif", w: Some(320), h: Some(240) }));
         // JPEG: SOI, APP0 (len 4), SOF0 with h=480 w=640.
-        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80];
+        let jpg =
+            [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80];
         assert_eq!(sniff(&jpg), Some(ImageInfo { mime: "image/jpeg", w: Some(640), h: Some(480) }));
         let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
         webp.extend_from_slice(&[0; 8]);
@@ -857,8 +876,12 @@ mod tests {
         assert_eq!(quoted.iter().map(|r| r.caption.as_str()).collect::<Vec<_>>(), vec!["Bob's screen", "say \"hi\""]);
         let text = "Intro ![Login screen](img/login.png \"The login\") and <img src='a b.png' alt=\"Chart\">\n```\n![not](code.png)\n```\n![x](<with space.png>)\n";
         let refs = scan_refs(text);
-        let got: Vec<(&str, &str, &str)> = refs.iter().map(|r| (r.src.as_str(), r.alt.as_str(), r.caption.as_str())).collect();
-        assert_eq!(got, vec![("img/login.png", "Login screen", "The login"), ("a b.png", "Chart", ""), ("with space.png", "x", "")]);
+        let got: Vec<(&str, &str, &str)> =
+            refs.iter().map(|r| (r.src.as_str(), r.alt.as_str(), r.caption.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![("img/login.png", "Login screen", "The login"), ("a b.png", "Chart", ""), ("with space.png", "x", "")]
+        );
         assert_eq!(&text[refs[0].span.0..refs[0].span.1], "![Login screen](img/login.png \"The login\")");
     }
 
@@ -866,7 +889,10 @@ mod tests {
     fn context_strips_image_syntax_and_keeps_breadcrumb() {
         let text = "Before the picture. ![a](b.png) After it, more words.";
         let r = &scan_refs(text)[0];
-        assert_eq!(context_for("Guide > Login", text, r.span), "Guide > Login — Before the picture. After it, more words.");
+        assert_eq!(
+            context_for("Guide > Login", text, r.span),
+            "Guide > Login — Before the picture. After it, more words."
+        );
         assert_eq!(context_for("", text, r.span), "Before the picture. After it, more words.");
     }
 

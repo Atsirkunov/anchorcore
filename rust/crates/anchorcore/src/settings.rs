@@ -14,6 +14,9 @@ pub const POLL_SETTING_KEYS: &[(&str, &str, i64)] = &[
     ("miro", "miro_poll_minutes", 60),
     ("rest", "rest_poll_minutes", 60),
     ("github", "github_poll_minutes", 15),
+    ("notion", "notion_poll_minutes", 30),
+    ("confluence", "confluence_poll_minutes", 30),
+    ("slack", "slack_poll_minutes", 15),
 ];
 
 pub fn is_poll_setting_key(key: &str) -> bool {
@@ -54,6 +57,9 @@ pub const SETTING_KEYS: &[&str] = &[
     "miro_poll_minutes",
     "rest_poll_minutes",
     "github_poll_minutes",
+    "notion_poll_minutes",
+    "confluence_poll_minutes",
+    "slack_poll_minutes",
 ];
 pub const SECRET_KEYS: &[&str] = &["answer_api_key", "embed_api_key"];
 pub const ALL_KEYS: &[&str] = &[
@@ -79,6 +85,9 @@ pub const ALL_KEYS: &[&str] = &[
     "miro_poll_minutes",
     "rest_poll_minutes",
     "github_poll_minutes",
+    "notion_poll_minutes",
+    "confluence_poll_minutes",
+    "slack_poll_minutes",
     "answer_api_key",
     "embed_api_key",
 ];
@@ -87,19 +96,31 @@ pub const SECRET_PREFIX: &str = "app:";
 /// can no longer show or clear doesn't linger in the keychain.
 const RETIRED_SECRET_KEYS: &[&str] = &["classifier_api_key"];
 
-/// R45.2: who writes answers. `agent` — the user's AI agent (MCP or the
-/// REST skill) composes from cited passages and the server runs no chat
-/// model on the answer path; `local` — the configured answer model
-/// composes (today's behavior, and the default so upgrades don't change).
+/// R45.2 / R53.2: who writes answers.
+///
+/// - `agent` — the user's AI agent (MCP or the REST skill) composes from cited
+///   passages and the server runs no chat model on the answer path.
+/// - `model` — the configured answer model composes (local Ollama or a BYO
+///   OpenAI-compatible cloud API; the default so upgrades keep answering).
+///
+/// `"local"` is accepted as a backwards-compatible alias for `"model"` on
+/// `PUT /settings`, env vars, and existing DB rows so older clients never break.
 pub const LLM_MODE_AGENT: &str = "agent";
-pub const LLM_MODE_LOCAL: &str = "local";
+pub const LLM_MODE_MODEL: &str = "model";
+pub const LLM_MODE_LOCAL_ALIAS: &str = "local";
 
-/// Effective `llm_mode`: anything but `agent` reads as `local`.
-pub fn llm_mode(settings: &SettingsService) -> &'static str {
-    match settings.get("llm_mode", None) {
+/// Canonicalize `llm_mode`: `"agent"` stays `"agent"`; `"model"`, legacy
+/// `"local"`, or unset read as `"model"`.
+pub fn normalize_llm_mode(raw: Option<&str>) -> &'static str {
+    match raw {
         Some(v) if v.trim().eq_ignore_ascii_case(LLM_MODE_AGENT) => LLM_MODE_AGENT,
-        _ => LLM_MODE_LOCAL,
+        _ => LLM_MODE_MODEL,
     }
+}
+
+/// Effective `llm_mode`: anything but `agent` reads as `model`.
+pub fn llm_mode(settings: &SettingsService) -> &'static str {
+    normalize_llm_mode(settings.get("llm_mode", None).as_deref())
 }
 
 pub fn is_agent_mode(settings: &SettingsService) -> bool {
@@ -110,27 +131,40 @@ pub fn is_agent_mode(settings: &SettingsService) -> bool {
 /// serves, else the built-in model once downloaded — `embedder::resolve_provider`).
 pub const EMBED_PROVIDERS: &[&str] = &["auto", "builtin", "ollama"];
 
-/// R45.2/R45.4/R52.4: reject values the effective read would silently coerce.
+/// R45.2/R45.4/R52.4/R53.2: reject values the effective read would silently coerce.
 fn invalid_value(key: &str, value: &Value) -> Option<String> {
     if is_poll_setting_key(key) {
         let s = match value {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
-            _ => return Some(format!("{key} must be an integer between 0 and {MAX_POLL_MINUTES} (0 disables polling)")),
+            _ => {
+                return Some(format!("{key} must be an integer between 0 and {MAX_POLL_MINUTES} (0 disables polling)"))
+            }
         };
         return validate_poll_minutes_str(&s, key).err();
     }
-    let allowed: &[&str] = match key {
-        "llm_mode" => &[LLM_MODE_AGENT, LLM_MODE_LOCAL],
-        "embed_provider" => EMBED_PROVIDERS,
-        _ => return None,
-    };
     let v = value.as_str().map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    if v.is_empty() || allowed.contains(&v.as_str()) {
+    if v.is_empty() {
         return None;
     }
-    let quoted: Vec<String> = allowed.iter().map(|a| format!("'{a}'")).collect();
-    Some(format!("{key} must be one of {}", quoted.join(", ")))
+    match key {
+        "llm_mode" => {
+            if v == LLM_MODE_AGENT || v == LLM_MODE_MODEL || v == LLM_MODE_LOCAL_ALIAS {
+                None
+            } else {
+                Some(format!("llm_mode must be one of '{LLM_MODE_AGENT}', '{LLM_MODE_MODEL}'"))
+            }
+        }
+        "embed_provider" => {
+            if EMBED_PROVIDERS.contains(&v.as_str()) {
+                None
+            } else {
+                let quoted: Vec<String> = EMBED_PROVIDERS.iter().map(|a| format!("'{a}'")).collect();
+                Some(format!("{key} must be one of {}", quoted.join(", ")))
+            }
+        }
+        _ => None,
+    }
 }
 static DOTENV_LOADED: OnceLock<()> = OnceLock::new();
 
@@ -195,12 +229,9 @@ fn env_value(key: &str) -> Option<String> {
         "asset_max_bytes" => Some(crate::assets::DEFAULT_MAX_BYTES.to_string()),
         // R45.1/R45.18: ingest never calls a chat model.
         "extract_entities" => Some("rules".to_string()),
-        "llm_mode" => Some(LLM_MODE_LOCAL.to_string()),
+        "llm_mode" => Some(LLM_MODE_MODEL.to_string()),
         "embed_provider" => Some("auto".to_string()),
-        _ => POLL_SETTING_KEYS
-            .iter()
-            .find(|(_, k, _)| *k == key)
-            .map(|(_, _, default)| default.to_string()),
+        _ => POLL_SETTING_KEYS.iter().find(|(_, k, _)| *k == key).map(|(_, _, default)| default.to_string()),
     }
 }
 
@@ -234,11 +265,7 @@ pub struct SettingsService {
 
 impl SettingsService {
     pub fn new(secrets: SecretStore) -> Self {
-        Self {
-            secrets,
-            cache: RwLock::new(HashMap::new()),
-            data_dir: RwLock::new(None),
-        }
+        Self { secrets, cache: RwLock::new(HashMap::new()), data_dir: RwLock::new(None) }
     }
 
     /// Pin the data dir for DB-backed reads (called once at startup).
@@ -278,19 +305,13 @@ impl SettingsService {
         // non-secret: check DB first if conn provided, else cache
         if let Some(c) = conn {
             let resolved = non_empty(db_value(c, key).or_else(|| env_value(key)));
-            return if key == "ollama_base_url" {
-                guard_test_ollama_url(resolved)
-            } else {
-                resolved
-            };
+            return if key == "ollama_base_url" { guard_test_ollama_url(resolved) } else { resolved };
         }
         self.cached_get(key)
     }
 
     pub fn get_float(&self, key: &str, default: f64) -> f64 {
-        self.get(key, None)
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(default)
+        self.get(key, None).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default)
     }
 
     pub fn snapshot(&self, conn: Option<&Connection>) -> serde_json::Value {
@@ -298,7 +319,12 @@ impl SettingsService {
         for &k in SETTING_KEYS.iter().chain(SECRET_KEYS.iter()) {
             let v = self.get(k, conn);
             if SECRET_KEYS.contains(&k) {
-                out.insert(k.to_string(), serde_json::Value::String(if v.is_some() { "***set***".to_string() } else { "".to_string() }));
+                out.insert(
+                    k.to_string(),
+                    serde_json::Value::String(if v.is_some() { "***set***".to_string() } else { "".to_string() }),
+                );
+            } else if k == "llm_mode" {
+                out.insert(k.to_string(), serde_json::Value::String(normalize_llm_mode(v.as_deref()).to_string()));
             } else {
                 out.insert(k.to_string(), serde_json::Value::String(v.unwrap_or_default()));
             }
@@ -307,7 +333,11 @@ impl SettingsService {
     }
 
     pub fn set(&self, key: &str, value: &str, conn: &Connection) -> Result<(), String> {
-        let v = value.trim();
+        let v = if key == "llm_mode" && value.trim().eq_ignore_ascii_case(LLM_MODE_LOCAL_ALIAS) {
+            LLM_MODE_MODEL
+        } else {
+            value.trim()
+        };
         if !is_stored_key(key) && !SECRET_KEYS.contains(&key) {
             tracing::warn!("ignoring unknown setting key '{}'", key);
             return Ok(());
@@ -334,25 +364,14 @@ impl SettingsService {
             return Ok(());
         }
         // DB override
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM app_settings WHERE key = ?1",
-                rusqlite::params![key],
-                |_| Ok(()),
-            )
-            .is_ok();
+        let exists: bool =
+            conn.query_row("SELECT 1 FROM app_settings WHERE key = ?1", rusqlite::params![key], |_| Ok(())).is_ok();
         if exists {
-            conn.execute(
-                "UPDATE app_settings SET value = ?1 WHERE key = ?2",
-                rusqlite::params![v, key],
-            )
-            .map_err(|e| e.to_string())?;
+            conn.execute("UPDATE app_settings SET value = ?1 WHERE key = ?2", rusqlite::params![v, key])
+                .map_err(|e| e.to_string())?;
         } else {
-            conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)",
-                rusqlite::params![key, v],
-            )
-            .map_err(|e| e.to_string())?;
+            conn.execute("INSERT INTO app_settings (key, value) VALUES (?1, ?2)", rusqlite::params![key, v])
+                .map_err(|e| e.to_string())?;
         }
         self.invalidate(key);
         tracing::info!("setting {} updated", key);
@@ -363,7 +382,8 @@ impl SettingsService {
         if SECRET_KEYS.contains(&key) {
             self.secrets.delete(&format!("{}{}", SECRET_PREFIX, key));
         } else {
-            conn.execute("DELETE FROM app_settings WHERE key = ?1", rusqlite::params![key]).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM app_settings WHERE key = ?1", rusqlite::params![key])
+                .map_err(|e| e.to_string())?;
         }
         self.invalidate(key);
         Ok(())
@@ -415,12 +435,8 @@ impl SettingsService {
 }
 
 fn db_value(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM app_settings WHERE key = ?1",
-        rusqlite::params![key],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
+    conn.query_row("SELECT value FROM app_settings WHERE key = ?1", rusqlite::params![key], |r| r.get::<_, String>(0))
+        .ok()
 }
 
 // --- HTTP handlers (R6.1) ---
@@ -442,10 +458,7 @@ pub async fn get_handler(State(state): State<AppState>) -> Json<Value> {
     Json(result)
 }
 
-const URL_SECRET_PAIRS: &[(&str, &str)] = &[
-    ("answer_base_url", "answer_api_key"),
-    ("embed_base_url", "embed_api_key"),
-];
+const URL_SECRET_PAIRS: &[(&str, &str)] = &[("answer_base_url", "answer_api_key"), ("embed_base_url", "embed_api_key")];
 
 fn value_as_trimmed_string(v: Option<&Value>) -> String {
     match v {
@@ -468,15 +481,8 @@ fn check_url_secret_pair(
     if !obj.contains_key(url_key) {
         return Ok(false);
     }
-    let old_url = settings
-        .get(url_key, Some(conn))
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    let new_url = value_as_trimmed_string(obj.get(url_key))
-        .trim_end_matches('/')
-        .to_string();
+    let old_url = settings.get(url_key, Some(conn)).unwrap_or_default().trim().trim_end_matches('/').to_string();
+    let new_url = value_as_trimmed_string(obj.get(url_key)).trim_end_matches('/').to_string();
     if old_url == new_url || settings.get(secret_key, Some(conn)).is_none() {
         return Ok(false);
     }
@@ -527,12 +533,7 @@ pub async fn put_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let obj = match payload.as_object() {
         Some(m) => m.clone(),
-        None => {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({"detail": "invalid payload"})),
-            ))
-        }
+        None => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"detail": "invalid payload"})))),
     };
     let unknown: Vec<String> = obj.keys().filter(|k| !ALL_KEYS.contains(&k.as_str())).cloned().collect();
     if !unknown.is_empty() {
@@ -566,11 +567,7 @@ pub async fn test_connection_handler(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let provider = payload
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ollama")
-        .to_string();
+    let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("ollama").to_string();
     match provider.as_str() {
         "ollama" => Ok(Json(test_ollama(&state.settings).await)),
         "embedder" => Ok(Json(test_embedder(&state.settings).await)),
@@ -599,9 +596,7 @@ fn connect_timeout() -> std::time::Duration {
 }
 
 async fn test_ollama(settings: &SettingsService) -> Value {
-    let base = settings
-        .get("ollama_base_url", None)
-        .unwrap_or_else(|| "http://localhost:11434".to_string());
+    let base = settings.get("ollama_base_url", None).unwrap_or_else(|| "http://localhost:11434".to_string());
     let url = format!("{}/api/tags", base.trim_end_matches('/'));
     let is_local = crate::common::provider_is_local(&base);
     if let Err(e) = crate::common::check_egress_url_with_loopback(&url, is_local) {
@@ -632,7 +627,9 @@ async fn test_ollama(settings: &SettingsService) -> Value {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(|n| n.split(':').next().unwrap_or(n).to_string()))
+                .filter_map(|m| {
+                    m.get("name").and_then(|n| n.as_str()).map(|n| n.split(':').next().unwrap_or(n).to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -643,10 +640,7 @@ async fn test_ollama(settings: &SettingsService) -> Value {
         .next()
         .unwrap_or("nomic-embed-text")
         .to_string();
-    let missing: Vec<String> = [embed]
-        .into_iter()
-        .filter(|m| !models.contains(m))
-        .collect();
+    let missing: Vec<String> = [embed].into_iter().filter(|m| !models.contains(m)).collect();
     if !missing.is_empty() {
         return serde_json::json!({"ok": false, "provider": "ollama", "message": format!("reachable; models missing: {} (run: ollama pull {})", missing.join(", "), missing.join(" && ollama pull "))});
     }
@@ -674,7 +668,9 @@ async fn test_embedder(settings: &SettingsService) -> Value {
         .build()
     {
         Ok(c) => c,
-        Err(e) => return serde_json::json!({"ok": false, "provider": "embedder", "message": format!("request failed: {}", e)}),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "provider": "embedder", "message": format!("request failed: {}", e)})
+        }
     };
     let mut req = client.post(&url).json(&serde_json::json!({
         "model": model,
@@ -684,8 +680,12 @@ async fn test_embedder(settings: &SettingsService) -> Value {
         req = req.header("Authorization", format!("Bearer {}", api_key));
     }
     match req.send().await {
-        Ok(r) if r.status().is_success() => serde_json::json!({"ok": true, "provider": "embedder", "message": "embedding provider responds"}),
-        Ok(r) => serde_json::json!({"ok": false, "provider": "embedder", "message": format!("request failed: status {}", r.status())}),
+        Ok(r) if r.status().is_success() => {
+            serde_json::json!({"ok": true, "provider": "embedder", "message": "embedding provider responds"})
+        }
+        Ok(r) => {
+            serde_json::json!({"ok": false, "provider": "embedder", "message": format!("request failed: status {}", r.status())})
+        }
         Err(e) => serde_json::json!({"ok": false, "provider": "embedder", "message": format!("request failed: {}", e)}),
     }
 }
@@ -710,7 +710,9 @@ async fn test_answer(settings: &SettingsService) -> Value {
         .build()
     {
         Ok(c) => c,
-        Err(e) => return serde_json::json!({"ok": false, "provider": "answer", "message": format!("request failed: {}", e)}),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "provider": "answer", "message": format!("request failed: {}", e)})
+        }
     };
     let ollama_base = settings.get("ollama_base_url", None);
     // R30.6: same request shape as the answer path (native + num_ctx for a local Ollama).
@@ -725,7 +727,9 @@ async fn test_answer(settings: &SettingsService) -> Value {
         ollama_base: ollama_base.as_deref(),
     };
     match crate::llm_chat::ping(&spec, &client).await {
-        Ok(()) => serde_json::json!({"ok": true, "provider": "answer", "message": format!("model '{}' responds", model)}),
+        Ok(()) => {
+            serde_json::json!({"ok": true, "provider": "answer", "message": format!("model '{}' responds", model)})
+        }
         Err(message) => serde_json::json!({"ok": false, "provider": "answer", "message": message}),
     }
 }
@@ -745,8 +749,9 @@ mod tests {
     }
 
     #[test]
-    fn llm_mode_defaults_local_and_validates() {
-        // R45.2: upgrades keep today's behavior; only "agent" switches.
+    fn llm_mode_defaults_model_accepts_legacy_local_and_validates() {
+        // R45.2 / R53.2: upgrades keep answering with the configured model;
+        // "local" remains a backwards-compatible alias that canonicalizes to "model".
         let saved = std::env::var("ANCHOR_LLM_MODE").ok();
         std::env::remove_var("ANCHOR_LLM_MODE");
         let dir = tempdir().unwrap();
@@ -755,13 +760,17 @@ mod tests {
         svc.set_data_dir(dir.path());
         let conn = Connection::open(dir.path().join("anchorcore.db")).unwrap();
         conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
-        assert_eq!(llm_mode(&svc), LLM_MODE_LOCAL);
+        assert_eq!(llm_mode(&svc), LLM_MODE_MODEL);
         svc.set("llm_mode", "Agent", &conn).unwrap();
         assert_eq!(llm_mode(&svc), LLM_MODE_AGENT);
         assert!(is_agent_mode(&svc));
+        svc.set("llm_mode", "local", &conn).unwrap();
+        assert_eq!(llm_mode(&svc), LLM_MODE_MODEL);
+        assert_eq!(svc.snapshot(Some(&conn))["llm_mode"], "model");
         svc.set("llm_mode", "", &conn).unwrap();
-        assert_eq!(llm_mode(&svc), LLM_MODE_LOCAL);
+        assert_eq!(llm_mode(&svc), LLM_MODE_MODEL);
         assert!(invalid_value("llm_mode", &serde_json::json!("agent")).is_none());
+        assert!(invalid_value("llm_mode", &serde_json::json!("model")).is_none());
         assert!(invalid_value("llm_mode", &serde_json::json!("local")).is_none());
         assert!(invalid_value("llm_mode", &serde_json::json!("")).is_none());
         assert!(invalid_value("llm_mode", &serde_json::json!("cloud")).is_some());
@@ -789,18 +798,14 @@ mod tests {
         let svc = SettingsService::new(store);
         svc.set_data_dir(dir.path());
         let conn = Connection::open(dir.path().join("anchorcore.db")).unwrap();
-        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", [])
-            .unwrap();
-        conn.execute("INSERT INTO app_settings (key, value) VALUES ('embed_base_url', '')", [])
-            .unwrap();
+        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
+        conn.execute("INSERT INTO app_settings (key, value) VALUES ('embed_base_url', '')", []).unwrap();
         // conn path, cache-miss path and cache-hit path all agree: empty == unset
         assert_eq!(svc.get("embed_base_url", Some(&conn)), None);
         assert_eq!(svc.get("embed_base_url", None), None);
         assert_eq!(svc.get("embed_base_url", None), None);
         // the consumer chain falls back to the shared Ollama base
-        let base = svc
-            .get("embed_base_url", None)
-            .or_else(|| svc.get("ollama_base_url", None));
+        let base = svc.get("embed_base_url", None).or_else(|| svc.get("ollama_base_url", None));
         assert_eq!(base, Some("http://localhost:11434".to_string()));
         if let Some(v) = saved_embed {
             std::env::set_var("ANCHOR_EMBED_BASE_URL", v);
@@ -821,22 +826,12 @@ mod tests {
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = SettingsService::new(store);
         let conn = Connection::open(dir.path().join("t.db")).unwrap();
-        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", [])
-            .unwrap();
-        svc.set("embed_base_url", "http://example.test/v1", &conn)
-            .unwrap();
-        assert_eq!(
-            svc.get("embed_base_url", Some(&conn)),
-            Some("http://example.test/v1".to_string())
-        );
+        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
+        svc.set("embed_base_url", "http://example.test/v1", &conn).unwrap();
+        assert_eq!(svc.get("embed_base_url", Some(&conn)), Some("http://example.test/v1".to_string()));
         svc.set("embed_base_url", "", &conn).unwrap();
-        let row: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_settings WHERE key = 'embed_base_url'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
+        let row: Option<String> =
+            conn.query_row("SELECT value FROM app_settings WHERE key = 'embed_base_url'", [], |r| r.get(0)).ok();
         assert_eq!(row, None);
         assert_eq!(svc.get("embed_base_url", Some(&conn)), None);
         if let Some(v) = saved {
@@ -866,8 +861,7 @@ mod tests {
         let store = crate::secrets::SecretStore::new(dir.path().join("secrets.enc"));
         let svc = SettingsService::new(store);
         let conn = Connection::open(dir.path().join("t.db")).unwrap();
-        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", [])
-            .unwrap();
+        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
         svc.set("ollama_base_url", "http://localhost:1", &conn).unwrap();
         let got = svc.get("ollama_base_url", Some(&conn));
         if let Some(v) = saved {

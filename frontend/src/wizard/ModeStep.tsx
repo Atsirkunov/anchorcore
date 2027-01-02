@@ -27,13 +27,13 @@ const CHOICES: { id: AnswerChoice; llmMode: LlmMode; title: string; body: string
   },
   {
     id: "local",
-    llmMode: "local",
+    llmMode: "model",
     title: "A local model on this computer (Ollama)",
     body: "AnchorCore writes answers privately on this machine with an Ollama model sized to your RAM.",
   },
   {
     id: "cloud",
-    llmMode: "local",
+    llmMode: "model",
     title: "My own cloud AI (OpenAI-compatible)",
     body: "Bring your own OpenAI-compatible API key (OpenAI, OpenRouter, Azure, Together…). Sensitive sources stay local unless you allow them.",
   },
@@ -85,7 +85,7 @@ export function ModeStep({ state, mode, embedModel, onMode, recheck }: Props) {
 
   function selectChoice(next: AnswerChoice) {
     setCloudPicked(next === "cloud");
-    onMode(next === "agent" ? "agent" : "local");
+    onMode(next === "agent" ? "agent" : "model");
   }
 
   async function saveCloudEndpoint() {
@@ -93,7 +93,7 @@ export function ModeStep({ state, mode, embedModel, onMode, recheck }: Props) {
     setCloudMsg(null);
     try {
       const payload: Partial<AppSettings> = {
-        llm_mode: "local",
+        llm_mode: "model",
         answer_base_url: cloudBase.trim() || "https://api.openai.com/v1",
         answer_model: cloudModel.trim() || "gpt-4o-mini",
       };

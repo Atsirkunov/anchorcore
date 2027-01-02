@@ -125,18 +125,18 @@ sequenceDiagram
     participant C as UI / agent
     participant A as AnchorCore
     participant E as Embedder
-    participant M as Answer model (local mode only)
+    participant M as Answer model (model mode only)
 
     C->>A: question (+ history, project scope)
     A->>A: scope → source ids; label gate
-    A->>A: follow-up rewrite (local mode, pronoun-only)
+    A->>A: follow-up rewrite (model mode, pronoun-only)
     A->>E: embed query (if an embedder is configured)
     A->>A: TOC-or-flat legs (vector scan + FTS5) → RRF
     A->>A: age decay · per-file cap · live-first · authority tiers
     A->>A: cut + type/keyword slots · filename boost · relevance gate
     alt agent mode
         A-->>C: cited evidence (mode: agent_compose) — the agent writes the answer
-    else local mode
+    else model mode
         A->>M: answer prompt with cited sections
         M-->>A: answer
         A-->>C: answer + citations
@@ -145,7 +145,7 @@ sequenceDiagram
 
 - **Fusion** is reciprocal-rank: `score = Σ weight / (60 + rank)` — never raw scores. Reordering happens
   after fusion.
-- **Local-mode chat calls** (answer, follow-up rewrite, acronym expansion, the settings ping) go through
+- **Model-mode chat calls** (answer, follow-up rewrite, acronym expansion, the settings ping) go through
   `llm_chat.rs`. A loopback Ollama (port 11434, or the `ollama_base_url` root) gets native `/api/chat`
   with `options.num_ctx` pinned to 8192 (`ANCHOR_OLLAMA_NUM_CTX` overrides); every other provider keeps
   `{base}/chat/completions` unchanged. Agent mode makes no chat call.

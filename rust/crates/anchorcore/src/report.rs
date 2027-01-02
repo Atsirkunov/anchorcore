@@ -16,7 +16,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
-use axum::{extract::{Query, State}, http::StatusCode, Json};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    Json,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -177,11 +181,14 @@ pub fn item_pseudonyms(items_in_order: &[Option<i64>]) -> HashMap<Option<i64>, S
     let mut next = 1usize;
     for item in items_in_order {
         if !map.contains_key(item) {
-            let label = item.map_or_else(|| "item-?".to_string(), |_| {
-                let label = format!("item-{next}");
-                next += 1;
-                label
-            });
+            let label = item.map_or_else(
+                || "item-?".to_string(),
+                |_| {
+                    let label = format!("item-{next}");
+                    next += 1;
+                    label
+                },
+            );
             map.insert(*item, label);
         }
     }
@@ -340,12 +347,10 @@ fn source_rows(conn: &Connection) -> Vec<ReportSource> {
 
 fn index_snapshot(conn: &Connection) -> ReportIndex {
     let sources = source_rows(conn);
-    let items: i64 =
-        conn.query_row("SELECT COUNT(*) FROM ingested_items", [], |r| r.get(0)).unwrap_or(0);
+    let items: i64 = conn.query_row("SELECT COUNT(*) FROM ingested_items", [], |r| r.get(0)).unwrap_or(0);
     let chunks: i64 = conn.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
-    let pending: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0))
-        .unwrap_or(0);
+    let pending: i64 =
+        conn.query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NULL", [], |r| r.get(0)).unwrap_or(0);
     let (_, stale_vectors) = crate::embed_fp::stale_vector_status(conn);
     ReportIndex { sources, items, chunks, pending_embeddings: pending, stale_vectors }
 }
@@ -407,9 +412,7 @@ pub async fn report_handler(
         generate(&conn, &entry, &llm_mode, &ollama)
     })
     .await
-    .map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("report failed: {e}")})))
-    })?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("report failed: {e}")}))))?;
     serde_json::to_value(report)
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("report failed: {e}")}))))

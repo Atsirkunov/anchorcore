@@ -122,7 +122,8 @@ pub struct LineWindow {
     pub end: Option<usize>,
 }
 
-const LINES_FORM: &str = "lines must be \"a-b\" (1-based, inclusive, a <= b), \"a\" (one line) or \"a-\" (line a to the end)";
+const LINES_FORM: &str =
+    "lines must be \"a-b\" (1-based, inclusive, a <= b), \"a\" (one line) or \"a-\" (line a to the end)";
 
 fn parse_line_no(s: &str) -> Option<usize> {
     s.trim().parse::<usize>().ok().filter(|n| *n >= 1)
@@ -158,7 +159,15 @@ pub fn window_text(text: &str, w: &LineWindow) -> Result<(String, usize, usize, 
     Ok((lines[w.start - 1..end].join("\n"), w.start, end, total))
 }
 
-fn item_json(id: i64, source_id: i64, title: String, path: String, text: String, sensitive_override: Option<bool>, pdf_quality: Option<String>) -> Value {
+fn item_json(
+    id: i64,
+    source_id: i64,
+    title: String,
+    path: String,
+    text: String,
+    sensitive_override: Option<bool>,
+    pdf_quality: Option<String>,
+) -> Value {
     // `content` aliases `text`: every content-carrying payload exposes
     // `content` (search hits, citations), so item reads do too (1.0.24
     // retest #8). `text` stays the canonical key for backward compat.
@@ -399,11 +408,21 @@ const PUBLIC_ONLY_COND: &str =
     "source_id IN (SELECT id FROM sources WHERE label = 'public') AND COALESCE(sensitive_override, 0) != 1";
 
 fn base_conds(public_only: bool) -> Vec<String> {
-    if public_only { vec![PUBLIC_ONLY_COND.to_string()] } else { Vec::new() }
+    if public_only {
+        vec![PUBLIC_ONLY_COND.to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
-fn list_items(conn: &rusqlite::Connection, path_prefix: Option<&str>, source_id: Option<i64>, limit: i64, offset: i64) -> (Vec<Value>, i64) {
+fn list_items(
+    conn: &rusqlite::Connection,
+    path_prefix: Option<&str>,
+    source_id: Option<i64>,
+    limit: i64,
+    offset: i64,
+) -> (Vec<Value>, i64) {
     list_items_filtered(conn, &ListFilter { path_prefix, source_id, public_only: false }, limit, offset)
 }
 
@@ -470,11 +489,7 @@ fn run_list_query(
     limit: i64,
     offset: i64,
 ) -> (Vec<Value>, i64) {
-    let filter = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
+    let filter = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
     let total: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM ingested_items {}", filter),
@@ -534,10 +549,7 @@ fn run_list_query(
 /// pdf_suspect.
 type ListRow = (i64, i64, String, String, Option<bool>, bool, bool);
 
-fn pdf_flags_for_page(
-    conn: &rusqlite::Connection,
-    rows: &[ListRow],
-) -> std::collections::HashMap<i64, String> {
+fn pdf_flags_for_page(conn: &rusqlite::Connection, rows: &[ListRow]) -> std::collections::HashMap<i64, String> {
     let mut out: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
     let mut clean: Vec<(i64, i64, &str)> = Vec::new();
     for (id, sid, title, path, _, _, suspect) in rows {
@@ -570,13 +582,18 @@ pub async fn list_handler(
     State(state): State<AppState>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    validate_path_prefix(q.path_prefix.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))))?;
+    validate_path_prefix(q.path_prefix.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))))?;
     let data_dir = state.data_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         let conn = crate::common::open_data_db(&data_dir);
         let limit = q.limit.unwrap_or(100).clamp(1, 1000);
         let offset = q.offset.unwrap_or(0).max(0);
-        let filter = ListFilter { path_prefix: q.path_prefix.as_deref(), source_id: q.source_id, public_only: q.public_only.unwrap_or(false) };
+        let filter = ListFilter {
+            path_prefix: q.path_prefix.as_deref(),
+            source_id: q.source_id,
+            public_only: q.public_only.unwrap_or(false),
+        };
         let (items, total) = list_items_filtered(&conn, &filter, limit, offset);
         json!({"items": items, "total": total})
     })
@@ -636,7 +653,12 @@ fn apply_glossary_mark(conn: &rusqlite::Connection, item_id: i64, mark: bool) ->
 /// R35.5: one item read under the `public_only` scope, with an optional
 /// line window. The whole-file and window forms share one byte gate on the
 /// effective Sensitive rule (absorbs R36.19); the UI caller is exempt.
-fn read_item(conn: &rusqlite::Connection, item_id: i64, q: &GetQuery, gate: &crate::read_gate::Gate) -> Result<Value, ReadRefusal> {
+fn read_item(
+    conn: &rusqlite::Connection,
+    item_id: i64,
+    q: &GetQuery,
+    gate: &crate::read_gate::Gate,
+) -> Result<Value, ReadRefusal> {
     const NOT_FOUND: &str = "Item not found";
     let (label, marked) = crate::read_gate::item_sensitivity(conn, item_id).ok_or(ReadRefusal::NotFound(NOT_FOUND))?;
     crate::read_gate::check_public(&label, marked, q.public_only.unwrap_or(false), NOT_FOUND)?;
@@ -689,13 +711,17 @@ fn validate_item_patch(payload: &UpdateItemPayload, ui_caller: bool) -> Result<(
     if payload.is_pii {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "is_pii is removed; use sensitive_override (true to mark Sensitive, null to clear)"})),
+            Json(
+                json!({"detail": "is_pii is removed; use sensitive_override (true to mark Sensitive, null to clear)"}),
+            ),
         ));
     }
     if payload.sensitive_override == Some(Some(false)) {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "sensitive_override false is reserved; send true to mark Sensitive or null to clear"})),
+            Json(
+                json!({"detail": "sensitive_override false is reserved; send true to mark Sensitive or null to clear"}),
+            ),
         ));
     }
     if payload.sensitive_override == Some(None) && !ui_caller {
@@ -720,8 +746,11 @@ fn apply_item_patch(
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(db_err)?;
     if let Some(write) = payload.sensitive_override {
         let value: Option<i64> = write.map(|_| 1);
-        tx.execute("UPDATE ingested_items SET sensitive_override = ?1, updated_at = datetime('now') WHERE id = ?2", rusqlite::params![value, item_id])
-            .map_err(db_err)?;
+        tx.execute(
+            "UPDATE ingested_items SET sensitive_override = ?1, updated_at = datetime('now') WHERE id = ?2",
+            rusqlite::params![value, item_id],
+        )
+        .map_err(db_err)?;
     }
     if let Some(mark) = payload.is_glossary {
         apply_glossary_mark(&tx, item_id, mark).map_err(db_err)?;
@@ -730,8 +759,8 @@ fn apply_item_patch(
     let Some(mut v) = fetch_item(&conn, item_id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({"detail": "Item not found"}))));
     };
-    let (label, marked) = crate::read_gate::item_sensitivity(&conn, item_id)
-        .unwrap_or_else(|| ("sensitive".to_string(), true));
+    let (label, marked) =
+        crate::read_gate::item_sensitivity(&conn, item_id).unwrap_or_else(|| ("sensitive".to_string(), true));
     let blocked = match gate.check_bytes(&label, marked) {
         Err(ReadRefusal::Gated(reason)) => {
             redact_item_bytes(&mut v);
@@ -751,9 +780,8 @@ pub async fn patch_handler(
     validate_item_patch(&payload, crate::read_gate::caller_is_ui(&headers))?;
     let gate = crate::read_gate::Gate::from_request(&headers, &state.settings);
     let data_dir = state.data_dir.clone();
-    let (v, blocked) = tokio::task::spawn_blocking(move || apply_item_patch(&data_dir, item_id, payload, &gate))
-        .await
-        .unwrap()?;
+    let (v, blocked) =
+        tokio::task::spawn_blocking(move || apply_item_patch(&data_dir, item_id, payload, &gate)).await.unwrap()?;
     if let Some(reason) = blocked {
         crate::answer::record_gate_event(&state.data_dir, &[reason]).await;
     }
@@ -812,7 +840,8 @@ mod tests {
         let Json(v) = patch_handler(State(st.clone()), Path(gid), HeaderMap::default(), Json(mark)).await.unwrap();
         assert_eq!(v["is_glossary"], true);
         let n = |c: &rusqlite::Connection| -> i64 {
-            c.query_row("SELECT COUNT(*) FROM vocabulary WHERE item_id=?1 AND origin='glossary'", [gid], |r| r.get(0)).unwrap()
+            c.query_row("SELECT COUNT(*) FROM vocabulary WHERE item_id=?1 AND origin='glossary'", [gid], |r| r.get(0))
+                .unwrap()
         };
         assert_eq!(n(&conn), 2, "rows active right away");
         let terms = vec!["kyc".to_string()];
@@ -829,7 +858,11 @@ mod tests {
         let v = fetch_item(&conn, iid).expect("seeded item must fetch");
         assert_eq!(v.get("path").and_then(|x| x.as_str()), Some("cfg/routing-config.yml"));
         assert_eq!(v.get("text").and_then(|x| x.as_str()), Some("ACME_FEE: x"));
-        assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("ACME_FEE: x"), "`content` aliases `text` (hits/citations parity)");
+        assert_eq!(
+            v.get("content").and_then(|x| x.as_str()),
+            Some("ACME_FEE: x"),
+            "`content` aliases `text` (hits/citations parity)"
+        );
         assert!(v.get("sensitive_override").is_some_and(|x| x.is_null()), "new items default unmarked (inherit): {v}");
         assert!(fetch_item(&conn, iid + 99).is_none(), "missing item reads as None (404)");
         assert!(v.get("pdf_quality").is_some_and(|q| q.is_null()), "non-PDF rows carry a null flag");
@@ -845,11 +878,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy().to_string());
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute(
-            "INSERT INTO sources (name, connector, config) VALUES ('s','folder','{\"path\": \"/docs\"}')",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO sources (name, connector, config) VALUES ('s','folder','{\"path\": \"/docs\"}')", [])
+            .unwrap();
         let sid = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'bad.pdf','bad.pdf',?2,'h')",
@@ -871,12 +901,16 @@ mod tests {
         let md = conn.last_insert_rowid();
         // R50.18: the verdict as `upsert_doc` stores it.
         let mut stmt = conn.prepare("SELECT id, title, external_id, text FROM ingested_items").unwrap();
-        let rows: Vec<(i64, String, String, String)> =
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
         drop(stmt);
         for (id, title, ext, text) in rows {
             let verdict = crate::extract::pdf_suspect_verdict(&title, &ext, &text);
-            conn.execute("UPDATE ingested_items SET pdf_suspect = ?1 WHERE id = ?2", rusqlite::params![verdict, id]).unwrap();
+            conn.execute("UPDATE ingested_items SET pdf_suspect = ?1 WHERE id = ?2", rusqlite::params![verdict, id])
+                .unwrap();
         }
         (dir, conn, bad, good, md)
     }
@@ -891,7 +925,8 @@ mod tests {
         assert_eq!(quality(&fetch_item(&conn, good).unwrap()).as_deref(), Some("suspect"));
         assert_eq!(quality(&fetch_item(&conn, bad).unwrap()), None);
         let (items, _) = list_items(&conn, None, None, 100, 0);
-        let listed = |id: i64| items.iter().find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id)).and_then(quality);
+        let listed =
+            |id: i64| items.iter().find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(id)).and_then(quality);
         assert_eq!(listed(good).as_deref(), Some("suspect"));
         assert_eq!(listed(bad), None);
     }
@@ -910,7 +945,8 @@ mod tests {
     #[test]
     fn fetch_item_pdf_quality_repaired_needs_matching_event() {
         let (_dir, conn, bad, good, _md) = seed_pdf_db();
-        let sid: i64 = conn.query_row("SELECT source_id FROM ingested_items WHERE id=?1", [good], |r| r.get(0)).unwrap();
+        let sid: i64 =
+            conn.query_row("SELECT source_id FROM ingested_items WHERE id=?1", [good], |r| r.get(0)).unwrap();
         // A repair event for another file must not flag this one.
         conn.execute(
             "INSERT INTO system_events (component, level, source_id, message, detail) VALUES ('pipeline','warning',?1,'pdf split-word repair','/docs/other.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)')",
@@ -939,10 +975,29 @@ mod tests {
 
     #[test]
     fn repair_label_matching_is_exact_and_slash_normalized() {
-        assert!(repair_matches("/docs/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)", "/docs", "r.pdf"));
-        assert!(repair_matches("C:\\docs\\r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)", "C:\\docs", "r.pdf"));
-        assert!(!repair_matches("/docs/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)", "/docs", "other.pdf"));
-        assert!(!repair_matches("/docs/sub/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)", "/docs", "r.pdf"), "a longer path must not suffix-match");
+        assert!(repair_matches(
+            "/docs/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)",
+            "/docs",
+            "r.pdf"
+        ));
+        assert!(repair_matches(
+            "C:\\docs\\r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)",
+            "C:\\docs",
+            "r.pdf"
+        ));
+        assert!(!repair_matches(
+            "/docs/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)",
+            "/docs",
+            "other.pdf"
+        ));
+        assert!(
+            !repair_matches(
+                "/docs/sub/r.pdf: split-word suspects 9/100 tokens, repair pass 1 (repaired)",
+                "/docs",
+                "r.pdf"
+            ),
+            "a longer path must not suffix-match"
+        );
         assert!(!repair_matches("not an event detail", "/docs", "r.pdf"));
     }
 
@@ -969,14 +1024,19 @@ mod tests {
         .unwrap();
         let iid = conn.last_insert_rowid();
         let canon = std::fs::canonicalize(target.path()).unwrap();
-        let detail = format!("{}: split-word suspects 9/25 tokens, repair pass 0 (repaired)", canon.join("r.pdf").display());
+        let detail =
+            format!("{}: split-word suspects 9/25 tokens, repair pass 0 (repaired)", canon.join("r.pdf").display());
         conn.execute(
             "INSERT INTO system_events (component, level, source_id, message, detail) VALUES ('pipeline','warning',?1,'pdf split-word repair',?2)",
             rusqlite::params![sid, detail],
         )
         .unwrap();
         let v = fetch_item(&conn, iid).unwrap();
-        assert_eq!(v.get("pdf_quality").and_then(|q| q.as_str()), Some("repaired"), "symlinked config root must match the canonical label");
+        assert_eq!(
+            v.get("pdf_quality").and_then(|q| q.as_str()),
+            Some("repaired"),
+            "symlinked config root must match the canonical label"
+        );
     }
 
     #[test]
@@ -993,7 +1053,10 @@ mod tests {
         assert_eq!(flag(bad).and_then(|q| q.as_str().map(|s| s.to_string())), Some("suspect".to_string()));
         assert!(flag(good).is_some_and(|q| q.is_null()));
         assert!(flag(md).is_some_and(|q| q.is_null()));
-        assert!(items.iter().all(|v| v.get("text").is_none() && v.get("content").is_none()), "listing stays metadata-only");
+        assert!(
+            items.iter().all(|v| v.get("text").is_none() && v.get("content").is_none()),
+            "listing stays metadata-only"
+        );
     }
 
     fn seed_list_db() -> (tempfile::TempDir, rusqlite::Connection, i64, i64) {
@@ -1033,8 +1096,14 @@ mod tests {
         // Plain prefix: forward and backslash rows alike, ordered by path.
         let (items, total) = list_items(&conn, Some("reportdata/"), None, 100, 0);
         assert_eq!(total, 4);
-        assert_eq!(list_paths(&items), vec!["reportdata/a.yml", "reportdata/b.yml", "reportdata/other.yml", "reportdata\\win.yml"]);
-        assert!(items.iter().all(|v| v.get("text").is_none() && v.get("content").is_none()), "listing is metadata only");
+        assert_eq!(
+            list_paths(&items),
+            vec!["reportdata/a.yml", "reportdata/b.yml", "reportdata/other.yml", "reportdata\\win.yml"]
+        );
+        assert!(
+            items.iter().all(|v| v.get("text").is_none() && v.get("content").is_none()),
+            "listing is metadata only"
+        );
         // LIKE specials in the prefix match literally, never as wildcards.
         let (items, total) = list_items(&conn, Some("report_"), None, 100, 0);
         assert_eq!(total, 1);
@@ -1067,7 +1136,13 @@ mod tests {
         let (dir, conn, _sa, _sb) = seed_list_db();
         drop(conn);
         let state = app_state(&dir);
-        let q = ListQuery { path_prefix: Some("reportdata/".to_string()), source_id: None, limit: Some(2), offset: Some(1), public_only: None };
+        let q = ListQuery {
+            path_prefix: Some("reportdata/".to_string()),
+            source_id: None,
+            limit: Some(2),
+            offset: Some(1),
+            public_only: None,
+        };
         let Json(v) = list_handler(State(state), Query(q)).await.expect("well-formed prefix lists");
         assert_eq!(v.get("total").and_then(|t| t.as_i64()), Some(4));
         let items = v.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
@@ -1112,7 +1187,14 @@ mod tests {
         // R35.5: the marked item is read back as the UI (an agent caller
         // would be gated — the persistence assert is about the mark).
         let ui = crate::read_gate::ui_headers();
-        let Json(got) = get_handler(State(state.clone()), Path(iid), Query(GetQuery { lines: None, public_only: None }), ui.clone()).await.expect("get must succeed");
+        let Json(got) = get_handler(
+            State(state.clone()),
+            Path(iid),
+            Query(GetQuery { lines: None, public_only: None }),
+            ui.clone(),
+        )
+        .await
+        .expect("get must succeed");
         assert_eq!(got.get("sensitive_override").and_then(|x| x.as_bool()), Some(true), "mark persists");
         // R50.9: non-UI clear is forbidden; UI clear succeeds.
         let clear_agent = UpdateItemPayload { sensitive_override: Some(None), is_pii: false, is_glossary: None };
@@ -1121,9 +1203,8 @@ mod tests {
             Ok(_) => panic!("non-UI clear must be 403"),
         }
         let clear = UpdateItemPayload { sensitive_override: Some(None), is_pii: false, is_glossary: None };
-        let Json(v2) = patch_handler(State(state.clone()), Path(iid), ui, Json(clear))
-            .await
-            .expect("clear must succeed");
+        let Json(v2) =
+            patch_handler(State(state.clone()), Path(iid), ui, Json(clear)).await.expect("clear must succeed");
         assert!(v2.get("sensitive_override").is_some_and(|x| x.is_null()), "clear restores inherit: {v2}");
         // Reserved false and the removed key are 400s naming the contract.
         let reserved = UpdateItemPayload { sensitive_override: Some(Some(false)), is_pii: false, is_glossary: None };
@@ -1134,7 +1215,8 @@ mod tests {
             }
             Ok(_) => panic!("false must be a 400"),
         }
-        let legacy: UpdateItemPayload = serde_json::from_value(json!({"is_pii": true})).expect("removed key still parses");
+        let legacy: UpdateItemPayload =
+            serde_json::from_value(json!({"is_pii": true})).expect("removed key still parses");
         match patch_handler(State(state.clone()), Path(iid), HeaderMap::default(), Json(legacy)).await {
             Err((s, Json(e))) => {
                 assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -1267,9 +1349,19 @@ mod tests {
     #[test]
     fn window_text_slices_clamps_end_and_rejects_start_past_eof() {
         let text = "one\ntwo\nthree\nfour\n";
-        assert_eq!(window_text(text, &LineWindow { start: 2, end: Some(3) }).unwrap(), ("two\nthree".to_string(), 2, 3, 4));
-        assert_eq!(window_text(text, &LineWindow { start: 3, end: None }).unwrap(), ("three\nfour".to_string(), 3, 4, 4));
-        assert_eq!(window_text(text, &LineWindow { start: 4, end: Some(99) }).unwrap(), ("four".to_string(), 4, 4, 4), "end clamps");
+        assert_eq!(
+            window_text(text, &LineWindow { start: 2, end: Some(3) }).unwrap(),
+            ("two\nthree".to_string(), 2, 3, 4)
+        );
+        assert_eq!(
+            window_text(text, &LineWindow { start: 3, end: None }).unwrap(),
+            ("three\nfour".to_string(), 3, 4, 4)
+        );
+        assert_eq!(
+            window_text(text, &LineWindow { start: 4, end: Some(99) }).unwrap(),
+            ("four".to_string(), 4, 4, 4),
+            "end clamps"
+        );
         let err = window_text(text, &LineWindow { start: 5, end: Some(6) }).unwrap_err();
         assert!(err.contains("4 line(s)"), "{err}");
         assert!(window_text("", &LineWindow { start: 1, end: None }).is_err(), "empty text has no line 1");
@@ -1278,10 +1370,24 @@ mod tests {
 
     #[test]
     fn validate_path_prefix_rejects_malformed_forms_with_the_expected_form() {
-        for ok in [None, Some(""), Some("  "), Some("docs/"), Some("cfg/routing"), Some("reportdata\\a"), Some("/data/corpus/cfg"), Some("C:/corpus/cfg"), Some("C:\\corpus"), Some("report%"), Some("a b/[draft]/")] {
+        for ok in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("docs/"),
+            Some("cfg/routing"),
+            Some("reportdata\\a"),
+            Some("/data/corpus/cfg"),
+            Some("C:/corpus/cfg"),
+            Some("C:\\corpus"),
+            Some("report%"),
+            Some("a b/[draft]/"),
+        ] {
             assert!(validate_path_prefix(ok).is_ok(), "{ok:?}");
         }
-        for bad in ["docs/*.md", "cfg/?", "file:///data/x", "../etc", "docs/../x", "./docs", "~/notes", "C:docs", "a\u{0}b"] {
+        for bad in
+            ["docs/*.md", "cfg/?", "file:///data/x", "../etc", "docs/../x", "./docs", "~/notes", "C:docs", "a\u{0}b"]
+        {
             let err = validate_path_prefix(Some(bad)).unwrap_err();
             assert!(err.contains("malformed") && err.contains("Expected a relative item path"), "{bad}: {err}");
         }
@@ -1295,18 +1401,28 @@ mod tests {
         let agent = Gate { ui_caller: false, agents_allowed: false };
         let trusted = Gate { ui_caller: false, agents_allowed: true };
         let ui = Gate { ui_caller: true, agents_allowed: false };
-        let q = |lines: Option<&str>, public_only: Option<bool>| GetQuery { lines: lines.map(str::to_string), public_only };
+        let q =
+            |lines: Option<&str>, public_only: Option<bool>| GetQuery { lines: lines.map(str::to_string), public_only };
         let v = read_item(&conn, iid, &q(Some("2-3"), None), &agent).ok().expect("internal source window");
         assert_eq!(v["content"], "l2\nl3");
         assert_eq!(v["text"], "l2\nl3");
         assert_eq!(v["lines"], json!({"start": 2, "end": 3, "total": 3}));
         assert!(matches!(read_item(&conn, iid, &q(Some("9"), None), &agent), Err(ReadRefusal::BadRequest(_))));
         assert!(matches!(read_item(&conn, iid, &q(Some("zz"), None), &agent), Err(ReadRefusal::BadRequest(_))));
-        assert!(matches!(read_item(&conn, iid, &q(None, Some(true)), &agent), Err(ReadRefusal::NotFound(_))), "internal is not public");
+        assert!(
+            matches!(read_item(&conn, iid, &q(None, Some(true)), &agent), Err(ReadRefusal::NotFound(_))),
+            "internal is not public"
+        );
         assert!(matches!(read_item(&conn, iid + 99, &q(None, None), &agent), Err(ReadRefusal::NotFound(_))));
         conn.execute("UPDATE sources SET label = 'sensitive'", []).unwrap();
-        assert!(matches!(read_item(&conn, iid, &q(Some("1"), None), &agent), Err(ReadRefusal::Gated(_))), "untrusted window gated");
-        assert!(matches!(read_item(&conn, iid, &q(None, None), &agent), Err(ReadRefusal::Gated(_))), "whole file gated too (R35.5)");
+        assert!(
+            matches!(read_item(&conn, iid, &q(Some("1"), None), &agent), Err(ReadRefusal::Gated(_))),
+            "untrusted window gated"
+        );
+        assert!(
+            matches!(read_item(&conn, iid, &q(None, None), &agent), Err(ReadRefusal::Gated(_))),
+            "whole file gated too (R35.5)"
+        );
         assert!(read_item(&conn, iid, &q(Some("1"), None), &trusted).is_ok(), "trusted provider reads");
         assert!(read_item(&conn, iid, &q(None, None), &ui).is_ok(), "UI reads everything");
         conn.execute("UPDATE sources SET label = 'public'", []).unwrap();
@@ -1314,8 +1430,14 @@ mod tests {
         // R35.5: the override drops the item from the public scope even for
         // callers that are otherwise open.
         conn.execute("UPDATE ingested_items SET sensitive_override = 1 WHERE id = ?1", [iid]).unwrap();
-        assert!(matches!(read_item(&conn, iid, &q(None, Some(true)), &trusted), Err(ReadRefusal::NotFound(_))), "marked drops from public scope");
-        assert!(matches!(read_item(&conn, iid, &q(None, Some(true)), &ui), Err(ReadRefusal::NotFound(_))), "UI preview shows the share-safe view");
+        assert!(
+            matches!(read_item(&conn, iid, &q(None, Some(true)), &trusted), Err(ReadRefusal::NotFound(_))),
+            "marked drops from public scope"
+        );
+        assert!(
+            matches!(read_item(&conn, iid, &q(None, Some(true)), &ui), Err(ReadRefusal::NotFound(_))),
+            "UI preview shows the share-safe view"
+        );
         assert!(read_item(&conn, iid, &q(None, None), &ui).is_ok(), "plain UI read unaffected");
     }
 

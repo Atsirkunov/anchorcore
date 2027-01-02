@@ -10,9 +10,32 @@ use std::path::{Path, PathBuf};
 /// (e.g. a notes folder called `build`) is skipped too — only the watched
 /// root itself is exempt, so rename such folders to ingest them.
 const SKIP_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", "node_modules", "bower_components", "vendor", "__pycache__", ".venv", "venv", "target",
-    "dist", "build", ".next", ".nuxt", ".svelte-kit", ".cache", ".parcel-cache", ".tox", ".mypy_cache",
-    ".pytest_cache", ".gradle", ".idea", ".vs", ".terraform", "pods", "deriveddata",
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "bower_components",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".parcel-cache",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".gradle",
+    ".idea",
+    ".vs",
+    ".terraform",
+    "pods",
+    "deriveddata",
 ];
 
 fn skip_entry(entry: &ignore::DirEntry) -> bool {
@@ -20,11 +43,7 @@ fn skip_entry(entry: &ignore::DirEntry) -> bool {
     if entry.depth() == 0 {
         return false;
     }
-    entry
-        .file_name()
-        .to_str()
-        .map(|n| SKIP_DIRS.contains(&n.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+    entry.file_name().to_str().map(|n| SKIP_DIRS.contains(&n.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
 /// Walk a watched folder the way a developer expects for a repo: honor
@@ -110,11 +129,8 @@ fn fingerprint_stat(path: &Path) -> Stat {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Stat::Absent,
         Err(_) => return Stat::Unreadable,
     };
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64);
+    let mtime_ms =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     match mtime_ms {
         Some(ms) => Stat::File(ms, meta.len()),
         None => Stat::Unreadable,
@@ -143,7 +159,9 @@ impl FolderConnector {
             .ok_or_else(|| ConnectorError("folder connector requires 'path'".to_string()))?;
         let expanded = if p.starts_with('~') {
             p.replacen('~', &std::env::var("HOME").unwrap_or_default(), 1)
-        } else { p.to_string() };
+        } else {
+            p.to_string()
+        };
         let path = PathBuf::from(&expanded);
         let path = path.canonicalize().unwrap_or(path);
         // R9.2: allow non-existent path at creation (config-only, like Jira) — sync will fail with "does not exist" and record error_count, mirroring Python which only validates on sync
@@ -232,10 +250,7 @@ impl FolderConnector {
             if extract_ms >= 200 {
                 tracing::debug!(target: "anchorcore::perf", file = %f.rel, ms = extract_ms, chars = text.len(), "extract");
             }
-            let mtime = std::fs::metadata(&f.path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| DateTime::<Utc>::from(t));
+            let mtime = std::fs::metadata(&f.path).ok().and_then(|m| m.modified().ok()).map(DateTime::<Utc>::from);
             docs.push(IngestionDoc {
                 external_id: f.rel,
                 title: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -267,8 +282,8 @@ mod tests {
         let c = FolderConnector::new(&cfg).unwrap();
         let (docs, skipped, _) = c.fetch_with_skipped().unwrap();
         assert_eq!(docs.len(), 3);
-        assert!(docs.iter().any(|d| d.title=="a.md"));
-        assert!(docs.iter().any(|d| d.title=="d.rtf" && d.text.contains("Hello world")));
+        assert!(docs.iter().any(|d| d.title == "a.md"));
+        assert!(docs.iter().any(|d| d.title == "d.rtf" && d.text.contains("Hello world")));
         // an unreadable file is reported, not silently dropped (purge safety)
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].ends_with("c.pdf"));

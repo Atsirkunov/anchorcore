@@ -162,10 +162,7 @@ pub fn allow_private_egress() -> bool {
 
 fn is_metadata_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data" | "metadata.azure.internal"
-    )
+    matches!(h.as_str(), "metadata.google.internal" | "metadata.goog" | "instance-data" | "metadata.azure.internal")
 }
 
 fn is_always_blocked_v4(ip: std::net::Ipv4Addr) -> bool {
@@ -307,10 +304,7 @@ pub fn require_row(
     if exists {
         Ok(())
     } else {
-        Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"detail": not_found_detail})),
-        ))
+        Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail": not_found_detail}))))
     }
 }
 
@@ -454,7 +448,10 @@ mod tests {
         // default deny for unlisted remotes
         assert!(!provider_trusted("https://api.openai.com/v1"));
 
-        let _allow = EnvGuard::set("ANCHOR_TRUSTED_PROVIDERS", "https://llm-eu.corp.example.com, https://api.vendor.example.com/");
+        let _allow = EnvGuard::set(
+            "ANCHOR_TRUSTED_PROVIDERS",
+            "https://llm-eu.corp.example.com, https://api.vendor.example.com/",
+        );
         assert!(provider_trusted("https://llm-eu.corp.example.com"));
         assert!(provider_trusted("https://llm-eu.corp.example.com/v1/chat"));
         assert!(provider_trusted("https://api.vendor.example.com"));

@@ -9,7 +9,7 @@ Read this before doing anything. It holds what a fresh session needs so it doesn
 
 ## What this is
 
-Local-first "company memory": connect sources (folder, GitHub, Jira, Linear, Drive, Miro, REST) → extract and chunk with provenance → hybrid search and cited Q&A for people and agents. One Axum process serves the React SPA. Stack: **Rust (Axum) + SQLite (FTS5, embedding scan)** · React/Vite · built-in candle embedder (nomic v1.5, one explicit download), Ollama or BYO OpenAI-compatible for embeddings and local-mode answers. Ships as a single binary (`frontend/dist` embedded); `hosting/` is the one-container Team image. Version: `rust/Cargo.toml` (`workspace.package.version`). Repo: `git@github.com:Atsirkunov/anchorcore.git`. System view: `docs/architecture.md`.
+Local-first "company memory": connect sources (folder, GitHub, Notion, Confluence, Slack, Jira, Linear, Drive, Miro, REST) → extract and chunk with provenance → hybrid search and cited Q&A for people and agents. One Axum process serves the React SPA. Stack: **Rust (Axum) + SQLite (FTS5, embedding scan)** · React/Vite · built-in candle embedder (nomic v1.5, one explicit download), Ollama or BYO OpenAI-compatible for embeddings and local-mode answers. Ships as a single binary (`frontend/dist` embedded); `hosting/` is the one-container Team image. Version: `rust/Cargo.toml` (`workspace.package.version`). Repo: `git@github.com:Atsirkunov/anchorcore.git`. System view: `docs/architecture.md`.
 
 ## Run / test / release
 
@@ -58,7 +58,7 @@ Local-first "company memory": connect sources (folder, GitHub, Jira, Linear, Dri
 - **Vocabulary is people-owned (R45.13):** origins `manual` (`/glossary`), `glossary` (a file marked `is_glossary`), `rule` (`Full Phrase (FP)` passing `is_initialism`). No LLM terms, proposal status or review queue. Agent mode skips `rule` rows.
 - **Sensitive is one concept, set per source or per document (R35.4):** source label `sensitive`, or the escalate-only per-document override `ingested_items.sensitive_override` via `PATCH /items/:id` (`true` sets, `null` clears; `false` reserved). No auto-detection or caller-asserted gate. Effective Sensitive = override OR label, derived at read time (one rule: `common::effective_sensitive` / `cloud_gate_reason`; blocked entry `item_sensitive` for the override); chunks/entities resolve via their item. Legacy `pii` labels migrate to `sensitive`.
 - **Image captions are people-only (R46.12):** no suggest/auto-caption path and no MCP write tool for captions.
-- **Two answer modes, one setting (R45.2):** `llm_mode` = `local` (default) | `agent`. Agent mode makes zero chat calls on the answer path and returns `mode: "agent_compose"` — which never warns (MCP included). `/qa/search` never depends on the mode. No feature may be MCP-only — the REST skill must reach everything.
+- **Two answer modes, one setting (R45.2, R53.2):** `llm_mode` = `model` (default; legacy `local` accepted as backwards-compatible alias) | `agent`. Agent mode makes zero chat calls on the answer path and returns `mode: "agent_compose"` — which never warns (MCP included). `/qa/search` never depends on the mode. No feature may be MCP-only — the REST skill must reach everything.
 - **Updates are manual-first:** plain `GET /system/update` serves cache; only `?refresh=1` or the explicit startup opt-in hits the network (`docs/updates.md`).
 - **Purged names stay purged** — never write them back, not even in specs. Describe purged content by count/date; grep patterns are owner-held.
 

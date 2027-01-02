@@ -118,7 +118,7 @@ before you write:
 
 | Call | What it tells you |
 |---|---|
-| `GET /system/status` | version, `llm_mode` (`agent`/`local`), models configured/missing, `answer_ready`, pending embeddings, failing sources |
+| `GET /system/status` | version, `llm_mode` (`agent`/`model`), models configured/missing, `answer_ready`, pending embeddings, failing sources |
 | `GET /system/onboarding` | `needs_wizard`, `sources_count`, sample availability |
 | `GET /system/mcp` | the exact command MCP clients must run |
 | `GET /system/errors?limit=20` | recent failures (empty on a clean box) |
@@ -136,8 +136,9 @@ configure, then **verify**. Indexing never needs a chat model either way.
    *its own* model; `ask` / `POST /qa` return `mode: "agent_compose"`
    (gated citations with content, no server model, no warning). AnchorCore
    needs no answer model at all and `answer_ready` reads `true`. This is the
-   bring-your-own-model path. (`llm_mode` defaults to `local`.)
-2. **Local mode, Ollama** (`llm_mode` `local`, the default): `POST /system/ollama/start`, then
+   bring-your-own-model path. (`llm_mode` defaults to `model`; legacy `"local"`
+   is accepted as an alias.)
+2. **Answer-model mode, local Ollama** (`llm_mode` `model`, the default): `POST /system/ollama/start`, then
    `POST /system/ollama/pull {"models":["llama3.2:3b","nomic-embed-text"]}`,
    poll `GET /system/ollama/pulls`. Leaving `embed_base_url` empty makes
    embeddings fall back to `ollama_base_url`
@@ -145,8 +146,8 @@ configure, then **verify**. Indexing never needs a chat model either way.
    `http://localhost:11434/v1` and `answer_model` to a pulled chat model
    (e.g. `llama3.2:3b`) explicitly — the answer provider has no Ollama fallback
    of its own and quietly returns `context_only` otherwise.
-3. **Local mode, the user's own AI (any OpenAI-compatible endpoint):** `PUT /settings` with
-   `{"answer_base_url":"https://…/v1","answer_model":"…","answer_api_key":"…"}`
+3. **Answer-model mode, the user's own cloud AI (any OpenAI-compatible endpoint):** `PUT /settings` with
+   `{"llm_mode":"model","answer_base_url":"https://…/v1","answer_model":"…","answer_api_key":"…"}`
    (embeddings accept the same `embed_base_url` / `embed_model` /
    `embed_api_key` keys), then `POST /settings/test-connection {"provider":"answer"}`.
 
@@ -326,7 +327,7 @@ refused means the app itself is not up — start it per step 1.
 1. `POST /qa/search {"query":"…","k":8}` → hits with `source_ref` and scores;
    `retrieval` matches expectations.
 2. `POST /qa {"question":"…"}` → `mode` per the honesty contract (`agent_compose`
-   in agent mode, `composed` in local mode), ≥1 citation.
+   in agent mode, `composed` in model mode), ≥1 citation.
 3. `GET /system/status` → `version` equals the newest release (step 1),
    `answer_ready: true` (or an agreed degraded state), `pending_embeddings`
    trending to 0, no failing sources.

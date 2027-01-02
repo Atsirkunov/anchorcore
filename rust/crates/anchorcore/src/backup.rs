@@ -77,17 +77,14 @@ fn b64_encode(bytes: &[u8]) -> String {
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|_| "bundle header is not valid base64".to_string())
+    base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| "bundle header is not valid base64".to_string())
 }
 
 fn argon2_key(passphrase: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     let params = argon2::Params::new(m, t, p, Some(KEY_LEN)).map_err(|e| format!("argon2 params: {e}"))?;
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key = zeroize::Zeroizing::new(vec![0u8; KEY_LEN]);
-    kdf.hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|e| format!("argon2: {e}"))?;
+    kdf.hash_password_into(passphrase.as_bytes(), salt, &mut key).map_err(|e| format!("argon2: {e}"))?;
     Ok(key)
 }
 
@@ -123,13 +120,7 @@ pub fn seal_bundle(passphrase: &str, entries: &[(String, String)]) -> Result<Vec
     let key = argon2_key(passphrase, &salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|e| format!("cipher init: {e}"))?;
     let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &plain[..],
-                aad: &prefix,
-            },
-        )
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain[..], aad: &prefix })
         .map_err(|_| "failed to encrypt secrets bundle".to_string())?;
     let mut out = prefix;
     out.extend_from_slice(&ciphertext);
@@ -151,10 +142,7 @@ fn parse_bundle_prefix(bytes: &[u8]) -> Result<(BundleHeader, usize), String> {
     let header: BundleHeader =
         serde_json::from_slice(&bytes[header_start..header_end]).map_err(|e| format!("bundle header: {e}"))?;
     if header.v != BUNDLE_VERSION || header.kdf != "argon2id" {
-        return Err(format!(
-            "unsupported secrets bundle (version {}, kdf {}) — upgrade the app",
-            header.v, header.kdf
-        ));
+        return Err(format!("unsupported secrets bundle (version {}, kdf {}) — upgrade the app", header.v, header.kdf));
     }
     // A hostile bundle must not be able to pick our Argon2 memory cost.
     if header.m_cost > ARGON2_M_COST || header.t_cost > 16 || header.p_cost > 8 {
@@ -175,23 +163,16 @@ pub fn open_bundle(passphrase: &str, bytes: &[u8]) -> Result<Vec<(String, String
     let key = argon2_key(passphrase, &salt, header.m_cost, header.t_cost, header.p_cost)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|e| format!("cipher init: {e}"))?;
     let plain = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &bytes[header_end..],
-                aad: &bytes[..header_end],
-            },
-        )
+        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &bytes[header_end..], aad: &bytes[..header_end] })
         .map_err(|_| "cannot decrypt secrets bundle (wrong passphrase or damaged file)".to_string())?;
     let plain = zeroize::Zeroizing::new(plain);
     let doc: Value = serde_json::from_slice(&plain).map_err(|e| format!("bundle payload: {e}"))?;
-    let entries = doc
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "bundle payload has no entries".to_string())?;
+    let entries =
+        doc.get("entries").and_then(|v| v.as_array()).ok_or_else(|| "bundle payload has no entries".to_string())?;
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (Some(k), Some(v)) = (entry.get("k").and_then(|x| x.as_str()), entry.get("v").and_then(|x| x.as_str())) else {
+        let (Some(k), Some(v)) = (entry.get("k").and_then(|x| x.as_str()), entry.get("v").and_then(|x| x.as_str()))
+        else {
             return Err("bundle entry is malformed".to_string());
         };
         out.push((k.to_string(), v.to_string()));
@@ -280,10 +261,7 @@ struct ExportSummary {
 /// is a parsed integer — this is never built from user-supplied text.
 fn source_scope(pid: Option<i64>, expr: &str) -> String {
     match pid {
-        Some(pid) => format!(
-            " AND {} IN (SELECT source_id FROM project_sources WHERE project_id = {})",
-            expr, pid
-        ),
+        Some(pid) => format!(" AND {} IN (SELECT source_id FROM project_sources WHERE project_id = {})", expr, pid),
         None => String::new(),
     }
 }
@@ -322,14 +300,10 @@ fn write_jsonl_query(conn: &Connection, zip: &mut ArchiveWriter, sql: &str) -> R
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        [name],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|r| r.is_some())
-    .map_err(|e| format!("table_exists ({name}): {e}"))
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(()))
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| format!("table_exists ({name}): {e}"))
 }
 
 /// A secret to carry into the bundle: (local source id, source uid, field).
@@ -383,15 +357,14 @@ fn load_sources(conn: &Connection, opts: &ExportOptions) -> Result<Vec<RawSource
             ))
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to decode source row: {e}"))
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("failed to decode source row: {e}"))
 }
 
 fn source_record(store: &SecretStore, raw: RawSource) -> Result<SourceRecord, String> {
     let (id, uid, connector, name, label, enabled, config_str, created_at) = raw;
     let uid = uid.unwrap_or_default();
-    let config: Value = serde_json::from_str(&config_str)
-        .map_err(|e| format!("source {id} ({name}): invalid config JSON: {e}"))?;
+    let config: Value =
+        serde_json::from_str(&config_str).map_err(|e| format!("source {id} ({name}): invalid config JSON: {e}"))?;
     let mut fields: Vec<&str> = Vec::new();
     let mut secret_refs = Vec::new();
     for &field in SECRET_SOURCE_FIELDS {
@@ -401,10 +374,7 @@ fn source_record(store: &SecretStore, raw: RawSource) -> Result<SourceRecord, St
         }
     }
     let folder_path = if connector == "folder" {
-        config
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|path| json!({"source_uid": uid, "name": name, "path": path}))
+        config.get("path").and_then(|v| v.as_str()).map(|path| json!({"source_uid": uid, "name": name, "path": path}))
     } else {
         None
     };
@@ -431,11 +401,7 @@ fn export_sources(
     opts: &ExportOptions,
     store: &SecretStore,
 ) -> Result<SourceExport, String> {
-    let mut out = SourceExport {
-        count: 0,
-        secret_refs: Vec::new(),
-        folder_paths: Vec::new(),
-    };
+    let mut out = SourceExport { count: 0, secret_refs: Vec::new(), folder_paths: Vec::new() };
     for raw in load_sources(conn, opts)? {
         let parsed = source_record(store, raw)?;
         write_json_record_line(zip, &parsed.record)?;
@@ -449,7 +415,12 @@ fn export_sources(
 }
 
 /// Core records; each table is one JSON-rendering query.
-fn export_core_counts(conn: &Connection, zip: &mut ArchiveWriter, opts: &ExportOptions, sources: u64) -> Result<Counts, String> {
+fn export_core_counts(
+    conn: &Connection,
+    zip: &mut ArchiveWriter,
+    opts: &ExportOptions,
+    sources: u64,
+) -> Result<Counts, String> {
     Ok(Counts {
         sources,
         items: export_items(conn, zip, opts)?,
@@ -681,9 +652,7 @@ fn export_settings(conn: &Connection, zip: &mut ArchiveWriter) -> Result<u64, St
     let sql = "SELECT json_object('type','setting','key',key,'value',value) FROM app_settings \
                WHERE value != '' ORDER BY key";
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
     let mut n = 0u64;
     for row in rows {
         let record = row.map_err(|e| e.to_string())?;
@@ -746,12 +715,20 @@ fn export_ops_table(conn: &Connection, zip: &mut ArchiveWriter, table: &str) -> 
 /// `summary_embedding` columns have no JSON mapping in SQLite).
 /// R45.5: chunk vectors also carry their `embed_fp` provenance so a restore
 /// keeps them comparable (absent on other tables and in older archives).
-fn export_embeddings(conn: &Connection, zip: &mut ArchiveWriter, table: &str, column: &str, kind: &str) -> Result<u64, String> {
+fn export_embeddings(
+    conn: &Connection,
+    zip: &mut ArchiveWriter,
+    table: &str,
+    column: &str,
+    kind: &str,
+) -> Result<u64, String> {
     let fp = if table == "chunks" { "embed_fp" } else { "NULL" };
     let sql = format!("SELECT uid, {}, {} FROM {} WHERE {} IS NOT NULL ORDER BY id", column, fp, table, column);
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, Option<String>>(2)?)))
+        .query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, Option<String>>(2)?))
+        })
         .map_err(|e| e.to_string())?;
     let mut n = 0u64;
     for row in rows {
@@ -775,10 +752,7 @@ fn embed_model(conn: &Connection) -> Result<Option<String>, String> {
 }
 
 fn embed_dim() -> u64 {
-    std::env::var("ANCHOR_EMBED_DIM")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(768)
+    std::env::var("ANCHOR_EMBED_DIM").ok().and_then(|v| v.parse().ok()).unwrap_or(768)
 }
 
 fn export_optional(
@@ -885,9 +859,7 @@ fn write_archive_tail(zip: &mut ArchiveWriter, opts: &ExportOptions, summary: &E
 }
 
 fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown".to_string())
 }
 
 fn readme_text() -> String {
@@ -1014,20 +986,18 @@ pub fn export_to_file(data_dir: &Path, opts: &ExportOptions) -> Result<ExportRes
         }))
         .unwrap_or_else(|_| "{}".to_string()),
     );
-    Ok(ExportResult {
-        path,
-        filename,
-        counts: summary.counts,
-        needs_secret,
-    })
+    Ok(ExportResult { path, filename, counts: summary.counts, needs_secret })
 }
 
 fn record_export_event(conn: &Connection, level: &str, detail: &str) {
     let message = if level == "error" { "export failed" } else { "export completed" };
-    crate::common::best_effort("record_export_event", conn.execute(
-        "INSERT INTO system_events (component, level, message, detail) VALUES ('backup', ?1, ?2, ?3)",
-        rusqlite::params![level, message, detail],
-    ));
+    crate::common::best_effort(
+        "record_export_event",
+        conn.execute(
+            "INSERT INTO system_events (component, level, message, detail) VALUES ('backup', ?1, ?2, ?3)",
+            rusqlite::params![level, message, detail],
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,8 +1155,7 @@ impl<'a> ImportCtx<'a> {
     }
 
     fn require(&mut self, table: &'static str, uid: &str, kind: &str) -> Result<i64, String> {
-        self.lookup(table, uid)?
-            .ok_or_else(|| format!("archive references an unknown {kind} uid: {uid}"))
+        self.lookup(table, uid)?.ok_or_else(|| format!("archive references an unknown {kind} uid: {uid}"))
     }
 
     fn remember(&mut self, table: &'static str, uid: &str, id: i64) {
@@ -1291,10 +1260,8 @@ fn embedding_field(ctx: &mut ImportCtx, rec: &Value, key: &str, kind: &str) -> O
 fn apply_source(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let existing = ctx.lookup("sources", &uid)?;
-    let existing_stamp = existing
-        .map(|id| ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", id))
-        .transpose()?
-        .flatten();
+    let existing_stamp =
+        existing.map(|id| ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", id)).transpose()?.flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("source", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1430,7 +1397,8 @@ fn apply_item(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
 /// R50.18: and the PDF-suspect verdict; archives from before migration 36
 /// lack it, so it is scored from the arriving text (never left unscored).
 fn apply_item_glossary(ctx: &mut ImportCtx, rec: &Value, id: i64) -> Result<(), String> {
-    let generation = rec.get("chunker_version").and_then(Value::as_i64).unwrap_or(crate::chunking::BASE_CHUNKER_VERSION);
+    let generation =
+        rec.get("chunker_version").and_then(Value::as_i64).unwrap_or(crate::chunking::BASE_CHUNKER_VERSION);
     let egen = rec.get("extractor_gen").and_then(Value::as_i64).unwrap_or(crate::extract::BASE_EXTRACTOR_VERSION);
     let suspect = archived_pdf_suspect(rec);
     ctx.conn
@@ -1446,7 +1414,11 @@ fn apply_item_glossary(ctx: &mut ImportCtx, rec: &Value, id: i64) -> Result<(), 
 /// migration 36) the verdict scored from its text.
 fn archived_pdf_suspect(rec: &Value) -> bool {
     rec.get("pdf_suspect").and_then(Value::as_bool).unwrap_or_else(|| {
-        crate::extract::pdf_suspect_verdict(&str_field(rec, "title"), &str_field(rec, "external_id"), &str_field(rec, "text"))
+        crate::extract::pdf_suspect_verdict(
+            &str_field(rec, "title"),
+            &str_field(rec, "external_id"),
+            &str_field(rec, "text"),
+        )
     })
 }
 
@@ -1498,10 +1470,8 @@ fn apply_section(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
         }
     };
     let existing = ctx.lookup("sections", &uid)?;
-    let existing_stamp = existing
-        .map(|id| ctx.stamp_of("SELECT created_at FROM sections WHERE id=?1", id))
-        .transpose()?
-        .flatten();
+    let existing_stamp =
+        existing.map(|id| ctx.stamp_of("SELECT created_at FROM sections WHERE id=?1", id)).transpose()?.flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("section", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1595,8 +1565,23 @@ fn write_asset(
     let origin = if f("origin") == "file" { "file" } else { "embed" };
     let attribution = Some(f("attribution")).filter(|a| !a.is_empty()).unwrap_or_else(|| "none".to_string());
     let p = rusqlite::params![
-        uid, item_id, section_id, chunk_id, origin, f("src"), f("ref_path"), f("mime"), i64_field(rec, "w"), i64_field(rec, "h"),
-        hash, i64_field(rec, "size").unwrap_or(0), f("alt"), f("caption"), f("context"), attribution, f("manual_caption"),
+        uid,
+        item_id,
+        section_id,
+        chunk_id,
+        origin,
+        f("src"),
+        f("ref_path"),
+        f("mime"),
+        i64_field(rec, "w"),
+        i64_field(rec, "h"),
+        hash,
+        i64_field(rec, "size").unwrap_or(0),
+        f("alt"),
+        f("caption"),
+        f("context"),
+        attribution,
+        f("manual_caption"),
         f("manual_target")
     ];
     let sql = if action == Action::Insert {
@@ -1634,7 +1619,11 @@ fn apply_entity(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let window_index = i64_field(rec, "window_index");
     let status = {
         let s = str_field(rec, "status");
-        if s.is_empty() { "unverified".to_string() } else { s }
+        if s.is_empty() {
+            "unverified".to_string()
+        } else {
+            s
+        }
     };
     let owner = str_field(rec, "owner");
     let dispute_count = i64_field(rec, "dispute_count").unwrap_or(0);
@@ -1696,8 +1685,13 @@ fn defer_section_link(ctx: &mut ImportCtx, rec: &Value, chunk_uid: &str, section
 
 fn link_deferred_sections(ctx: &mut ImportCtx) -> Result<(), String> {
     for (chunk_uid, section_uid) in std::mem::take(&mut ctx.deferred_sections) {
-        let (Some(chunk), Some(section)) = (ctx.lookup("chunks", &chunk_uid)?, ctx.lookup("sections", &section_uid)?) else { continue };
-        ctx.conn.execute("UPDATE chunks SET section_id=?1 WHERE id=?2", rusqlite::params![section, chunk]).map_err(|e| e.to_string())?;
+        let (Some(chunk), Some(section)) = (ctx.lookup("chunks", &chunk_uid)?, ctx.lookup("sections", &section_uid)?)
+        else {
+            continue;
+        };
+        ctx.conn
+            .execute("UPDATE chunks SET section_id=?1 WHERE id=?2", rusqlite::params![section, chunk])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1722,10 +1716,8 @@ fn apply_chunk(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let (item_id, entity_id, section_id) = chunk_refs(ctx, rec)?;
     defer_section_link(ctx, rec, &uid, section_id);
     let existing = ctx.lookup("chunks", &uid)?;
-    let existing_stamp = existing
-        .map(|id| ctx.stamp_of("SELECT created_at FROM chunks WHERE id=?1", id))
-        .transpose()?
-        .flatten();
+    let existing_stamp =
+        existing.map(|id| ctx.stamp_of("SELECT created_at FROM chunks WHERE id=?1", id)).transpose()?.flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("chunk", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1870,7 +1862,10 @@ fn apply_chunk_tag(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let chunk_id = ctx.require("chunks", &chunk_uid, "chunk")?;
     let tag_id = ctx.require("tags", &tag_uid, "tag")?;
     ctx.conn
-        .execute("INSERT OR IGNORE INTO chunk_tags (chunk_id, tag_id) VALUES (?1, ?2)", rusqlite::params![chunk_id, tag_id])
+        .execute(
+            "INSERT OR IGNORE INTO chunk_tags (chunk_id, tag_id) VALUES (?1, ?2)",
+            rusqlite::params![chunk_id, tag_id],
+        )
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1878,10 +1873,8 @@ fn apply_chunk_tag(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
 fn apply_project(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let existing = ctx.lookup("projects", &uid)?;
-    let existing_stamp = existing
-        .map(|id| ctx.stamp_of("SELECT created_at FROM projects WHERE id=?1", id))
-        .transpose()?
-        .flatten();
+    let existing_stamp =
+        existing.map(|id| ctx.stamp_of("SELECT created_at FROM projects WHERE id=?1", id)).transpose()?.flatten();
     let action = decide(existing.is_some(), opt_str_field(rec, "created_at").as_deref(), existing_stamp.as_deref());
     ctx.record("project", &uid, action);
     if !ctx.write || action == Action::Skip {
@@ -1918,7 +1911,10 @@ fn apply_project(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
             continue;
         };
         ctx.conn
-            .execute("INSERT OR IGNORE INTO project_sources (project_id, source_id) VALUES (?1, ?2)", rusqlite::params![id, source_id])
+            .execute(
+                "INSERT OR IGNORE INTO project_sources (project_id, source_id) VALUES (?1, ?2)",
+                rusqlite::params![id, source_id],
+            )
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2005,7 +2001,13 @@ fn apply_setting(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_embedding(ctx: &mut ImportCtx, rec: &Value, table: &'static str, column: &str, kind: &str) -> Result<(), String> {
+fn apply_embedding(
+    ctx: &mut ImportCtx,
+    rec: &Value,
+    table: &'static str,
+    column: &str,
+    kind: &str,
+) -> Result<(), String> {
     let uid = str_field(rec, "uid");
     let Some(existing) = ctx.lookup(table, &uid)? else {
         ctx.warnings.push(format!("{kind}: no local {table} row for uid {uid} — skipped"));
@@ -2031,16 +2033,11 @@ fn apply_embedding(ctx: &mut ImportCtx, rec: &Value, table: &'static str, column
             )
             .map_err(|e| e.to_string())?;
         ctx.conn
-            .execute(
-                "UPDATE chunk_vectors SET embedding = ?1 WHERE chunk_id = ?2",
-                rusqlite::params![norm, existing],
-            )
+            .execute("UPDATE chunk_vectors SET embedding = ?1 WHERE chunk_id = ?2", rusqlite::params![norm, existing])
             .map_err(|e| e.to_string())?;
     } else {
         let sql = format!("UPDATE {} SET {} = ?1 WHERE id = ?2", table, column);
-        ctx.conn
-            .execute(&sql, rusqlite::params![blob, existing])
-            .map_err(|e| e.to_string())?;
+        ctx.conn.execute(&sql, rusqlite::params![blob, existing]).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -2048,10 +2045,7 @@ fn apply_embedding(ctx: &mut ImportCtx, rec: &Value, table: &'static str, column
 // --- dispatcher + stream ---------------------------------------------------
 
 fn is_state_record(kind: &str) -> bool {
-    matches!(
-        kind,
-        "dispute" | "merge_action" | "setting" | "chunk_embedding" | "section_embedding" | "tag_embedding"
-    )
+    matches!(kind, "dispute" | "merge_action" | "setting" | "chunk_embedding" | "section_embedding" | "tag_embedding")
 }
 
 fn apply_core_record(ctx: &mut ImportCtx, rec: &Value) -> Result<(), String> {
@@ -2172,10 +2166,7 @@ fn entry_within_caps(size: u64, compressed: u64, max: u64, name: &str) -> Result
 
 fn read_entry_bounded<R: std::io::Read>(entry: &mut R, max: u64, name: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    entry
-        .take(max + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("reading {name}: {e}"))?;
+    entry.take(max + 1).read_to_end(&mut buf).map_err(|e| format!("reading {name}: {e}"))?;
     if buf.len() as u64 > max {
         return Err(format!("{name} is too large"));
     }
@@ -2199,9 +2190,7 @@ fn open_archive(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
 }
 
 fn read_manifest(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<ImportReport, String> {
-    let mut entry = zip
-        .by_name("manifest.json")
-        .map_err(|_| "archive has no manifest.json".to_string())?;
+    let mut entry = zip.by_name("manifest.json").map_err(|_| "archive has no manifest.json".to_string())?;
     entry_within_caps(entry.size(), entry.compressed_size(), MAX_MANIFEST_BYTES, "manifest.json")?;
     let buf = read_entry_bounded(&mut entry, MAX_MANIFEST_BYTES, "manifest.json")?;
     let manifest: Value = serde_json::from_slice(&buf).map_err(|e| format!("manifest.json: {e}"))?;
@@ -2516,9 +2505,7 @@ fn resolve_remap_path(path: &Path) -> PathBuf {
 
 fn parse_allowed_folder_roots() -> Option<Vec<PathBuf>> {
     let raw = std::env::var("ANCHOR_ALLOWED_FOLDER_ROOTS").ok()?;
-    let roots: Vec<PathBuf> = std::env::split_paths(&raw)
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
+    let roots: Vec<PathBuf> = std::env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect();
     if roots.is_empty() {
         None
     } else {
@@ -2649,10 +2636,7 @@ pub async fn export_handler(
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
     Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", result.filename),
-        )
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", result.filename))
         .header("x-anchorcore-format-version", FORMAT_VERSION.to_string())
         .body(body)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))))
@@ -2693,7 +2677,9 @@ fn enqueue_reembed(state: &AppState, source_ids: &[i64]) -> Vec<i64> {
     job_ids
 }
 
-async fn parse_options_field(field: axum::extract::multipart::Field<'_>) -> Result<ImportOptions, (StatusCode, Json<Value>)> {
+async fn parse_options_field(
+    field: axum::extract::multipart::Field<'_>,
+) -> Result<ImportOptions, (StatusCode, Json<Value>)> {
     let text = field.text().await.map_err(bad_request)?;
     if text.trim().is_empty() {
         return Ok(ImportOptions::default());
@@ -2717,10 +2703,11 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn save_upload(data_dir: &Path, mut field: axum::extract::multipart::Field<'_>) -> Result<TempFileGuard, (StatusCode, Json<Value>)> {
-    let path = data_dir
-        .join(EXPORT_DIR)
-        .join(format!("import-{:08x}{}", rand::random::<u32>(), ARCHIVE_SUFFIX));
+async fn save_upload(
+    data_dir: &Path,
+    mut field: axum::extract::multipart::Field<'_>,
+) -> Result<TempFileGuard, (StatusCode, Json<Value>)> {
+    let path = data_dir.join(EXPORT_DIR).join(format!("import-{:08x}{}", rand::random::<u32>(), ARCHIVE_SUFFIX));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(internal_error)?;
     }
@@ -2889,11 +2876,8 @@ mod tests {
         )
         .unwrap();
         let cid = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO sections (item_id, level, title, path) VALUES (?1,1,'Payments','Payments')",
-            [iid],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO sections (item_id, level, title, path) VALUES (?1,1,'Payments','Payments')", [iid])
+            .unwrap();
         let secid = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO chunks (item_id, section_id, kind, source_ref, content, level, path) VALUES (?1,?2,'section_summary','payments.md','Payments summary',1,'Payments')",
@@ -2905,11 +2889,17 @@ mod tests {
         conn.execute("INSERT INTO chunk_tags (chunk_id, tag_id) VALUES (?1,?2)", rusqlite::params![cid, tid]).unwrap();
         conn.execute("INSERT INTO projects (name, is_default) VALUES ('Payments project',1)", []).unwrap();
         let pid = conn.last_insert_rowid();
-        conn.execute("INSERT INTO project_sources (project_id, source_id) VALUES (?1,?2)", rusqlite::params![pid, sid]).unwrap();
-        conn.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1,'needs evidence','qa')", [eid]).unwrap();
+        conn.execute("INSERT INTO project_sources (project_id, source_id) VALUES (?1,?2)", rusqlite::params![pid, sid])
+            .unwrap();
+        conn.execute("INSERT INTO disputes (entity_id, reason, user) VALUES (?1,'needs evidence','qa')", [eid])
+            .unwrap();
         conn.execute("INSERT INTO merge_actions (entity_a_id, entity_b_id, status, reason) VALUES (?1,?1,'proposed','duplicate-ish')", [eid]).unwrap();
         conn.execute("INSERT INTO app_settings (key, value) VALUES ('answer_model','llama3')", []).unwrap();
-        conn.execute("INSERT INTO app_settings (key, value) VALUES ('answer_api_key','sk-live-SETTINGS-never-exported')", []).unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('answer_api_key','sk-live-SETTINGS-never-exported')",
+            [],
+        )
+        .unwrap();
         conn.execute("INSERT INTO app_settings (key, value) VALUES ('sensitive_share_agents','1')", []).unwrap();
         let store = SecretStore::new(dir.join("secrets.enc"));
         store.set(&crate::secrets::source_secret_key(sid, "token"), MARKER_TOKEN);
@@ -2972,7 +2962,11 @@ mod tests {
         let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy());
         let conn = crate::db::init_db(&db_path).unwrap();
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM system_events WHERE component='backup' AND message='export completed'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM system_events WHERE component='backup' AND message='export completed'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 1);
     }
@@ -2998,12 +2992,8 @@ mod tests {
             let conn = crate::db::init_db(&db_path).unwrap();
             conn.query_row("SELECT uid FROM sources WHERE id = ?1", [sid], |r| r.get(0)).unwrap()
         };
-        assert!(opened
-            .iter()
-            .any(|(k, v)| k == &format!("source:{}:token", uid) && v == MARKER_TOKEN));
-        assert!(opened
-            .iter()
-            .any(|(k, v)| k == &format!("source:{}:password", uid) && v == MARKER_PHRASE));
+        assert!(opened.iter().any(|(k, v)| k == &format!("source:{}:token", uid) && v == MARKER_TOKEN));
+        assert!(opened.iter().any(|(k, v)| k == &format!("source:{}:password", uid) && v == MARKER_PHRASE));
 
         // wrong passphrase and tampering fail without partial data
         assert!(open_bundle("wrong passphrase", bundle).is_err());
@@ -3022,11 +3012,7 @@ mod tests {
         let _env = EnvGuard::file_only();
         let dir = tempdir().unwrap();
         seed(dir.path());
-        let opts = ExportOptions {
-            include_secrets: true,
-            passphrase: Some("   ".to_string()),
-            ..Default::default()
-        };
+        let opts = ExportOptions { include_secrets: true, passphrase: Some("   ".to_string()), ..Default::default() };
         assert!(opts.validate().is_err());
         assert!(export_to_file(dir.path(), &opts).is_err());
     }
@@ -3038,22 +3024,15 @@ mod tests {
         seed(dir.path());
         let db_path = crate::db::resolve_db_path(&dir.path().to_string_lossy());
         let conn = crate::db::init_db(&db_path).unwrap();
-        conn.execute("UPDATE chunks SET embedding = ?1 WHERE kind = 'document'", [vec![1u8, 2, 3, 4]])
-            .unwrap();
+        conn.execute("UPDATE chunks SET embedding = ?1 WHERE kind = 'document'", [vec![1u8, 2, 3, 4]]).unwrap();
 
         let plain = export_to_file(dir.path(), &ExportOptions::default()).unwrap();
         let (_, entries) = read_archive(&plain.path);
         let records = jsonl_records(&entries);
         assert!(!records.iter().any(|r| r["type"] == "chunk_embedding"));
 
-        let with = export_to_file(
-            dir.path(),
-            &ExportOptions {
-                include_embeddings: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let with =
+            export_to_file(dir.path(), &ExportOptions { include_embeddings: true, ..Default::default() }).unwrap();
         let (_, entries) = read_archive(&with.path);
         let records = jsonl_records(&entries);
         let embedded: Vec<&Value> = records.iter().filter(|r| r["type"] == "chunk_embedding").collect();
@@ -3140,10 +3119,7 @@ mod tests {
         let report = import_archive(
             dst.path(),
             &archive.path,
-            &ImportOptions {
-                passphrase: Some("correct horse battery".to_string()),
-                ..Default::default()
-            },
+            &ImportOptions { passphrase: Some("correct horse battery".to_string()), ..Default::default() },
         )
         .unwrap();
 
@@ -3186,14 +3162,8 @@ mod tests {
         assert_eq!(report.reembed_source_ids, vec![new_sid]);
         // the bundle landed in the local secret store
         let store = SecretStore::new(dst.path().join("secrets.enc"));
-        assert_eq!(
-            store.get(&crate::secrets::source_secret_key(new_sid, "token")),
-            Some(MARKER_TOKEN.to_string())
-        );
-        assert_eq!(
-            store.get(&crate::secrets::source_secret_key(new_sid, "password")),
-            Some(MARKER_PHRASE.to_string())
-        );
+        assert_eq!(store.get(&crate::secrets::source_secret_key(new_sid, "token")), Some(MARKER_TOKEN.to_string()));
+        assert_eq!(store.get(&crate::secrets::source_secret_key(new_sid, "password")), Some(MARKER_PHRASE.to_string()));
 
         // a second import is idempotent: nothing new, everything kept local
         let again = import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
@@ -3210,7 +3180,8 @@ mod tests {
         let conn = db(src.path());
         let iid: i64 = one(&conn, &format!("SELECT id FROM ingested_items WHERE source_id = {sid}"));
         let a: i64 = one(&conn, "SELECT id FROM entities");
-        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','code choice')", [iid]).unwrap();
+        conn.execute("INSERT INTO entities (item_id, kind, summary) VALUES (?1,'decision','code choice')", [iid])
+            .unwrap();
         let b = conn.last_insert_rowid();
         conn.execute("INSERT INTO relationships (from_entity_id, to_entity_id, kind, note) VALUES (?1,?2,'conflicts_with','doc says JWT, code uses sessions')", rusqlite::params![a, b]).unwrap();
         drop(conn);
@@ -3218,7 +3189,10 @@ mod tests {
         let dst = tempdir().unwrap();
         import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
         let conn = db(dst.path());
-        assert_eq!(one::<String>(&conn, "SELECT note FROM relationships WHERE kind='conflicts_with'"), "doc says JWT, code uses sessions");
+        assert_eq!(
+            one::<String>(&conn, "SELECT note FROM relationships WHERE kind='conflicts_with'"),
+            "doc says JWT, code uses sessions"
+        );
     }
 
     #[test]
@@ -3231,7 +3205,11 @@ mod tests {
         let conn = db(src.path());
         let png = crate::assets::TEST_PNG;
         let hash = crate::assets::sha256_hex(png);
-        conn.execute("INSERT INTO asset_blobs (hash, bytes, size) VALUES (?1, ?2, ?3)", rusqlite::params![hash, png, png.len() as i64]).unwrap();
+        conn.execute(
+            "INSERT INTO asset_blobs (hash, bytes, size) VALUES (?1, ?2, ?3)",
+            rusqlite::params![hash, png, png.len() as i64],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO assets (uid, item_id, origin, src, mime, bytes_hash, size, attribution) SELECT 'a1', id, 'embed', 'x.png', 'image/png', ?1, ?2, 'embedded' FROM ingested_items",
             rusqlite::params![hash, png.len() as i64],
@@ -3359,7 +3337,11 @@ mod tests {
         let src = tempdir().unwrap();
         let sid = seed(src.path());
         let conn = db(src.path());
-        conn.execute("UPDATE ingested_items SET content_hash = 'h1', processed_hash = 'h1' WHERE source_id = ?1", [sid]).unwrap();
+        conn.execute(
+            "UPDATE ingested_items SET content_hash = 'h1', processed_hash = 'h1' WHERE source_id = ?1",
+            [sid],
+        )
+        .unwrap();
         drop(conn);
         let archive = exported(src.path(), ExportOptions::default());
         let dst = tempdir().unwrap();
@@ -3432,7 +3414,8 @@ mod tests {
         assert!(archived_pdf_suspect(&rec), "no field: scored from the text");
         let clean = serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": "Cancellations and notifications."});
         assert!(!archived_pdf_suspect(&clean));
-        let stored = serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": shredded, "pdf_suspect": false});
+        let stored =
+            serde_json::json!({"title": "r.pdf", "external_id": "docs/r.pdf", "text": shredded, "pdf_suspect": false});
         assert!(!archived_pdf_suspect(&stored), "an archived verdict is taken as is");
     }
 
@@ -3443,20 +3426,13 @@ mod tests {
         seed(src.path());
         let archive = exported(
             src.path(),
-            ExportOptions {
-                include_secrets: true,
-                passphrase: Some("right".to_string()),
-                ..Default::default()
-            },
+            ExportOptions { include_secrets: true, passphrase: Some("right".to_string()), ..Default::default() },
         );
         let dst = tempdir().unwrap();
         let err = import_archive(
             dst.path(),
             &archive.path,
-            &ImportOptions {
-                passphrase: Some("wrong".to_string()),
-                ..Default::default()
-            },
+            &ImportOptions { passphrase: Some("wrong".to_string()), ..Default::default() },
         )
         .unwrap_err();
         assert!(err.contains("wrong passphrase"), "{err}");
@@ -3472,15 +3448,8 @@ mod tests {
         seed(src.path());
         let archive = exported(src.path(), ExportOptions::default());
         let dst = tempdir().unwrap();
-        let report = import_archive(
-            dst.path(),
-            &archive.path,
-            &ImportOptions {
-                dry_run: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let report =
+            import_archive(dst.path(), &archive.path, &ImportOptions { dry_run: true, ..Default::default() }).unwrap();
         assert!(report.dry_run);
         assert_eq!(report.mode, "dry_run");
         assert_eq!(report.imported.get("source"), Some(&1), "reports what would happen");
@@ -3500,10 +3469,7 @@ mod tests {
         let conn = db(dst.path());
         conn.execute("INSERT INTO sources (name, connector) VALUES ('local','folder')", []).unwrap();
 
-        let opts = ImportOptions {
-            mode: ImportMode::Replace,
-            ..Default::default()
-        };
+        let opts = ImportOptions { mode: ImportMode::Replace, ..Default::default() };
         assert!(import_archive(dst.path(), &archive.path, &opts).is_err(), "replace without confirm");
 
         let opts = ImportOptions {
@@ -3533,15 +3499,13 @@ mod tests {
         import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
         // local record state moves forward after the export…
         let conn = db(dst.path());
-        conn.execute("UPDATE entities SET status='disputed', owner='me', updated_at='2999-01-01 00:00:00'", []).unwrap();
+        conn.execute("UPDATE entities SET status='disputed', owner='me', updated_at='2999-01-01 00:00:00'", [])
+            .unwrap();
         // …and a re-import must not clobber it (LWW)
         let report = import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
         assert_eq!(report.skipped.get("entity"), Some(&1u64));
         assert_eq!(one::<String>(&conn, "SELECT status FROM entities"), "disputed");
-        assert!(report
-            .conflicts
-            .iter()
-            .any(|c| c["type"] == "entity" && c["action"] == "kept-local"));
+        assert!(report.conflicts.iter().any(|c| c["type"] == "entity" && c["action"] == "kept-local"));
     }
 
     #[test]
@@ -3560,7 +3524,8 @@ mod tests {
         import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
         assert_eq!(one::<i64>(&conn, "SELECT COUNT(*) FROM ingested_items"), 1);
         assert_eq!(one::<String>(&conn, "SELECT external_id FROM ingested_items"), "payments.md");
-        let orphans = one::<i64>(&conn, "SELECT COUNT(*) FROM chunks WHERE item_id NOT IN (SELECT id FROM ingested_items)");
+        let orphans =
+            one::<i64>(&conn, "SELECT COUNT(*) FROM chunks WHERE item_id NOT IN (SELECT id FROM ingested_items)");
         assert_eq!(orphans, 0);
     }
 
@@ -3579,7 +3544,9 @@ mod tests {
 
         let slip = dst.path().join("slip.anchorcore-backup");
         std::fs::write(&slip, zip_of(&[("../evil.txt", b"no".as_slice()), ("data.jsonl", b"".as_slice())])).unwrap();
-        assert!(import_archive(dst.path(), &slip, &ImportOptions::default()).unwrap_err().contains("unsafe entry name"));
+        assert!(import_archive(dst.path(), &slip, &ImportOptions::default())
+            .unwrap_err()
+            .contains("unsafe entry name"));
 
         let notzip = dst.path().join("notzip.anchorcore-backup");
         std::fs::write(&notzip, b"definitely not a zip").unwrap();
@@ -3615,7 +3582,8 @@ mod tests {
         seed(src.path());
         {
             let conn = db(src.path());
-            let (iid, sid): (i64, i64) = conn.query_row("SELECT id, source_id FROM ingested_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let (iid, sid): (i64, i64) =
+                conn.query_row("SELECT id, source_id FROM ingested_items", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             conn.execute("UPDATE ingested_items SET is_glossary = 1 WHERE id = ?1", [iid]).unwrap();
             crate::vocab::add_manual(&conn, "kyc", "know your customer").unwrap();
             let ca = crate::vocab::normalize_pair("dd", "direct debit").unwrap();
@@ -3636,7 +3604,11 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("dd".into(), "glossary".into(), true), ("kyc".into(), "manual".into(), false), ("sla".into(), "rule".into(), true)]
+            [
+                ("dd".into(), "glossary".into(), true),
+                ("kyc".into(), "manual".into(), false),
+                ("sla".into(), "rule".into(), true)
+            ]
         );
         assert_eq!(one::<i64>(&conn, "SELECT is_glossary FROM ingested_items"), 1, "the mark round-trips");
         let again = import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
@@ -3650,23 +3622,11 @@ mod tests {
         let src = tempdir().unwrap();
         seed(src.path());
         // a vector from another embed model (wrong dim) must not be trusted
-        db(src.path())
-            .execute("UPDATE chunks SET embedding = ?1 WHERE kind='document'", [vec![9u8; 8]])
-            .unwrap();
-        let archive = exported(
-            src.path(),
-            ExportOptions {
-                include_embeddings: true,
-                ..Default::default()
-            },
-        );
+        db(src.path()).execute("UPDATE chunks SET embedding = ?1 WHERE kind='document'", [vec![9u8; 8]]).unwrap();
+        let archive = exported(src.path(), ExportOptions { include_embeddings: true, ..Default::default() });
         let dst = tempdir().unwrap();
         let report = import_archive(dst.path(), &archive.path, &ImportOptions::default()).unwrap();
-        assert!(
-            report.warnings.iter().any(|w| w.contains("this app uses")),
-            "{:?}",
-            report.warnings
-        );
+        assert!(report.warnings.iter().any(|w| w.contains("this app uses")), "{:?}", report.warnings);
         assert_eq!(one::<i64>(&db(dst.path()), "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL"), 0);
 
         // folder remap: the dry run lists the old path, the import applies the new one
@@ -3754,11 +3714,7 @@ mod tests {
         let Ok(entries) = std::fs::read_dir(dir.join(EXPORT_DIR)) else {
             return Vec::new();
         };
-        entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().ends_with(ARCHIVE_SUFFIX))
-            .collect()
+        entries.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(ARCHIVE_SUFFIX)).collect()
     }
 
     #[test]
@@ -3768,9 +3724,7 @@ mod tests {
         let _env = EnvGuard::file_only();
         let dir = tempdir().unwrap();
         let sid = seed(dir.path());
-        db(dir.path())
-            .execute("UPDATE sources SET config = '{not-valid-json' WHERE id = ?1", [sid])
-            .unwrap();
+        db(dir.path()).execute("UPDATE sources SET config = '{not-valid-json' WHERE id = ?1", [sid]).unwrap();
         let err = export_to_file(dir.path(), &ExportOptions::default()).unwrap_err();
         assert!(err.contains("invalid config JSON"), "{err}");
         assert!(export_archives(dir.path()).is_empty(), "partial archive must be removed");
@@ -3783,9 +3737,7 @@ mod tests {
         let _env = EnvGuard::file_only();
         let dir = tempdir().unwrap();
         let sid = seed(dir.path());
-        db(dir.path())
-            .execute("UPDATE sources SET config = X'deadbeef' WHERE id = ?1", [sid])
-            .unwrap();
+        db(dir.path()).execute("UPDATE sources SET config = X'deadbeef' WHERE id = ?1", [sid]).unwrap();
         let err = export_to_file(dir.path(), &ExportOptions::default()).unwrap_err();
         assert!(err.contains("failed to decode source row"), "{err}");
         assert!(export_archives(dir.path()).is_empty(), "partial archive must be removed");
@@ -3799,8 +3751,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let sid1 = seed(dir.path());
         let conn = db(dir.path());
-        conn.execute("INSERT INTO sources (name, connector, config, label) VALUES ('docs','folder','{}','internal')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO sources (name, connector, config, label) VALUES ('docs','folder','{}','internal')",
+            [],
+        )
+        .unwrap();
         let sid2 = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO ingested_items (source_id, external_id, title, text, content_hash) VALUES (?1,'a.md','a','a','h2')",
@@ -3848,8 +3803,7 @@ mod tests {
         assert_eq!(ctx.lookup("sources", "no-such-uid").unwrap(), None);
         assert_eq!(ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", 999_999).unwrap(), None);
 
-        conn.execute("UPDATE sources SET created_at = X'deadbeef' WHERE id = ?1", [sid])
-            .unwrap();
+        conn.execute("UPDATE sources SET created_at = X'deadbeef' WHERE id = ?1", [sid]).unwrap();
         let err = ctx.stamp_of("SELECT created_at FROM sources WHERE id=?1", sid).unwrap_err();
         assert!(err.contains("stamp_of"), "{err}");
 

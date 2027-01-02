@@ -144,9 +144,8 @@ fn active_sync_job(conn: &Connection, source_id: i64) -> Option<i64> {
 /// `BEGIN IMMEDIATE` (see `maybe_promote` / `create_job`) and returns the
 /// promoted ids.
 fn promote_pending_inner(conn: &Connection) -> Vec<i64> {
-    let running: i64 = conn
-        .query_row("SELECT COUNT(*) FROM jobs WHERE status = 'running'", [], |r| r.get(0))
-        .unwrap_or(0);
+    let running: i64 =
+        conn.query_row("SELECT COUNT(*) FROM jobs WHERE status = 'running'", [], |r| r.get(0)).unwrap_or(0);
     let slots = (MAX_CONCURRENT as i64) - running;
     if slots <= 0 {
         return vec![];
@@ -155,16 +154,15 @@ fn promote_pending_inner(conn: &Connection) -> Vec<i64> {
         Ok(s) => s,
         Err(_) => return vec![],
     };
-    let pending: Vec<i64> = stmt
-        .query_map([slots], |r| r.get(0))
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect();
+    let pending: Vec<i64> = stmt.query_map([slots], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
     // R48.12: only rows that actually flipped count as promoted.
     pending
         .into_iter()
         .filter(|id| {
-            match conn.execute("UPDATE jobs SET status = 'running', started_at = datetime('now') WHERE id = ?1 AND status='pending'", [*id]) {
+            match conn.execute(
+                "UPDATE jobs SET status = 'running', started_at = datetime('now') WHERE id = ?1 AND status='pending'",
+                [*id],
+            ) {
                 Ok(n) => n == 1,
                 Err(e) => {
                     tracing::warn!(target: "anchorcore::jobs", "job {id} not promoted: {e}");
@@ -325,7 +323,7 @@ pub async fn list_handler(State(state): State<AppState>, Query(q): Query<JobsQue
             Err(_) => return serde_json::Value::Array(vec![]),
         };
         let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(param_refs.as_slice(), |r| job_json(r)).unwrap();
+        let rows = stmt.query_map(param_refs.as_slice(), job_json).unwrap();
         let out: Vec<serde_json::Value> = rows.filter_map(|r| r.ok()).collect();
         serde_json::Value::Array(out)
     }).await.unwrap();
@@ -338,20 +336,23 @@ pub async fn running_handler(State(state): State<AppState>) -> Json<serde_json::
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
         let mut stmt = conn.prepare("SELECT id, source_id, kind, status, total, processed, result, error, created_at, started_at, finished_at FROM jobs WHERE status = 'running' ORDER BY created_at").unwrap();
-        let rows = stmt.query_map([], |r| job_json(r)).unwrap();
+        let rows = stmt.query_map([], job_json).unwrap();
         let out: Vec<serde_json::Value> = rows.filter_map(|r| r.ok()).collect();
         serde_json::Value::Array(out)
     }).await.unwrap();
     Json(result)
 }
 
-pub async fn get_handler(State(state): State<AppState>, Path(job_id): Path<i64>) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+pub async fn get_handler(
+    State(state): State<AppState>,
+    Path(job_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let data_dir = state.data_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         let db_path = crate::db::resolve_db_path(&data_dir);
         let conn = crate::common::open_db_path(&db_path);
         let mut stmt = conn.prepare("SELECT id, source_id, kind, status, total, processed, result, error, created_at, started_at, finished_at FROM jobs WHERE id = ?1").unwrap();
-        match stmt.query_row([job_id], |r| job_json(r)) {
+        match stmt.query_row([job_id], job_json) {
             Ok(v) => Ok(Json(v)),
             Err(_) => Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Job not found"})))),
         }
@@ -372,7 +373,10 @@ fn api_error(code: StatusCode, detail: String) -> ApiError {
 /// (including a second cancel) is 409. An orphaned `running` row with no
 /// live task behind it cancels the same way. The body carries the job's
 /// progress so the UI can say what was kept.
-pub async fn cancel_handler(State(state): State<AppState>, Path(job_id): Path<i64>) -> Result<Json<serde_json::Value>, ApiError> {
+pub async fn cancel_handler(
+    State(state): State<AppState>,
+    Path(job_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let data_dir = state.data_dir.clone();
     let jobs = state.jobs.clone();
     tokio::task::spawn_blocking(move || cancel_job_blocking(&data_dir, &jobs, job_id))
@@ -382,16 +386,16 @@ pub async fn cancel_handler(State(state): State<AppState>, Path(job_id): Path<i6
 
 fn cancel_job_blocking(data_dir: &str, jobs: &JobManager, job_id: i64) -> Result<Json<serde_json::Value>, ApiError> {
     let conn = crate::common::open_data_db(data_dir);
-    let row: Option<(String, String)> = conn
-        .query_row("SELECT status, kind FROM jobs WHERE id = ?1", [job_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok();
+    let row: Option<(String, String)> =
+        conn.query_row("SELECT status, kind FROM jobs WHERE id = ?1", [job_id], |r| Ok((r.get(0)?, r.get(1)?))).ok();
     let Some((status, kind)) = row else {
         return Err(api_error(StatusCode::NOT_FOUND, "Job not found".to_string()));
     };
     // `cancel` is the atomic gate: a row that is already terminal (or was
     // cancelled/finished between the read above and now) is a conflict.
     if !jobs.cancel(&conn, job_id) {
-        let now: String = conn.query_row("SELECT status FROM jobs WHERE id = ?1", [job_id], |r| r.get(0)).unwrap_or(status);
+        let now: String =
+            conn.query_row("SELECT status FROM jobs WHERE id = ?1", [job_id], |r| r.get(0)).unwrap_or(status);
         return Err(api_error(StatusCode::CONFLICT, format!("Job #{job_id} is {now}, not running")));
     }
     request_cancel(data_dir, job_id);
@@ -431,8 +435,10 @@ mod tests {
             let sid = mk_source(&conn, &format!("s{i}"));
             mgr.create_job(&conn, sid, "sync").unwrap();
         }
-        let running: i64 = conn.query_row("SELECT COUNT(*) FROM jobs WHERE status='running'", [], |r| r.get(0)).unwrap();
-        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM jobs WHERE status='pending'", [], |r| r.get(0)).unwrap();
+        let running: i64 =
+            conn.query_row("SELECT COUNT(*) FROM jobs WHERE status='running'", [], |r| r.get(0)).unwrap();
+        let pending: i64 =
+            conn.query_row("SELECT COUNT(*) FROM jobs WHERE status='pending'", [], |r| r.get(0)).unwrap();
         assert_eq!(running, MAX_CONCURRENT as i64);
         assert_eq!(pending, 2);
     }
@@ -590,7 +596,8 @@ mod tests {
         let a = mgr.create_job(&conn, s1, "sync").unwrap();
         let _b = mgr.create_job(&conn, s2, "sync").unwrap();
         let c = mgr.create_job(&conn, s3, "sync").unwrap();
-        let status = |id: i64| -> String { conn.query_row("SELECT status FROM jobs WHERE id=?1", [id], |r| r.get(0)).unwrap() };
+        let status =
+            |id: i64| -> String { conn.query_row("SELECT status FROM jobs WHERE id=?1", [id], |r| r.get(0)).unwrap() };
         assert_eq!(status(c), "pending");
         mgr.complete(&conn, a, false, Some("boom"));
         assert_eq!(status(a), "failed");
