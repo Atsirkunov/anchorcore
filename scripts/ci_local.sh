@@ -29,7 +29,8 @@ python3 "$ROOT/rust/scripts/sync_version.py" --check
 echo "==> 2/6 Rust format, strict check, and hard clippy gate"
 (cd "$ROOT/rust" && cargo fmt --check)
 (cd "$ROOT/rust" && RUSTFLAGS="-D warnings" cargo check --all-targets)
-(cd "$ROOT/rust" && cargo clippy -p anchorcore -- \
+(cd "$ROOT/rust" && RUSTFLAGS="-D warnings" cargo clippy -p anchorcore -- \
+  -A clippy::all \
   -D clippy::correctness \
   -D clippy::suspicious \
   -D clippy::perf \

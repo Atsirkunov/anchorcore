@@ -77,6 +77,7 @@ jobs:
         working-directory: rust
         run: >-
           cargo clippy -p anchorcore --
+          -A clippy::all
           -D clippy::correctness
           -D clippy::suspicious
           -D clippy::perf
