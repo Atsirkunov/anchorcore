@@ -18,6 +18,8 @@ Key facts:
 - [For teams](https://anchorcore.dev/team): Team Self-Hosted features, 14-day free trial key form, comparison table, 25+ seat quote form
 - [Hosted waitlist](https://anchorcore.dev/hosted): early-access Managed Cloud waitlist
 - [Security notes](https://anchorcore.dev/security): every outbound network call, Sensitive gate, Argon2id auth, roles, tokens, known limits
+- [AnchorCore vs Multi-MCP](https://anchorcore.dev/vs/multi-mcp): measured comparison of one local MCP vs 4–5 direct SaaS MCP servers
+- [AnchorCore vs qmd & ripgrep](https://anchorcore.dev/vs/qmd-and-grep): when local CLI Markdown/code search is enough vs when cross-silo connectors and Sensitive gating earn their keep
 - [AnchorCore vs NotebookLM](https://anchorcore.dev/vs/notebooklm): comparison with NotebookLM
 - [Terms of Service](https://anchorcore.dev/terms): Tsirkunov Holding OÜ terms, 30-day refunds, perpetual fallback, liability cap
 - [Privacy notice](https://anchorcore.dev/privacy): zero cookies/analytics, Stripe Managed Payments, Cloudflare Email Sending, GDPR rights

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AnchorCore vs qmd &amp; ripgrep: When Local CLI Search Is Enough — AnchorCore</title>
+  <meta name="description" content="Honest comparison of AnchorCore against ripgrep and local Markdown CLI search tools like qmd: when free CLI tools are all you need, and when cross-silo connectors, PDF/Office/diagram parsing, Sensitive gating, and Team /mcp earn their keep." />
+  <link rel="canonical" href="https://anchorcore.dev/vs/qmd-and-grep" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <script>
+    // Theme before first paint (no flash): Light unless the visitor chose Auto or Dark (src/themeMode.ts).
+    (function () {
+      var m = null;
+      try { m = localStorage.getItem("theme-mode"); } catch (e) {}
+      var dark = m === "dark" || (m === "auto" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
+      <nav class="nav">
+        <a href="/#how">How it works</a>
+        <a href="/security">Security</a>
+        <a href="/guides">Guides</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/team">For teams</a>
+        <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+      <a class="nav-cta" href="/#download">Download</a>
+      <details class="navmenu" id="navmenu">
+        <summary class="navmenu-btn"><span class="sr-only">Sections</span><span class="burger" aria-hidden="true"></span></summary>
+        <nav class="nav-mobile">
+          <a href="/#how">How it works</a>
+          <a href="/security">Security</a>
+          <a href="/guides">Guides</a>
+          <a href="/#pricing">Pricing</a>
+          <a href="/team">For teams</a>
+          <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <main>
+    <article class="guide-page">
+      <div class="wrap">
+        <p class="crumbs"><a href="/">AnchorCore</a> <span aria-hidden="true">/</span> vs qmd &amp; grep</p>
+        <h1>AnchorCore vs <code>qmd</code> and <code>ripgrep</code>: when CLI search is enough</h1>
+        <div class="guide-body">
+          <p>Developers rightly ask a blunt question before installing another tool: <em>"My coding agent already has <code>ripgrep</code>, and free local Markdown search CLIs like <code>qmd</code> exist — why would I run AnchorCore?"</em> The short answer is that for a single open code repo or a pure Markdown folder on one laptop, <code>ripgrep</code> and lightweight Markdown CLIs are often all you need. AnchorCore does not replace <code>rg</code> inside your active editor. It solves the layer above it: mixed formats (PDFs, Office, diagrams, code), live external tools (GitHub, Notion, Confluence, Slack, Jira, Linear, Drive, Miro, JSON APIs), cross-silo ranking, an upstream <code>Sensitive</code> gate, and shared Team memory.</p>
+
+          <h2 id="short">The short version</h2>
+          <div class="table-scroll"><table>
+            <thead>
+              <tr>
+                <th scope="col"></th>
+                <th scope="col"><code>ripgrep</code> + agent <code>Read</code></th>
+                <th scope="col">Local Markdown CLI (e.g. <code>qmd</code>)</th>
+                <th scope="col">AnchorCore</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Best job</th><td>Exact literal/regex search inside the repo currently open in your IDE.</td><td>Fast local BM25 + semantic search over a folder of plain Markdown notes on one machine.</td><td>Unified private search &amp; cited MCP context across folders, code, binary docs, and SaaS trackers — solo or Team.</td></tr>
+              <tr><th scope="row">Sources indexed</th><td>Local text files in the current workspace.</td><td>Local Markdown / plain-text directories.</td><td>10 live connectors: folders/Obsidian, GitHub (PRs, Issues, Discussions, ADRs), Notion, Confluence, Slack (ZIP or live Bot), Drive, Jira, Linear, Miro, and <a href="/guides/json-api">any JSON API</a>.</td></tr>
+              <tr><th scope="row">Binary docs &amp; diagrams</th><td>None (skips PDFs, Word, Excel, PowerPoint, diagrams).</td><td>Markdown-focused; no native Office/PDF/diagram pipeline.</td><td>Adaptive PDF extraction, <code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, HTML, code symbols, config keys, draw.io/Excalidraw/Visio diagrams, plus embedded images served via <code>get_asset</code>.</td></tr>
+              <tr><th scope="row">Payload size on a real repo</th><td><strong>42.1k tokens</strong> (full <code>Read</code>) or <strong>11.0k tokens</strong> (120-line slices) across multi-file questions on AnchorCore's 198-file repo.</td><td>Compact Markdown snippets (local files only).</td><td><strong>3.5k tokens</strong> in 1 live MCP <code>search k=8</code> call (<strong>12.1× smaller</strong> than full <code>Read</code>), lifting doc+code coverage from 70% → 90%.</td></tr>
+              <tr><th scope="row">Noise &amp; version control</th><td>Raw match list; test fixtures and <code>PRD-v1..v5</code> copies compete equally with live docs.</td><td>Single-folder ranking; no structured decision/action log.</td><td>Identifier-split FTS (<code>camelCase</code>/<code>snake_case</code>), live-first ranking over test fixtures, cross-doc near-duplicate collapsing (1/5 version cap), structured <code>decisions</code>/<code>actions</code> with supersession, and 90% abstention on unanswerables.</td></tr>
+              <tr><th scope="row">Upstream <code>Sensitive</code> gate</th><td>None — anything in the workspace can be read into the agent's context.</td><td>Local-only (no per-source/doc cloud-sharing gate or audit log).</td><td>Per-source &amp; per-document <code>Sensitive</code> marks withheld from agents and unapproved cloud models before a single title or line leaves the machine; audited in <code>system_events</code>.</td></tr>
+              <tr><th scope="row">Human UI &amp; Team mode</th><td>Terminal / editor only.</td><td>CLI + local MCP.</td><td>Built-in web UI (streaming cited answers, slide-over line-highlighted source drawer, Decisions/Actions views) + 1-container Team Docker with Argon2id auth, roles, and Streamable HTTP <code>/mcp</code>.</td></tr>
+              <tr><th scope="row">Cost &amp; license</th><td>Free, open source.</td><td>Free, open source.</td><td>Source-available. Free for personal use (+ 30-day work eval); Pro Solo $99/yr; Team $490/yr early-adopter flat up to 25 members (perpetual fallback).</td></tr>
+            </tbody>
+          </table></div>
+
+          <h2 id="real-repo">Real-repo measurement: <code>ripgrep</code> + <code>Read</code> vs. AnchorCore MCP</h2>
+          <p>Even on a pure local repository with zero SaaS connectors — AnchorCore's own 198-file Rust + Markdown codebase (3.67 MB, ~917k tokens) — naive agent grep-and-read loops burn context quickly because coding agents pull whole files to verify context around a match. In <a href="https://github.com/Atsirkunov/anchorcore/blob/main/scripts/bench_multisilo_agent.py" rel="noopener noreferrer"><code>scripts/bench_multisilo_agent.py --backend live-binary</code></a> (10 cross-cutting architecture + implementation questions spanning <code>docs/</code> and <code>rust/crates/anchorcore/src/</code>):</p>
+          <ul>
+            <li><strong><code>ripgrep</code> + full file <code>Read</code>:</strong> ~42,060 payload tokens/question, 70% combined doc+code coverage.</li>
+            <li><strong><code>ripgrep</code> + 120-line windowed <code>Read</code>:</strong> ~10,952 payload tokens/question, 70% coverage.</li>
+            <li><strong>AnchorCore live binary (<code>POST /mcp</code> <code>search k=8</code>):</strong> <strong>3,470 payload tokens/question</strong> in 1 call (<strong>12.1× smaller</strong> than full <code>Read</code>, <strong>3.2× smaller</strong> than 120-line slices) with <strong>90% combined doc+code coverage</strong> (95% recall).</li>
+          </ul>
+          <p>In practice, the best workflow is <strong>both</strong>: use AnchorCore to find the right architecture decision, ticket, PDF section, or cross-module entry point in one 3.5k-token call, then let your coding agent use <code>ripgrep</code> and <code>Read</code> on the exact file and line range it needs to edit.</p>
+
+          <h2 id="cli-fits">When <code>ripgrep</code> or <code>qmd</code> is the better fit</h2>
+          <ul>
+            <li><strong>Everything you need is in the one repo you have open.</strong> <code>rg</code> needs zero indexing, reads unsaved edits immediately, and handles exact regexes and symbol renames better than any search index.</li>
+            <li><strong>Your entire library is plain Markdown on one laptop.</strong> If you have no PDFs, Office files, diagrams, GitHub/Jira/Linear/Notion/Confluence/Slack sources, no browser UI need, and no <code>Sensitive</code> gate requirement, a lightweight free Markdown CLI is smaller and simpler.</li>
+            <li><strong>You require an OSI-approved open-source license.</strong> AnchorCore's code is public and auditable, but ongoing commercial use requires a paid license (Personal + 30-day work eval are free).</li>
+            <li><strong>You want structural code refactoring.</strong> Use <code>ripgrep</code>, <code>ast-grep</code>, or your language server (LSP).</li>
+          </ul>
+
+          <h2 id="anchorcore-fits">When AnchorCore earns its keep</h2>
+          <ul>
+            <li><strong>Real company context isn't just Markdown.</strong> Important constraints live in customer PDFs, Word specs, Excel tables, draw.io architecture diagrams, GitHub PR reviews, Slack threads, Jira/Linear tickets, and Confluence runbooks.</li>
+            <li><strong>You want non-engineers and coding agents on the same source of truth.</strong> Product, ops, or legal teammates can search and verify citations in the browser UI while engineers query the same index from Claude Code, Cursor, or Codex over MCP.</li>
+            <li><strong>Some files must never enter an external agent's prompt.</strong> Mark a source or single file <code>Sensitive</code> and AnchorCore withholds it locally before any agent or unapproved cloud model sees it — see <a href="/security">what leaves your machine</a>.</li>
+            <li><strong>Your team wants shared memory without a heavy RAG stack.</strong> Team edition runs as one Rust Docker container with one SQLite volume, Argon2id sign-in, and scoped read-only <code>ac_tok_*</code> API tokens for Streamable HTTP <code>/mcp</code>.</li>
+          </ul>
+
+          <h2 id="try">Try it on real files</h2>
+          <p>Test it against the <a href="/guides/sample">10-file sample company</a> or your own <a href="/guides/obsidian">Obsidian vault</a> (Personal is free forever, with a 30-day work evaluation). See also: <a href="/vs/multi-mcp">AnchorCore vs Multi-MCP servers</a> · <a href="/vs/notebooklm">AnchorCore vs NotebookLM</a>.</p>
+          <p><a class="btn primary" href="/#download">Download, free for personal use</a> <a class="btn secondary" href="/guides/obsidian">Use with Obsidian</a></p>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/vs/multi-mcp">vs Multi-MCP</a> · <a href="/vs/qmd-and-grep">vs qmd &amp; grep</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
+    </div>
+  </footer>
+
+  <script type="module" src="/src/guide.ts"></script>
+</body>
+</html>

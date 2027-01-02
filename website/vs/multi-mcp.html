@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AnchorCore vs Multi-MCP Servers: One Local MCP vs Vendor Fan-Out — AnchorCore</title>
+  <meta name="description" content="Comparing one local AnchorCore MCP server against wiring coding agents directly to 4–5 vendor MCPs (Jira, Confluence, Linear, Notion, Drive): measured token cost, tool-swap lock-in, Sensitive gating, and when vendor MCPs still win." />
+  <link rel="canonical" href="https://anchorcore.dev/vs/multi-mcp" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <script>
+    // Theme before first paint (no flash): Light unless the visitor chose Auto or Dark (src/themeMode.ts).
+    (function () {
+      var m = null;
+      try { m = localStorage.getItem("theme-mode"); } catch (e) {}
+      var dark = m === "dark" || (m === "auto" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/"><svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg>AnchorCore</a>
+      <nav class="nav">
+        <a href="/#how">How it works</a>
+        <a href="/security">Security</a>
+        <a href="/guides">Guides</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/team">For teams</a>
+        <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+      <a class="nav-cta" href="/#download">Download</a>
+      <details class="navmenu" id="navmenu">
+        <summary class="navmenu-btn"><span class="sr-only">Sections</span><span class="burger" aria-hidden="true"></span></summary>
+        <nav class="nav-mobile">
+          <a href="/#how">How it works</a>
+          <a href="/security">Security</a>
+          <a href="/guides">Guides</a>
+          <a href="/#pricing">Pricing</a>
+          <a href="/team">For teams</a>
+          <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noreferrer">GitHub ↗</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <main>
+    <article class="guide-page">
+      <div class="wrap">
+        <p class="crumbs"><a href="/">AnchorCore</a> <span aria-hidden="true">/</span> vs Multi-MCP</p>
+        <h1>AnchorCore vs connecting multiple vendor MCP servers</h1>
+        <div class="guide-body">
+          <p>Most SaaS tools now ship an official MCP server: Atlassian Rovo for Jira and Confluence, Linear MCP, Notion MCP, Google Drive MCP, GitHub MCP, Slack MCP. If you only need your coding agent to read or write inside one tool, connecting that vendor's MCP directly is the simplest path. Once real engineering questions span repos, tickets, specs, and docs, wiring four or five vendor MCPs straight into every developer's IDE creates three structural problems: context bloat, prompt and config lock-in, and no upstream privacy boundary. This page lays out the measured numbers and says plainly where vendor MCPs still win.</p>
+
+          <h2 id="measured">Measured: 1 local MCP search vs. 4 SaaS MCPs + <code>grep</code></h2>
+          <p>To avoid hand-waving, we built a deterministic benchmark (<a href="https://github.com/Atsirkunov/anchorcore/blob/main/scripts/bench_multisilo_agent.py" rel="noopener noreferrer"><code>scripts/bench_multisilo_agent.py --backend live-binary</code></a>) across 301 multi-silo engineering documents (code, YAML configs, Linear issues, Drive specs, Notion PRDs v1–v5, and Confluence runbooks) and 12 three-silo questions. The AnchorCore column is measured directly against the compiled Rust release binary over <code>POST /mcp</code> (<code>search k=8</code>, live wire JSON, real per-document <code>Sensitive</code> gate). Because modern coding agents increasingly use deferred tool loading, we compare against <strong>both</strong> an eager multi-MCP client and a best-case oracle-routed 3-silo baseline with deferred tool search:</p>
+
+          <div class="table-scroll"><table>
+            <thead>
+              <tr>
+                <th scope="col">Cross-silo question (avg of 12)</th>
+                <th scope="col">4 SaaS MCPs + <code>grep</code> (eager)</th>
+                <th scope="col">Oracle-routed 3 silos (deferred tools)</th>
+                <th scope="col">AnchorCore live binary (<code>search k=8</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">MCP tool schemas / turn</th><td>~28,200 tokens</td><td>~2,800 tokens (loaded on demand)</td><td><strong>2,425 tokens</strong> (12 tools, live wire JSON)</td></tr>
+              <tr><th scope="row">Tool calls &amp; LLM turns</th><td>~14 calls (3 LLM turns)</td><td>~9 calls (3 LLM turns)</td><td><strong>1 local call (2 LLM turns)</strong></td></tr>
+              <tr><th scope="row">Context payload returned</th><td>~25,400 tokens (full pages &amp; JSON)</td><td>~15,200 tokens</td><td><strong>~3,070 tokens</strong> (-88% / -80%)</td></tr>
+              <tr><th scope="row">Cumulative billed LLM input</th><td>~114,800 tokens / question</td><td>~27,200 tokens / question</td><td><strong>~9,200 tokens / question</strong> (12.5× / 3.0× cheaper)</td></tr>
+              <tr><th scope="row">Multi-silo recall</th><td>97.2%</td><td>97.2%</td><td><strong>97.2%</strong> (11/12 full coverage)</td></tr>
+              <tr><th scope="row"><code>Sensitive</code> docs leaked to agent</th><td>4 leaks (if OAuth can read)</td><td>1 leak</td><td><strong>0 leaks</strong> (held back locally upstream)</td></tr>
+            </tbody>
+          </table></div>
+          <p><strong>Methodology note.</strong> AnchorCore's schema size (2,425 tokens), payload size (3,067 tokens), recall, and 0-leak gating are measured on the live compiled binary. The vendor columns model published SaaS MCP tool-surface sizes and JSON/page response payloads deterministically (~4 chars/token) so anyone can inspect and rerun the exact script in the repository.</p>
+
+          <h2 id="architecture">Side-by-side comparison</h2>
+          <div class="table-scroll"><table>
+            <thead>
+              <tr>
+                <th scope="col"></th>
+                <th scope="col">AnchorCore (1 local/VPC MCP)</th>
+                <th scope="col">Direct vendor MCP servers (4–5 tools)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Agent setup per laptop</th><td>One MCP entry (<code>anchorcore mcp</code> stdio or Team Streamable HTTP <code>/mcp</code>) with 12 read-only tools.</td><td>Separate install, OAuth token, and refresh cycle per vendor across Claude Code, Cursor, Codex, Windsurf, and Zed.</td></tr>
+              <tr><th scope="row">Swapping SaaS tools</th><td>Swap Jira → Linear or Confluence → Git Markdown inside AnchorCore; zero changes to <code>CLAUDE.md</code>, skills, or developer IDE configs. Old and new sources rank together during migration.</td><td>Re-authenticate a new MCP on every laptop and rewrite every team prompt/skill that names vendor-specific tool schemas.</td></tr>
+              <tr><th scope="row">Retired tools &amp; local files</th><td>Export an old wiki or Slack workspace to a local folder, cancel the seats, and keep years of decisions searchable next to live trackers. Also indexes PDFs, Word, Excel, diagrams, and <a href="/guides/json-api">any JSON API</a>.</td><td>Requires keeping paid API seats alive; internal tools and legacy JSON APIs have no vendor MCP unless you build and host one.</td></tr>
+              <tr><th scope="row">Cross-silo ranking &amp; dedupe</th><td>Single RRF pass (hierarchical TOC + BM25 + vector) across every source, live-first ranking over test fixtures, and cross-doc near-duplicate collapsing (<code>PRD-v1..v5</code> capped to 1/5 slots).</td><td>Separate per-vendor result islands; the LLM burns extra turns merging raw Jira ADF JSON, Notion block trees, and Confluence HTML.</td></tr>
+              <tr><th scope="row">Upstream <code>Sensitive</code> gate</th><td>Per-source and per-document <code>Sensitive</code> marks block confidential files in Rust <em>before</em> an external agent or cloud LLM sees a title, path, or line. Searchable locally via Ollama.</td><td>Whatever the developer's OAuth token can read can enter the cloud agent's context window if a query matches it.</td></tr>
+              <tr><th scope="row">Write actions (create/edit)</th><td><strong>Read-only today.</strong> AnchorCore searches, cites, reads line windows, and lists decisions/actions, but does not mutate remote trackers or post messages.</td><td><strong>Supported.</strong> Official vendor MCPs can create tickets, edit pages, open PRs, and post comments directly.</td></tr>
+              <tr><th scope="row">Per-user SaaS ACL inheritance</th><td>Team indexes configured sources under shared/service credentials and scopes agents via projects or <code>public_only</code> tokens — no per-user Drive/Jira ACL mirroring yet.</td><td>Per-user OAuth enforces each individual user's upstream SaaS permissions automatically.</td></tr>
+            </tbody>
+          </table></div>
+
+          <h2 id="anchorcore-fits">When AnchorCore is the better fit</h2>
+          <ul>
+            <li><strong>Your questions cross tool boundaries.</strong> You want one call that finds the ADR in GitHub, the ticket in Linear or Jira, the spec in Notion or Confluence, and the PDF or config file in a folder — ranked together with exact line spans.</li>
+            <li><strong>You want to cut context bloat and auto-compaction.</strong> Even with deferred tool loading, fetching raw vendor JSON across 3–5 silos eats 15k–25k tokens per question; AnchorCore returns ~3k tokens of parent-expanded, line-cited sections.</li>
+            <li><strong>You want a tool-agnostic context layer.</strong> You plan to migrate trackers, archive an old wiki, or expose internal REST/JSON endpoints without writing custom MCP servers or breaking every developer's IDE setup.</li>
+            <li><strong>You need an upstream privacy boundary.</strong> Certain folders, boards, or individual HR/legal/incident documents must stay strictly local on <code>127.0.0.1</code> and never enter an external coding agent's prompt. See the <a href="/security">security notes</a>.</li>
+            <li><strong>You work offline or in a restricted VPC.</strong> Once synced, AnchorCore serves searches locally in milliseconds with zero vendor rate limits or SaaS round-trips.</li>
+          </ul>
+
+          <h2 id="multi-mcp-fits">When direct vendor MCPs are the better fit</h2>
+          <ul>
+            <li><strong>You need write actions from the agent.</strong> If your workflow is "create a Linear issue, update the Notion table, and post to Slack", keep the official vendor MCP for writes. Many teams pair AnchorCore for fast cross-silo <em>reads</em> with one narrow vendor MCP when they actually want mutations.</li>
+            <li><strong>You live inside a single tool.</strong> If everything your agent needs is already in one Jira project or one Notion workspace, adding a local index is unnecessary overhead.</li>
+            <li><strong>You need strict per-user SaaS ACL mirroring today.</strong> If teammate A and teammate B have completely different read permissions inside the same Google Drive or Jira instance and must share one server, per-user OAuth on the vendor MCP enforces those ACLs automatically.</li>
+            <li><strong>You need real-time sub-second freshness on rapidly mutating tickets.</strong> AnchorCore syncs folders immediately via filesystem watch and polls SaaS connectors on a schedule (or on-demand), rather than hitting live vendor APIs on every keystroke.</li>
+          </ul>
+
+          <h2 id="try">Try it or inspect the benchmark</h2>
+          <p>Run <a href="https://github.com/Atsirkunov/anchorcore/blob/main/scripts/bench_multisilo_agent.py" rel="noopener noreferrer"><code>bench_multisilo_agent.py --backend live-binary</code></a> yourself, or connect the <a href="/guides/sample">sample company</a> to Claude Code or Cursor in two minutes. See also: <a href="/vs/qmd-and-grep">AnchorCore vs qmd &amp; ripgrep</a> · <a href="/vs/notebooklm">AnchorCore vs NotebookLM</a>.</p>
+          <p><a class="btn primary" href="/#download">Download, free for personal use</a> <a class="btn secondary" href="/team">Team self-hosted (/mcp)</a></p>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <div><svg class="footmark" width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><rect x="2" y="2" width="60" height="60" rx="14" class="mk-paper"/><rect x="2" y="2" width="60" height="60" rx="14" class="mk-ring" stroke-width="4"/><rect x="16" y="12" width="10" height="40" rx="3" class="mk-accent"/><rect x="32" y="17" width="16" height="6" rx="3" class="mk-muted"/><rect x="32" y="29" width="12" height="6" rx="3" class="mk-muted"/><rect x="32" y="41" width="16" height="6" rx="3" class="mk-muted"/></svg><b>AnchorCore</b> · <a href="https://github.com/Atsirkunov/anchorcore" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="/team">For teams</a> · <a href="/hosted">Hosted waitlist</a> · <a href="/security">Security</a> · <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/vs/multi-mcp">vs Multi-MCP</a> · <a href="/vs/qmd-and-grep">vs qmd &amp; grep</a> · <a href="/vs/notebooklm">vs NotebookLM</a></div>
+      <div>No cookies · no analytics · Tsirkunov Holding OÜ</div>
+    </div>
+  </footer>
+
+  <script type="module" src="/src/guide.ts"></script>
+</body>
+</html>

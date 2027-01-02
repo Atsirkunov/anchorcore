@@ -106,8 +106,9 @@ function landingJsonLd(html: string, warn: (m: string) => void): string[] {
     },
     offers: [
       { "@type": "Offer", name: "Personal", price: "0", priceCurrency: "USD" },
-      { "@type": "Offer", name: "Pro Solo", price: "79", priceCurrency: "USD" },
+      { "@type": "Offer", name: "Pro Solo", price: "99", priceCurrency: "USD" },
       { "@type": "Offer", name: "Team Self-Hosted (up to 25 members)", price: "490", priceCurrency: "USD" },
+      { "@type": "Offer", name: "Business & Regulated (up to 75 members)", price: "1990", priceCurrency: "USD" },
     ],
   };
   const faqLd = {
