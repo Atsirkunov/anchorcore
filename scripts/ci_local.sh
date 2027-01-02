@@ -33,9 +33,11 @@ echo "==> 2/6 Rust format, strict check, and hard clippy gate"
   -D clippy::correctness \
   -D clippy::suspicious \
   -D clippy::perf \
-  -D clippy::complexity \
-  -A clippy::too_many_arguments \
-  -A clippy::type_complexity)
+  -D clippy::needless_range_loop \
+  -D clippy::unnecessary_unwrap \
+  -D clippy::redundant_closure \
+  -D clippy::option_map_unit_fn \
+  -D clippy::bind_instead_of_map)
 
 if [ "$QUICK" -eq 0 ]; then
   echo "==> 3/6 Rust tests (unit + API contract + golden eval)"

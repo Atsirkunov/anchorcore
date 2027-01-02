@@ -664,7 +664,7 @@ async fn prepare_ask(
     let (gen_hits, resp_hits) =
         match gate_ask_hits(&data_dir_string, hits, gate_generation, gate_response, public_only, retrieval).await {
             Ok(pair) => pair,
-            Err(refusal) => return Ok(PreparedAsk::Immediate(refusal)),
+            Err(refusal) => return Ok(PreparedAsk::Immediate(*refusal)),
         };
 
     if agent_mode {
@@ -834,7 +834,7 @@ async fn gate_ask_hits(
     gate_response: bool,
     public_only: bool,
     retrieval: &str,
-) -> Result<(Vec<crate::retrieval::Hit>, Vec<crate::retrieval::Hit>), AskResponse> {
+) -> Result<(Vec<crate::retrieval::Hit>, Vec<crate::retrieval::Hit>), Box<AskResponse>> {
     if !(gate_generation || gate_response) {
         return Ok((hits.clone(), hits));
     }
@@ -855,7 +855,7 @@ async fn gate_ask_hits(
         return Ok((gen_hits, hits));
     }
     if filtered.is_empty() {
-        return Err(gated_refusal(public_only, retrieval));
+        return Err(Box::new(gated_refusal(public_only, retrieval)));
     }
     Ok((gen_hits, filtered))
 }

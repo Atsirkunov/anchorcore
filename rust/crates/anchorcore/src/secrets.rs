@@ -186,7 +186,7 @@ impl SecretStore {
     pub fn delete(&self, key: &str) {
         if self.use_keyring {
             if let Ok(entry) = keyring::Entry::new(&self.service, key) {
-                let _ = entry.delete_password();
+                let _ = entry.delete_credential();
             }
         }
         let path = self.fallback_file(key);

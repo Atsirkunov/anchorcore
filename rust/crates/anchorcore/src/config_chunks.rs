@@ -615,8 +615,9 @@ fn split_oversized(doc: &Doc, span: Span) -> Vec<(usize, usize)> {
 fn pack_lines(doc: &Doc, start: usize, end: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let (mut s, mut n) = (start, 0usize);
-    for i in start..end {
-        let len = doc.src[i].chars().count() + 1;
+    for (offset, line) in doc.src[start..end].iter().enumerate() {
+        let i = start + offset;
+        let len = line.chars().count() + 1;
         if n > 0 && n + len > TARGET_MAX {
             out.push((s, i));
             s = i;

@@ -608,8 +608,8 @@ fn export_projects(conn: &Connection, zip: &mut ArchiveWriter, opts: &ExportOpti
     };
     let sql = format!(
         "SELECT json_object('type','project','uid',p.uid,'name',p.name,'is_default',{def}, \
-            'source_uids',(SELECT json_group_array(s.uid) FROM project_sources ps \
-                JOIN sources s ON s.id = ps.source_id WHERE ps.project_id = p.id), \
+            'source_uids',json((SELECT json_group_array(s.uid) FROM project_sources ps \
+                JOIN sources s ON s.id = ps.source_id WHERE ps.project_id = p.id)), \
             'created_at',p.created_at) \
          FROM projects p{} ORDER BY p.id",
         scope,
@@ -694,7 +694,7 @@ fn export_ops(conn: &Connection, zip: &mut ArchiveWriter, counts: &mut Counts) -
 fn export_ops_table(conn: &Connection, zip: &mut ArchiveWriter, table: &str) -> Result<u64, String> {
     let sql = format!("SELECT * FROM {} ORDER BY id", table);
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     let mut n = 0u64;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {

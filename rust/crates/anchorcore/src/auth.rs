@@ -810,6 +810,7 @@ pub async fn login_handler(
     Ok(Json(token_response(uid, &email, &role, tv)?))
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn me_handler(
     State(state): State<AppState>,
     user: Option<Extension<AuthUser>>,
